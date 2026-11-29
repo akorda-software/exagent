@@ -175,13 +175,18 @@ defmodule ExAgent.Run.Loop do
   end
 
   defp parameters(agent, mode, outputs, allow_text, object) do
+    tool_aliases = Output.tool_aliases(agent, outputs)
+
     %ModelRequestParameters{
       output_tools: outputs,
       output_functions: Output.output_functions(agent),
       json_output_tools: Output.json_output_tools(agent),
       output_mode: mode,
+      output_strict: agent.output_strict,
       output_object: object,
-      output_policy: Output.policy(agent, object),
+      output_policy: Output.policy(agent, object || %{aliases: tool_aliases}),
+      output_tool_aliases: tool_aliases,
+      output_tool_modules: Output.output_tool_modules(agent),
       allow_text_output: allow_text,
       instructions: ExAgent.Run.Config.static_instructions(agent.instructions)
     }
@@ -482,13 +487,14 @@ defmodule ExAgent.Run.Loop do
       do: DurableCapabilities.check(:map_without_tool, DurableCapabilities.workflow(v))
 
   def check_model_requirements(state) do
-    with :ok <- Handoff.check_audio_input(state) do
-      ModelProfile.check_request(
-        Model.profile(state.model),
-        state.request_messages || state.messages,
-        state.params
-      )
-    end
+    with :ok <- Handoff.check_audio_input(state),
+         :ok <-
+           ModelProfile.check_request(
+             Model.profile(state.model),
+             state.request_messages || state.messages,
+             state.params
+           ),
+         do: ExAgent.Run.StrictOutput.check_request(state.model, state.params)
   end
 
   defp check_usage_limits(state), do: ExecutionScope.check_request(state.execution_scope)

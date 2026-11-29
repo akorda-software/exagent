@@ -5,7 +5,7 @@ defmodule ExAgent.Run.RequestPreview do
   alias ExAgent.Compaction.Estimate
   alias ExAgent.Memory.Capability, as: MemoryCapability
   alias ExAgent.Message.{Part, Request}
-  alias ExAgent.Run.{Capabilities, Handoff, Loop, Output}
+  alias ExAgent.Run.{Capabilities, Handoff, Loop, Output, StrictOutput}
   alias ExAgent.Tool.Search.Bridge
 
   def build(agent, prompt, opts) do
@@ -43,7 +43,8 @@ defmodule ExAgent.Run.RequestPreview do
 
     state = prepare_history!(state)
 
-    with {:ok, instructions} <- Loop.projection_instructions(state, Run.build_context(state)) do
+    with {:ok, instructions} <- Loop.projection_instructions(state, Run.build_context(state)),
+         {:ok, wire_schema} <- StrictOutput.projection(agent.model, params) do
       request = Loop.project_request(state, instructions)
 
       messages =
@@ -51,7 +52,7 @@ defmodule ExAgent.Run.RequestPreview do
           do: Loop.append_final_step(request.messages, nil),
           else: request.messages
 
-      {:ok, describe(Bridge.wire_history(messages), state)}
+      {:ok, describe(Bridge.wire_history(messages), state, wire_schema)}
     end
   end
 
@@ -74,7 +75,7 @@ defmodule ExAgent.Run.RequestPreview do
     end
   end
 
-  defp describe(messages, %{params: params, agent: agent}) do
+  defp describe(messages, %{params: params, agent: agent}, wire_schema) do
     parts = for %Request{parts: parts} <- messages, %Part.System{} = part <- parts, do: part
     wire_params = Output.model_params(params)
 
@@ -95,6 +96,8 @@ defmodule ExAgent.Run.RequestPreview do
         mode: params.output_mode,
         schema_format: agent.output_schema_format,
         repair: agent.output_repair,
+        strict: agent.output_strict,
+        wire_schema: wire_schema,
         json_schema: params.output_object && params.output_object.json_schema,
         rendered_schema: Output.render_schema(params.output_object, agent.output_schema_format),
         tools: params.output_tools

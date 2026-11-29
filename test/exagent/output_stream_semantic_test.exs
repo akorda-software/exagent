@@ -125,6 +125,40 @@ defmodule ExAgent.OutputStreamSemanticTest do
     refute_received %RunEvent{type: :output_partial}
   end
 
+  test "lenient prompted streaming waits for the first complete closing think tag" do
+    agent = agent(output_repair: :lenient, output_stream: [stream_text_fields: [:summary]])
+    {state, preview} = preview(agent)
+    start = "\uFEFF \t<th"
+    thought = ~s(ink>plan {"summary":"private draft"})
+    partial_tag = "</thi"
+    suffix = ~s(nk>{"summary":"pub)
+    tail = ~s(lic"})
+
+    preview = sample(preview, state, start)
+    preview = sample(preview, state, thought)
+    preview = sample(preview, state, partial_tag)
+    refute_received %RunEvent{type: :output_partial}
+
+    preview = sample(preview, state, suffix)
+    assert_preview(%{"summary" => "pub"})
+    _ = sample(preview, state, tail)
+    assert_preview(%{"summary" => "public"})
+
+    chunks = [start, thought, partial_tag, suffix, tail]
+    raw = IO.iodata_to_binary(chunks)
+    model = text_model(chunks, raw)
+    events = agent |> Map.put(:model, model) |> ExAgent.run_stream("extract") |> Enum.to_list()
+
+    assert stream_previews(events) == [%{"summary" => "public"}]
+    refute Enum.any?(events, &match?({:thinking_delta, _}, &1))
+
+    assert {:result,
+            %{
+              output: %{"summary" => "public"},
+              output_repair: %{kinds: [:bom, :leading_think_block]}
+            }} = List.last(events)
+  end
+
   test "a lenient prompted union selects its branch when the outer key closes" do
     other = %{type: "object", properties: %{summary: %{type: "string"}}}
     output = [Output.tool(@schema, name: "bill"), Output.tool(other, name: "note")]

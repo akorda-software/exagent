@@ -493,5 +493,58 @@ When online grading calls a slower LLM judge and must survive node restarts,
 back your evaluation pipeline with `ExAgent.Eval.Online.Durable` and Oban so
 grading work persists cleanly outside request processes.
 
+## Verify prompt-cache prefix stability
+
+**Candidate API.**
+
+Silent changes in dynamic instructions (timestamps, UUIDs), tool ordering, or
+history-rewriting hooks can invalidate provider prompt caches without failing
+ordinary unit tests. Use `ExAgent.Case.assert_stable_prefix/2..3` offline with
+`ExAgent.Models.Test` to check both cross-run first-request determinism and
+intra-run prefix stability (`:system`, `:tools`, `:output`, and `:history`):
+
+```elixir
+defmodule PrefixStabilityTest do
+  use ExAgent.Case, async: true
+
+  test "instructions and multi-step history preserve the prompt prefix" do
+    tool = ExAgent.Tool.new(name: "lookup", takes_ctx: false, call: fn _ -> {:ok, "ok"} end)
+    call = %ExAgent.Message.Part.ToolCall{tool_name: "lookup", tool_call_id: "c1", args: %{}}
+
+    factory = fn ->
+      ExAgent.new(
+        model: test_model([{:tool_calls, [call]}, "done"]),
+        instructions: "You are a deterministic assistant.",
+        tools: [tool]
+      )
+    end
+
+    assert_stable_prefix(factory, "Check status")
+  end
+end
+```
+
+`assert_stable_prefix/2..3` inspects ExAgent's request projection (not wire
+bytes serialized by stock ReqLLM). To track provider cache-read efficiency in
+eval suites without changing report JSON v1, wrap
+`ExAgent.Message.Usage.cache_hit_ratio/1` in a custom evaluator:
+
+```elixir
+cache_eval =
+  ExAgent.Eval.evaluator("cache_hit_ratio", fn %{result: result} ->
+    case ExAgent.Message.Usage.cache_hit_ratio(result.usage) do
+      {:ok, ratio} -> {ratio, "cache hit ratio #{Float.round(ratio * 100, 1)}%"}
+      :unknown -> {0.0, "cache read ratio unknown"}
+    end
+  end)
+```
+
+For structured-output regressions, pair it with the candidate evaluators
+`ExAgent.Eval.output_checks/1`, `ExAgent.Eval.tool_sequence/2`
+(`:exact | :in_order | :any_order`), and `ExAgent.Eval.budget/1`
+(`requests:`, `tool_calls:`, `cost_cents:`, where unknown cost fails with score
+`0.0`), and run `mix exagent.qualify --model P:ID --suite structured_output --json`
+to benchmark a real endpoint across schemas, modes, repair, and strict decoding.
+
 API: `ExAgent.Models.Test`, `ExAgent.Case`, `ExAgent.Fixture`,
 `ExAgent.Eval`, `ExAgent.Eval.Case`, `ExAgent.Eval.Online`.

@@ -139,6 +139,8 @@ defmodule ExAgent.RequestPreviewTest do
                repair: :none,
                json_schema: ExAgent.OutputSchema.json_schema(@schema),
                rendered_schema: preview.output.rendered_schema,
+               strict: false,
+               wire_schema: nil,
                tools: []
              }
 

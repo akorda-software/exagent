@@ -54,6 +54,7 @@ defmodule ExAgent.Run do
             # optional event sink: (ExAgent.RunEvent.t() -> any()). No-op by
             # default so one-shot callers that don't pass :on_event pay nothing.
             on_event: nil,
+            on_test_request: nil,
             on_progress: nil,
             on_stream_progress: nil,
             on_input: nil,
@@ -147,6 +148,7 @@ defmodule ExAgent.Run do
       capabilities: agent.capabilities,
       guardrails: ExAgent.Run.Capabilities.guardrails!(agent.capabilities),
       on_event: Keyword.get(opts, :on_event),
+      on_test_request: opts[:on_test_request],
       on_progress: Keyword.get(opts, :on_progress),
       on_stream_progress: Keyword.get(opts, :on_stream_progress),
       on_input: opts[:on_input],
@@ -538,13 +540,16 @@ defmodule ExAgent.Run do
   defp report_output_checks(state, mode, checks) do
     counts = Enum.frequencies_by(checks, fn {_name, verdict} -> verdict.status end)
     measures = Map.merge(%{total: map_size(checks), passed: 0, failed: 0, error: 0}, counts)
+    names = Enum.map(state.agent.output_checks, &elem(&1, 0))
 
     ExAgent.Telemetry.execute([:output, :checks], measures, %{
       agent: state.agent.name,
       run_id: state.run_id,
       root_run_id: state.root_run_id,
       attempt_id: state.attempt_id,
-      mode: mode
+      mode: mode,
+      failed_checks: Enum.filter(names, &(checks[&1].status == :failed)),
+      error_checks: Enum.filter(names, &(checks[&1].status == :error))
     })
   end
 

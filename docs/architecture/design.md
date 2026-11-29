@@ -195,7 +195,7 @@ identifican la extensión con **Candidate API.** encima del bloque.
 | Superficie | Estable | Candidata |
 |---|---|---|
 | Núcleo | `ExAgent`, `Result`, `RunContext`, `RunError`, `RunPaused`, `RequestError`, `ModelRetry`, `UsageLimits`, `CostGuard` | `ExAgent.preview_request/3`, `Result.citations/1` |
-| Mensajes | `Message`, `Message.Request`, `Message.Response`, `Message.Usage`, `Message.Part`, `Message.Part.JobNotice`, `Message.Part.Retry`, `Message.Part.System`, `Message.Part.Text`, `Message.Part.Thinking`, `Message.Part.ToolCall`, `Message.Part.ToolReturn`, `Message.Part.User`. El historial y su códec JSON son portables y versionados. | `Message.Citation`, `Message.Citation.Range`, `Message.Part.User.file_reference/4`, `Message.Response.citations/1`, `Message.Usage.with_estimated_cost/2`, `Message.Usage.service_tier/1` |
+| Mensajes | `Message`, `Message.Request`, `Message.Response`, `Message.Usage`, `Message.Part`, `Message.Part.JobNotice`, `Message.Part.Retry`, `Message.Part.System`, `Message.Part.Text`, `Message.Part.Thinking`, `Message.Part.ToolCall`, `Message.Part.ToolReturn`, `Message.Part.User`. El historial y su códec JSON son portables y versionados. | `Message.Citation`, `Message.Citation.Range`, `Message.Part.User.file_reference/4`, `Message.Response.citations/1`, `Message.Usage.with_estimated_cost/2`, `Message.Usage.service_tier/1`, `Message.Usage.cache_hit_ratio/1` |
 | Modelos y cuotas | `Model`, `ModelProfile`, `ModelSettings`, `ModelRequestParameters`, `Models.ReqLLM`, `Models.Fallback`, `Models.Test`, `RateLimiter`, `RateLimiter.Adapter`, `RateLimiter.Postgres`. Los perfiles ReqLLM tienen la cobertura indicada en la [guía de modelos](../guides/models-and-limits.md). | Opciones `:service_tier`, TTL de OpenAI y `:reasoning_summary` de Responses |
 | Presupuesto compartido | `UsageLimits.Budget`, `UsageLimits.Budget.Adapter`, `UsageLimits.Budget.ETS`, `UsageLimits.Budget.Postgres` | `UsageLimits.WrapUp` |
 | Tools y extensiones | `Tool`, `Tools` (incluido `Tools.deftool/3`), `Toolset`, `Schema`, `Output`, `OutputSchema`, `Permissions`, `Capability`, `ModelRequest`, `Guardrail` | `Judge`, `Judge.Approval`, `OutputSchema.Builder`, `Permissions.decide/3`, `Permissions.match_rule/3`, `Tool.Advisor`, `Tool.CodeMode`, `Tool.Content`, `Tool.OutputLimit`, `Tool.RepeatGuard`, `Tool.Search`, `Tool.ResultStore`, `Tool.ResultStore.ETS`, `Tool.ResultStore.Postgres` |
@@ -208,7 +208,7 @@ identifican la extensión con **Candidate API.** encima del bloque.
 | Persistencia y Jobs | `Store`, `Store.ETS`, `Store.Postgres`, `Store.namespace/1`, `Continuation`, `Continuation.ApprovalRequest`, `CheckpointError`, `Jobs`, `Jobs.Job`, `Jobs.Durable`, `Jobs.Durable.recovery/2`, `Catalog`, `Catalog.cast/1`, `Continuation.DeferredCall`, `Continuation.Recovery`, `Continuation.Recovery.Policy`, `Continuation.adopt/4`, `Continuation.census/2`, `Continuation.reconcile_tool/4`, `Retention`, `Store.Postgres.Maintenance`. Los requisitos de SQL y Oban están en las guías de [persistencia](../guides/durability-and-approvals.md) y [Jobs](../guides/recipes/continuation-jobs.md). | `Store.ContractCase`, `Store.agent_key_in_namespace?/2`, `Store.retention_subject/3`, `Store.Postgres.check_recovery_schema/1`, `Jobs.Durable.definition/1`, `Jobs.Durable.delivery_queue/2` |
 | Contexto | `Memory`, `Memory.ETS`, `Memory.Postgres`, `Skill`, `Skills`, `Skills.Gate`, `Skills.Restore` | `Memory.erase_scope/2`, `Compaction`, `Compaction.Summary`, `Compaction.Memo`, `Compaction.ClearToolResults`, `Plan`, `Workspace`, `Workspace.Backend`, `Workspace.Directory`, `Workspace.Memory`, `Workspace.Results`, `Workspace.Scratch` |
 | MCP y Sandbox | `MCP.Client`, `MCP.Protocol`, `MCP.Server`, `MCP.Server.Plug` para los perfiles de la [guía MCP](../guides/mcp.md) | `MCP.Client.Tasks`, `Sandbox`, `Sandbox.Backend`, `Sandbox.Docker`, `Sandbox.Memory`, `MCP.OAuth`, `:mrtr_approval`, `{:input, responses}`, `:mcp_input_required`, `supply_result/4`, `MCP.Client.snapshot/1`, `MCP.Snapshot` de supply_result |
-| Pruebas y evaluación | `Case`, `Testing`, `Fixture`, `Eval`, `Eval.Case`, `Eval.Evaluator`, `Eval.Report`, `Eval.Result`, `Eval.Suite`, `Eval.Online` con su cola local | `Eval.calibration/3`, `Eval.judge/1`, `Eval.Case.from_run/2`, `Eval.Suite.capture/1`, `Eval.Suite.labels/0`, `Eval.Online.Durable`, `Eval.Scenario`, `Eval.Simulator`, `Eval.Capture` |
+| Pruebas y evaluación | `Case`, `Testing`, `Fixture`, `Eval`, `Eval.Case`, `Eval.Evaluator`, `Eval.Report`, `Eval.Result`, `Eval.Suite`, `Eval.Online` con su cola local | `Case.assert_stable_prefix/3`, `Eval.output_checks/1`, `Eval.tool_sequence/2`, `Eval.budget/1`, `Eval.calibration/3`, `Eval.judge/1`, `Eval.Case.from_run/2`, `Eval.Suite.capture/1`, `Eval.Suite.labels/0`, `Eval.Online.Durable`, `Eval.Scenario`, `Eval.Simulator`, `Eval.Capture` |
 | Observabilidad | `Observability.BoundedProcessor`, `Observability.OpenTelemetry` | `Observability.ReqLLM`, `Observability.ReqLLM.Maintenance`, `Observability.ReqLLM.Metrics` |
 | Tareas de Mix | `mix exagent.doctor`, `mix exagent.install` con `--chat`, `--model`, `--auth`, `--no-auth` y `--scope`, `mix exagent.gen.live`, `mix exagent.gen.agent`, `mix exagent.gen.approvals`, `mix exagent.eval`, `mix exagent.catalog.lock` | `mix exagent.mcp.lock`, `mix exagent.eval.capture`, `mix exagent.qualify` |
 | Paquetes del checkout | — | `KinoExAgent`, `ExAgentAsh`, `mix exagent_ash.install` |
@@ -263,6 +263,7 @@ Variantes candidatas dentro de contratos estables:
 
 | Otras extensiones | `RunError.confirmed_program_steps`, guards de Classifier en `Capability`, `:on_steering`, el desafío HTTP `:authorization_required`, `MCP.Server.Plug` con `:protected_resource` y `MCP.Client` con `:tasks`. Incluye los chequeos nuevos de catálogo, ciclo de modelo y recuperación de Doctor, y los metadatos GenAI de intento de modelo en Telemetry. |
 | Salida estructurada (F6–F7) | Opciones candidatas de agente `output_repair: :none \| :lenient`, `output_schema_format: :json_schema \| :compact`, `output_checks` y `output_stream: nil \| [stream_text_fields: [...], not_null: [...]]`; uniones estructuradas en `output_mode: :prompted` (envoltorio explícito `{"<rama>": {...}}`); campos candidatos `Result.output_repair` y `Result.output_checks`; convenciones opcionales `exagent_field_descriptions/0` y `exagent_field_aliases/0` en esquemas Ecto y embebidos; eventos `[:exagent, :output, :repaired]` (métrica `exagent.output.repaired.count`) y `[:exagent, :output, :checks]`; `ExAgent.preview_request/2..3`, `ExAgent.OutputSchema.Builder` y `KinoExAgent.playground/2`. |
+| Salida estructurada restringida (F8) | Opción `ExAgent.new/1` y campos `ExAgent.output_strict` y `ModelRequestParameters.output_strict`, con valor inicial `false`. `ModelProfile.strict_output_modes` declara los modos elegibles. La preview añade `output.strict` y `output.wire_schema`. |
 
 Son internos, entre otros, `ExAgent.Run` y `ExAgent.Run.*`,
 `ExecutionScope`, `RunEvent`, `Options`, `SnapshotData`, el transporte
@@ -716,19 +717,22 @@ piezas opt-in: recorte de resultados, aviso de repetición, catálogo diferido, 
   - Una tool desconocida usa el presupuesto por defecto de `Tool` (1), también en composiciones y flujos durables (frame 10/11), que lo persisten en los límites del lote. El run lee el presupuesto persistido, así que un lote abierto por 2.x conserva su 0 al reanudar.
 - *Errores del conjunto ofrecido en cada petición* (tras los hooks), `RunError` antes del IO del modelo: `{:invalid_tool_schema, name, errs}`, `{:duplicate_tool_name, n}`, `{:invalid_tool_callable, n}`, `{:invalid_tool_control, n, field}`, `:invalid_tool_definition`, `{:invalid_output_schema, errs}`, `:invalid_output_configuration` y `{:unsupported, :native_output | :tools}`.
 - *Salida* (`ExAgent.new/1`).
-  - `:output` acepta texto, módulo Ecto, mapa JSON Schema o, en modo tool, una especificación de rama o unión. Los modos native y prompted requieren un solo esquema. `output_retries` vale 1 por defecto.
+  - `:output` acepta texto, módulo Ecto o mapa JSON Schema. `:tool` admite especificaciones de rama y uniones, incluida una rama `:text`. `:prompted` admite un solo esquema o una unión estructurada con una clave exterior que identifica la rama. `output_retries` vale 1 por defecto.
   - Un mapa exige raíz `type: "object"`, claves sin colisiones, hasta 65.536 bytes JSON y esquema compilable por JSV al construir. Devuelve mapas con claves de cadena en los tres modos. Las previews validan con JSV omitiendo solo el keyword `required`; la validación terminal conserva el esquema completo.
   - El recuento se detiene antes de normalizar el árbol que rebasa el límite, también en hojas y delegados durables. En draft 2020-12 el aplicador de JSV conserva el número de coincidencias de `contains` en todos los validadores. El JSON textual admite enteros y decimales que conservan el valor en la representación pública.
   - `:text`: si la respuesta llega vacía, reintenta con "Please respond.".
   - Ecto + `:tool`: crea la tool sintética `final_result`, cuyos argumentos valida JSV contra el esquema anunciado y después `OutputSchema.validate/2`. Un fallo produce un `Part.Retry` con `tool_call_id`. Gana la primera llamada de salida; las demás y sus hermanas reciben un stub `:not_executed`.
-  - Ecto + `:native`: el esquema viaja en `params.output_object`. El texto debe ser un objeto JSON estricto, con claves únicas y sin fences ni reparación. Se valida con JSV contra el esquema anunciado y después con el changeset. Exige `supports_json_schema_output: true`; en ReqLLM, los perfiles `:chat_tools_v1` y `:openai_responses_v1`, y `:anthropic_messages_v1` si el catálogo declara `json.schema`.
-  - Ecto + `:prompted`: el run guarda el modo y el esquema en `params.output_object` (el descriptor C7 los registra), pero el modelo recibe una petición `:text` sin `output_object`, también en el stream, el fixture y el preflight de continuación. Cada intento añade a la proyección, tras las instrucciones de función y de capabilities, un `Part.System` con el esquema en JSON canónico; nunca entra en el historial. La respuesta entera, o un único fence Markdown (```` ``` ```` o ```` ```json ````) que la envuelva, debe ser el objeto JSON; el texto alrededor no se repara y pide corrección. Después, JSV y el changeset como en native. No exige tools ni `supports_json_schema_output`, así que sirve en `:gemini_v1`, `:openrouter_chat_tools_v1` y `:text_v1`.
+  - Ecto + `:native`: el esquema viaja en `params.output_object`. Por defecto la respuesta es un objeto JSON estricto con claves únicas. JSV valida el esquema anunciado y después corre el changeset. Exige `supports_json_schema_output: true`. En ReqLLM lo ofrecen los perfiles `:chat_tools_v1`, `:openai_responses_v1` y `:anthropic_messages_v1` si el catálogo declara `json.schema`.
+  - Ecto + `:prompted`: el run guarda el modo y el esquema en `params.output_object` y el descriptor C7 los registra. El modelo recibe una petición `:text`, también en el stream, el fixture y el preflight de continuación. Cada intento proyecta un `Part.System` con el esquema tras las instrucciones de función y de capabilities. Por defecto, se acepta el objeto JSON solo o envuelto en un único fence Markdown. JSV y el changeset validan igual que en `:native`. Esta opción sirve en `:gemini_v1`, `:openrouter_chat_tools_v1` y `:text_v1`.
+  - `output_repair: :lenient` es candidato. Para las tools de salida prueba primero JSV y Ecto con los argumentos admitidos por R1.2. Puede alinear el mapa tras un fallo o cuando contiene un alias Ecto. Una alineación inválida conserva el dato o diagnóstico estricto. La primera llamada de salida sigue seleccionando la rama. El `ToolCall` original alimenta el historial, los spans y el replay.
+  - En `:native` y `:prompted` lenient, el escáner de una respuesta completa puede saltar un bloque `<think>` inicial tras un BOM UTF-8 opcional y espacios ASCII. Procesa el sufijo del primer cierre `</think>`. Un bloque sin cerrar conserva el error estricto. El mismo filtro espera al cierre antes de emitir previews `:prompted`. La reparación de controles crudos se aplica a valores de cadena. Las claves siguen el JSON estricto.
   - Los validadores del host corren después del esquema y del changeset:
     - `:ok` acepta y `{:ok, nuevo}` reemplaza la salida.
     - `{:retry, msg}` y `raise ModelRetry` piden otro intento.
     - `{:error, r}` falla con `{:output_validation_failed, r}`. Una excepción da `{:validator_raised, _}` y cualquier otro valor, incluido un `%ModelRetry{}` devuelto, `{:invalid_validator_result, _}`.
     - Al terminar se vuelven a comprobar el deadline, los límites y la cancelación.
   - Funciones de salida (`Output.function(name, Esquema, fun, description: …)`, solo `:tool`): tras el esquema, el changeset y los validadores, `fun.(salida, ctx)` corre una vez y su `{:ok, v}` es `Result.output`, con `output_name` = `name`. `{:retry, msg}` o `raise ModelRetry` reintentan y cuentan en `output_retries`; `{:error, r}`, una excepción (`{:raised, msg}`) u otro valor (`{:invalid_result, _}`) fallan con `{:output_function_failed, name, r}` y dejan el return de salida `:failed`. Con continuación (C7, frames 10/11 o delegación durable) `v` debe ser JSON exacto (`Tool.JSON.normalize(v) === {:ok, v}`) o falla `{:output_not_persistable, name}`. Debe ser pura o idempotente: un crash antes de persistir la repite. `params.output_functions` lista sus ramas; el descriptor de salida pasa a v2 y marca la rama `"kind" => "function"`. El nombre es libre también con una sola salida.
+  - `output_strict: true` exige un perfil elegible para la salida nativa o todas las ramas de salida por tool. OpenAI recibe una copia cerrada del esquema con las propiedades anulables y `embeds_many` en `required`. Los objetos abiertos explícitos, opcionales no anulables y formas fuera del subconjunto se rechazan con la ruta del campo. JSV y Ecto validan contra el esquema local completo y reciben los `null` del modelo. Las tools de función siguen su política de wire previa.
   - Al agotarse los reintentos, `RunError.reason` conserva
     `{:output_retries_exhausted, err}`. `output_failure` incluye esquema,
     número de intentos y hasta cinco rutas. El mensaje da esa información
@@ -886,7 +890,7 @@ piezas opt-in: recorte de resultados, aviso de repetición, catálogo diferido, 
 - Una causa fatal (`{:error, r}`, `{:unknown, r}`, excepción) no entra en el historial ni en la petición al proveedor: solo en `RunError`. Motivo: puede llevar datos privados del host.
 - Lote: se recogen todos los outcomes antes de decidir, los resultados mantienen el orden del modelo y cada call obtiene una resolución.
 - Los contadores (`tool_retries`, `output_retries_used`, `run_step`, `tool_calls`, `max_steps`, `output_retries`) no forman parte de `ModelRequest` ni de la respuesta que ve un hook. Motivo: un hook no puede reponer presupuestos.
-- El changeset Ecto es la autoridad final de la salida. No hay fallback entre modos ni reparación de JSON. La salida (`req.output`) es de lectura para los hooks; la validación de `{:invalid_output_schema, _}` antes del IO se mantiene.
+- El modo solicitado rige cada intento. JSV y el changeset Ecto validan el valor estricto y cualquier reparación optativa. La salida (`req.output`) es de lectura para los hooks. Un esquema inválido falla con `{:invalid_output_schema, _}` antes del IO.
 - Revisores:
   - Reciben un transcript de texto acotado, sin datos de replay del proveedor.
   - Una salida nunca se acepta sin revisar si la revisión se cortó por deadline, límites, concurrencia, contabilidad estricta o cancelación (`judge.ex:283-302`).
@@ -903,7 +907,7 @@ piezas opt-in: recorte de resultados, aviso de repetición, catálogo diferido, 
   cadenas separan palabras con espacio o tabulador ASCII. Los espacios
   Unicode y separadores invisibles U+200B y U+FEFF invalidan el operando.
 - Ecto es la única autoridad de salida estructurada. El esquema se refleja de un changeset con atributos vacíos: optional → `anyOf` con null (salvo `embeds_many`), Ecto.Enum → valores de almacenamiento, inclusión y exclusión solo si son representables en JSON, la cota más estricta, los umbrales Decimal quedan en el changeset y fechas → `date`/`date-time`. No se añade un segundo sistema de esquemas.
-- `output_mode: :tool` por defecto. `:native` es explícito, con `strict:false` y un esquema sin refs. `:prompted` es explícito y pide el JSON con una instrucción de la petición. Sin fallback entre modos.
+- `output_mode: :tool` por defecto. `:native` es explícito y usa un esquema sin refs. OpenAI recibe `strict: false` por defecto y `strict: true` con `output_strict` en un perfil cualificado. `:prompted` es explícito y pide el JSON con una instrucción de la petición. El modo solicitado rige todo el run.
 - Un único presupuesto `output_retries` por run, sin reinicio, compartido por esquema, validadores, respuesta vacía o sin `final_result` y JSON native o prompted inválido. `max_retries` es por tool.
 - `{:error, r}` de una tool es fatal para el run. Vuelven al modelo `{:retry, msg}`/`ModelRetry` (reintento corregible) y `{:tool_error, msg}` (resultado final). MCP `isError`, Memory, Skills, Advisor y Jobs usan `:tool_error`.
 - `timeout` y `concurrency` por tool: las calls paralelas consecutivas forman grupo, una exclusiva corre sola y cada tarea se acota por el deadline del run. El timeout cuenta desde el despacho del efecto; la admisión previa (hook before, validación, permisos, `:approve` y reserva) tiene un presupuesto propio del mismo valor. La tarea avisa al owner antes del efecto y espera su acuse; sin acuse no hay efecto. Una tarea parada antes del despacho da `:not_executed` con `{:tool_admission_timeout, name}` (u otra causa en `{:tool_execution_failed, name, {:exit, r}}`); después, `:unknown`. Un resultado aportado de una diferida cuenta como despachado. Frames 10/11 clasifican por su fase persistida y siguen en `:unknown`.
@@ -1428,7 +1432,7 @@ umbral antes de emitir la alerta. La entrega puede perderse tras un corte.
 - Credenciales por instancia, sin lectura del entorno, para que el ownership sea explícito. La única excepción es la forma de una línea de `ExAgent.new/1`, que lee la clave por petición y no la guarda.
 - Las instrucciones salen solo de los mensajes. Así no se duplican ni reaparece contenido que un hook retiró.
 - Con tools se añade una única guía system sobre el sobre: mejora el cumplimiento sin reparar ni relajar.
-- El output native es opt-in (`output_mode: :native`) y propiedad del perfil (Chat, Responses y Anthropic con catálogo `json.schema`), con `strict: false` y el changeset como autoridad final. No hay fallback a tool. `:prompted` no es del perfil: llega a todos como texto.
+- El output native es opt-in (`output_mode: :native`) y propiedad del perfil. Chat de OpenAI envía `response_format`, Responses lo traduce a `text.format` y Anthropic Messages envía `output_config.format` con el catálogo `json.schema` habilitado. `ModelProfile.strict_output_modes` anuncia `:native` y `:tool` en Responses según sus capacidades, `:native` en Chat de OpenAI y Anthropic Messages cualificados, y `[]` en el resto. Fallback verifica la intersección de perfiles y la proyección de cada hoja antes de despachar. `:prompted` llega a todos los perfiles como texto.
 - `reasoning_mode` siempre está resuelto y guardado: `:disabled` con evidencia de capacidad y `:enabled` con replay intacto y tool_choice `auto` en OpenRouter y en Anthropic con thinking.
 - La continuación es versionada y existe un binding estático por instancia: un codec de app no puede ocultar un cambio de destino.
 - Un terminal incompleto tiene prioridad sobre un fallo de proyección. Si el
@@ -2338,6 +2342,12 @@ y los IDs reservados para cancelar un turno aún en cola. El terminal
 conserva el vencimiento original y tiene revisión propia. La admisión
 confirma el terminal sobre la fila del recibo. PostgreSQL bloquea la raíz
 con `FOR UPDATE` y ETS serializa con su propietario.
+
+Frame 3 vincula `output_strict: true` en `output_descriptor.policy`, con la
+misma huella para el run, el catálogo y su lock. Una definición de `3.0.0`
+rechaza la reanudación de esa pausa con `:continuation_output_changed` antes
+de mutar el registro. Composition y Flow durables devuelven
+`{:unsupported, :continuation_strict_output}` en su admisión.
 
 **Responsabilidad.** Persistir snapshots de conversación (Server/Session) y, de forma
 opcional, un registro atómico por ejecución que permite pausar ante una aprobación humana,
@@ -3669,8 +3679,8 @@ mensajes nuevos y la contabilidad cualificada de cada turno para los evaluadores
 El informe agrega cada resultado acumulado de reanudación una sola vez.
 La selección se fija al lote de la revisión observada. El supervisor conserva
 subtotales de los turnos cerrados si se interrumpe el siguiente. El informe
-de conversación guarda los turnos en JSON v4. El escritor y el lector
-conservan las proyecciones v1–v3.
+de conversación guarda los turnos en el formato JSON versión 1 publicado
+(las versiones internas previas a 3.0 se colapsaron en v1).
 
 `Eval.Scenario.simulated/1` usa un `Eval.Simulator` con persona, objetivo
 y condición de parada. El modelo genera cada mensaje de usuario a partir
@@ -4360,6 +4370,114 @@ Reabrir uno exige una entrada en el registro de decisiones.
   [Roadmap](../development/roadmap.md)
 
 ## 12. Registro de decisiones
+
+### 2026-11-29 — Medición de salida estructurada: evaluadores Eval, ratio de caché, prefijo estable y suite qualify (F10, 3.1.0)
+
+- **Problema:** tras F6–F9 faltaban las herramientas de medición en CI y cualificación para cerrar
+  la historia «restringir, reparar, verificar, medir» de 3.1.0: evaluadores directos de
+  `output_checks`, secuencia de tools y presupuesto con semántica `unknown != 0`, cálculo seguro
+  del ratio de acierto de caché de prompt, detección offline de rupturas silenciosas de prefijo y
+  una suite reproducible en `mix exagent.qualify` para medir modelos reales en los distintos modos.
+- **Decisión:** incorporar cinco superficies candidatas 100 % aditivas
+  ([Spec F10](../development/specs/F8-F10-structured-output-complete.md#objetivo-3-f10--medir-eval-caché-prefijo-estable-y-mix-exagentqualify)):
+  1. **Evaluadores `Eval.output_checks/1`, `Eval.tool_sequence/2` y `Eval.budget/1`:**
+     `output_checks` puntúa veredictos por nombre (con `:only` y `:require_present`);
+     `tool_sequence` comprueba `:exact | :in_order | :any_order` sin colisionar con
+     `outcome.trajectory` ni introducir `:subset`/`:superset`; `budget` comprueba `:requests`,
+     `:tool_calls` y `:cost_cents` aplicando `unknown != 0` (coste desconocido falla con score 0.0).
+  2. **`Message.Usage.cache_hit_ratio/1`:** función pura (`{:ok, float()} | :unknown`) que respeta
+     `input_semantics` (`inclusive` vs `exclusive_cache`) y lee `"cache_read_input_tokens"` /
+     `"cached_tokens"`. No añade campos a `%Message.Usage{}`, `%Eval.Result{}` ni cambia el formato
+     JSON versión 1 de `Eval.Report` (cuyo lector estricto `Record.exact?` rechazaría claves nuevas
+     en rollbacks a `3.0.0`).
+  3. **`ExAgent.Case.assert_stable_prefix/2..3`:** prueba offline sobre `Models.Test` que verifica
+     determinismo de la primera petición entre ejecuciones (`runs: 2`) y monotonía del prefijo
+     entre pasos consecutivos (`:system`, `:tools`, `:output` e `:history`), diagnosticando la
+     primera divergencia en la proyección de ExAgent (límite declarado: no inspecciona bytes de
+     wire serializados por ReqLLM stock).
+  4. **Suite `mix exagent.qualify --suite structured_output | all`:** mantiene `--suite protocol`
+     por defecto (10 peticiones, esquema JSON v1 idéntico a 3.0.0) y añade una matriz opt-in de
+     5 esquemas × modos/formatos/reparación/estrictez con celdas `:not_applicable` explícitas,
+     aviso de consentimiento ajustado al techo real de peticiones y recibo `--json`.
+  5. **Invariante registrado sobre `%UsageLimits{}` (consenso Gemini + Claude Fable 5.2):**
+     `%UsageLimits{}` no añade nuevos campos en la serie `3.x` mientras `Authority.limits_load/1`
+     exija `Record.exact?` contra las claves del struct, para preservar la reanudación de
+     continuaciones pausadas en `3.0.x` y el rollback seguro.
+- **Impacto y migración:** 100 % aditivo; `priv/api-stability.exs` solo añade cinco funciones
+  candidatas y `--suite` en `exagent.qualify`. Se limpian las referencias documentales obsoletas a
+  «v4» en favor de la versión 1 publicada.
+- **Evidencia:** 360 pruebas y 2 propiedades offline en F10 (`.exagent-local/f10-report.md`); gate
+  integral `EXAGENT_OFFLINE=1 bin/check --partitions 9` **19/19 etapas** (4.573 pruebas + 15
+  propiedades offline, 4 Dialyzer con 0 avisos sin filtrar y 0 filtros obsoletos, 49/49
+  `documentation_probe.exs`, 225 HTML / 224 MD / 223 EPUB con 0 errores, TAR 529 archivos idéntico,
+  12/12 Kino, `bin/check-livebook`), suite completa PostgreSQL 17.4 privado **443/443** (439 pruebas
+  + 4 propiedades, `.exagent-local/f8-f10-verify-report.md`), y revisión final independiente en
+  solo lectura de Claude Fable 5.2 (`xhigh`, `.exagent-local/coordination/REVIEW-f8-f10-final-fable52.md`):
+  **APTO CON AJUSTES** (0 P1, 3 P2 y 10 P3). Los 3 P2 (rechazo de objetos libres implícitos en
+  `output_strict`, disponibilidad parcial en `cache_hit_ratio/1` y exclusión de tools de salida en
+  `Eval.tool_sequence/2`) y los P3-1/2/3/6/7/8 se cerraron tras la revisión con verificación focal
+  + Dialyzer + ExDoc, sin segunda ronda de revisión independiente conforme a `execution-flow.md`.
+  **Cualificación en vivo (`mix exagent.qualify --suite structured_output`, 2026-11-29):** la
+  primera pasada sobre `openai:gpt-6-luna` detectó un fallo real (`HTTP 400` en las 4 celdas
+  `union_prompted_*`: `Run.Output.output_config/1` fijaba `allow_text_output: false` en uniones
+  `:prompted`, haciendo enviar `tool_choice: "required"`). Tras corregir `allow_text_output: true`
+  en `lib/exagent/run/output.ex` con regresión loopback en `req_llm_profiles_test.exs`, la
+  cualificación en vivo dio: `openai:gpt-6-luna` **56/56** al primer intento (**18/18 strict**,
+  56 peticiones, media 926 ms, `:compact` −41,1 % bytes: 1.857→1.094 B), `anthropic:claude-haiku-5-5`
+  **46/46** al primer intento (**8/8 strict**, 46 peticiones, media 1.126 ms) y
+  `google:gemini-3.5-flash-lite` **19/19** al primer intento en celdas sin límite de cuota (11 con
+  `HTTP 429` del límite RPM gratuito; media 446 ms). Quedan pendientes de cualificación en vivo
+  OpenAI Chat (`:chat_tools_v1`) y modelos locales.
+
+### 2026-11-29 — Cierre de la reparación de salida (F9, 3.1.0)
+
+- `output_repair: :lenient` aplica las conversiones de tipos y aliases a las
+  ramas estructuradas de `:tool` una vez admitido el sobre R1.2. JSV y Ecto
+  validan primero los argumentos originales. Si la alineación produce una
+  colisión o falla la validación, se conserva el resultado estricto. JSV y
+  el changeset rigen el valor que reciben los validadores y `Output.function/4`.
+  El replay de Anthropic usa los argumentos originales del `ToolCall`.
+  R1.2 detecta duplicados cuando ReqLLM stock entrega la cadena original.
+  Responses buffered conserva esa evidencia. En SSE, stock puede haber
+  normalizado las claves antes de entregarlas.
+- Textos `:prompted` y `:native` lenient ignoran un solo bloque `<think>`
+  inicial y registran `:leading_think_block` al reparar un objeto del sufijo.
+  La preview prompted espera al primer cierre. El historial conserva el
+  texto recibido y las claves JSON con controles crudos fallan.
+- `OutputSchema.Builder` comprueba los tipos de los valores de `enum` y
+  `not_enum` al editarlos. Los metadatos de `[:exagent, :output, :checks]`
+  incluyen `failed_checks` y `error_checks` en orden de declaración.
+- Frame 3 vincula `repair`, `repair_version` y la huella de los aliases de
+  las ramas cuando aplica. Para retomar una pausa lenient se requiere una
+  versión que reconozca la política y la misma definición. El rollback a
+  `3.0.0` rechaza la reanudación con `:continuation_output_changed` antes
+  de mutar Store. Frame 10/11 rechazan `:continuation_output_repair`.
+  `repair_version` y el formato de Store siguen en `1`. Los cambios se
+  limitan a contratos candidatos y conservan el manifiesto de F8.
+  [Spec F9](../development/specs/F8-F10-structured-output-complete.md#objetivo-2-f9--cierre-de-f6f7-antes-de-congelar-repair_version-1)
+
+### 2026-11-29 — Decodificación restringida para la salida (F8, 3.1.0)
+
+- La opción candidata `output_strict` pide restricciones al backend en los
+  modos anunciados en `ModelProfile.strict_output_modes`. La construcción
+  rechaza combinaciones incompatibles con `ArgumentError`. La admisión tras
+  los hooks rechaza perfiles o proyecciones incompatibles con
+  `{:unsupported, :strict_output}`. Cada hoja de Fallback debe admitirla.
+- OpenAI recibe un esquema limitado por `ReqLLMEnvelope.strict?/1`, con
+  objetos cerrados y un máximo de 5.000 propiedades, 1.000 valores de enum y
+  120.000 caracteres de nombres y valores de enum. El sobre R1.2 cuenta
+  para la profundidad y el presupuesto de una tool de salida. Anthropic usa
+  `output_config.format` y valida hasta 24 propiedades opcionales y 16 uniones.
+  [Contrato de Anthropic](https://platform.claude.com/docs/en/build-with-claude/structured-outputs)
+- `preview_request` muestra el esquema local y la proyección de wire. En
+  Fallback, `wire_schema` lista las proyecciones en el orden de las hojas.
+  Un adaptador propio declara sus modos y recibe la opción en los parámetros.
+- Frame 3, incluido un delegado, incorpora `"strict" => true` en la política
+  del descriptor al activar la opción. El valor `false` conserva huellas,
+  cassettes y bytes de `3.0.0`. Las pausas creadas con la opción requieren la
+  definición estricta para reanudar y el Store conserva el formato 1.
+  Los canarios loopback de ReqLLM 1.31 y las pruebas C7 en ETS y PostgreSQL
+  ejercitan el contrato. [Spec F8](../development/specs/F8-F10-structured-output-complete.md)
 
 ### 2026-11-29 — Salida estructurada BAML SOTA en Elixir: Frame 3 vía descriptor, SAP consolidado, aliases, uniones prompted, checks blandos, Builder y streaming semántico (F7, 3.1.0)
 

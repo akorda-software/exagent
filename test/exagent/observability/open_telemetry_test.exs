@@ -2163,6 +2163,36 @@ defmodule ExAgent.Observability.OpenTelemetryTest do
     refute :erlang.term_to_binary(collect(4)) =~ data
   end
 
+  test "lenient output tools export the same original argument bytes as strict output", %{
+    tracer: tracer
+  } do
+    tracing =
+      OpenTelemetry.new(tracer: tracer, content: true, redact: fn _field, data -> {:ok, data} end)
+
+    schema = %{type: "object", properties: %{count: %{type: "integer"}}, required: ["count"]}
+    args = ~s( {"count": "7"} \n)
+    call = call("final_result", "c1", args)
+
+    agent =
+      ExAgent.new(
+        model: %TestModel{script: [{:tool_calls, [call]}]},
+        output: schema,
+        output_retries: 0,
+        observability: tracing
+      )
+
+    assert {:error, %RunError{}} = ExAgent.run(agent, "go")
+    [strict] = kind(collect(3), :tool)
+
+    assert {:ok, %{output: %{"count" => 7}, output_repair: %{kinds: [:string_to_integer]}}} =
+             ExAgent.run(%{agent | output_repair: :lenient}, "go")
+
+    [lenient] = kind(collect(3), :tool)
+    key = "exagent.content.tool_arguments"
+    assert lenient.attrs[key] == strict.attrs[key]
+    assert lenient.attrs[key] == ~s({"count":"7"})
+  end
+
   test "opt-in content exports redacted semconv messages and drops a field entirely", %{
     tracer: tracer
   } do

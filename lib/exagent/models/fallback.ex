@@ -113,6 +113,7 @@ defmodule ExAgent.Models.Fallback do
   alias ExAgent.{Model, ModelProfile, RequestError}
   alias ExAgent.Message.{Response, Usage}
   alias ExAgent.Run.RateAdmission
+  alias ExAgent.Run.StrictOutput
 
   @retry_statuses [408, 429, 500, 502, 503, 504, 529]
 
@@ -333,6 +334,7 @@ defmodule ExAgent.Models.Fallback do
       file_references: common_file_references(profiles),
       supports_image_tool_results: all?.(:supports_image_tool_results),
       supports_json_schema_output: all?.(:supports_json_schema_output),
+      strict_output_modes: common_strict_output_modes(profiles),
       reasoning_binding:
         if(Enum.any?(profiles, &match?(%{reasoning_binding: :prefix}, &1)),
           do: :prefix,
@@ -341,6 +343,15 @@ defmodule ExAgent.Models.Fallback do
       accounting_quality: accounting_quality(qualities)
     }
   end
+
+  defp common_strict_output_modes([first | rest]) do
+    Enum.reduce(rest, ModelProfile.strict_output_modes(first), fn profile, common ->
+      supported = ModelProfile.strict_output_modes(profile)
+      Enum.filter(common, &(&1 in supported))
+    end)
+  end
+
+  defp common_strict_output_modes([]), do: []
 
   defp common_file_references([]), do: []
 
@@ -367,7 +378,8 @@ defmodule ExAgent.Models.Fallback do
 
   defp check_capabilities(model, messages, params) do
     with :ok <- Model.validate_file_references(model, messages),
-         :ok <- ModelProfile.check_request(profile(model), messages, params) do
+         :ok <- ModelProfile.check_request(profile(model), messages, params),
+         :ok <- StrictOutput.check_request(model, params) do
       :ok
     else
       {:error, reason} -> {:error, own_error(reason)}

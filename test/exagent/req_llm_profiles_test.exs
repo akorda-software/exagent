@@ -13,6 +13,7 @@ defmodule ExAgent.ReqLLMProfilesTest do
     Model,
     ModelRequestParameters,
     ModelSettings,
+    Output,
     Permissions,
     RequestError,
     Server,
@@ -36,6 +37,15 @@ defmodule ExAgent.ReqLLMProfilesTest do
     "required" => ["value"],
     "additionalProperties" => false
   }
+  @nullable_schema %{
+    "type" => "object",
+    "properties" => %{
+      "value" => %{"type" => "integer"},
+      "note" => %{"anyOf" => [%{"type" => "string", "minLength" => 2}, %{"type" => "null"}]}
+    },
+    "required" => ["value"]
+  }
+  @nullable_output %{"value" => 5, "note" => nil}
   @bridge_schema %{
     "type" => "object",
     "properties" => %{"value" => %{"type" => "string"}},
@@ -97,6 +107,17 @@ defmodule ExAgent.ReqLLMProfilesTest do
   defp model(:openai_responses_v1, url, opts),
     do: adapter([model: "openai:gpt-5.5", base_url: url <> "/v1"], opts)
 
+  defp model(:openai_chat_v1, url, opts) do
+    spec = %{
+      provider: :openai,
+      id: "strict-output-chat",
+      extra: %{wire: %{protocol: "openai_chat"}},
+      capabilities: %{tools: %{enabled: true}, reasoning: %{enabled: false}}
+    }
+
+    adapter([model: spec, base_url: url <> "/v1"], opts)
+  end
+
   defp adapter(base, opts) do
     Adapter.new(
       [api_key: "synthetic", total_timeout: 8000, http_options: [receive_timeout: 5000]]
@@ -151,6 +172,34 @@ defmodule ExAgent.ReqLLMProfilesTest do
 
   defp run(agent, mode, opts \\ []),
     do: ExAgent.run(agent, "go", Keyword.put(opts, :stream_text, mode != :buffered))
+
+  defp render(:openai_chat_v1, :buffered, turn) do
+    body = %{
+      id: "chat_fixture",
+      model: "strict-output-chat",
+      choices: [
+        %{index: 0, message: %{role: "assistant", content: turn.text}, finish_reason: "stop"}
+      ]
+    }
+
+    {200, [{"content-type", "application/json"}], Jason.encode!(body)}
+  end
+
+  defp render(:openai_chat_v1, :stream, turn) do
+    frames =
+      for {delta, finish} <- [{%{role: "assistant", content: turn.text}, nil}, {%{}, "stop"}] do
+        chunk = %{
+          id: "chat_fixture",
+          object: "chat.completion.chunk",
+          model: "strict-output-chat",
+          choices: [%{index: 0, delta: delta, finish_reason: finish}]
+        }
+
+        "data: #{Jason.encode!(chunk)}\n\n"
+      end
+
+    {200, [{"content-type", "text/event-stream"}], Enum.join(frames) <> "data: [DONE]\n\n"}
+  end
 
   defp render(profile, :buffered, turn) do
     body = if profile == :anthropic_messages_v1, do: anthropic(turn), else: responses(turn)
@@ -2307,6 +2356,219 @@ defmodule ExAgent.ReqLLMProfilesTest do
     assert Enum.any?(two["input"], &(&1["role"] == "assistant"))
   end
 
+  for mode <- [:buffered, :stream] do
+    @strict_mode mode
+
+    test "responses #{@strict_mode}: native strict output preserves nullable branches on the wire" do
+      url = serve(:openai_responses_v1, @strict_mode, [final(Jason.encode!(@nullable_output))])
+
+      agent =
+        ExAgent.new(
+          model: model(:openai_responses_v1, url, model: "openai:gpt-4o-mini"),
+          output: @nullable_schema,
+          output_mode: :native,
+          output_strict: true
+        )
+
+      assert {:ok, %{output: @nullable_output}} = run(agent, @strict_mode)
+
+      assert {:ok, %{output: %{strict: true, wire_schema: wire}}} =
+               ExAgent.preview_request(agent, "go")
+
+      assert wire == projected_nullable_schema(["note", "value"])
+      assert [{"/v1/responses", payload}] = requests()
+      if @strict_mode == :stream, do: assert(payload["stream"] == true)
+
+      assert payload["text"] == %{
+               "format" => %{
+                 "type" => "json_schema",
+                 "name" => "final_result",
+                 "strict" => true,
+                 "schema" => wire
+               }
+             }
+    end
+
+    test "anthropic #{@strict_mode}: native strict output uses the constrained JSON format" do
+      url = serve(:anthropic_messages_v1, @strict_mode, [final(Jason.encode!(@nullable_output))])
+
+      agent =
+        ExAgent.new(
+          model: model(:anthropic_messages_v1, url, reasoning_mode: :disabled),
+          output: @nullable_schema,
+          output_mode: :native,
+          output_strict: true
+        )
+
+      assert {:ok, %{output: @nullable_output}} = run(agent, @strict_mode)
+
+      assert {:ok, %{output: %{strict: true, wire_schema: wire}}} =
+               ExAgent.preview_request(agent, "go")
+
+      assert wire == projected_nullable_schema(["value"])
+      assert [{"/v1/messages", payload}] = requests()
+      if @strict_mode == :stream, do: assert(payload["stream"] == true)
+
+      assert payload["output_config"] == %{
+               "format" => %{"type" => "json_schema", "schema" => wire}
+             }
+    end
+
+    test "openai chat #{@strict_mode}: native strict response_format preserves the projected schema" do
+      url = serve(:openai_chat_v1, @strict_mode, [final(Jason.encode!(@nullable_output))])
+
+      agent =
+        ExAgent.new(
+          model: model(:openai_chat_v1, url),
+          output: @nullable_schema,
+          output_mode: :native,
+          output_strict: true
+        )
+
+      assert {:ok, %{output: @nullable_output}} = run(agent, @strict_mode)
+
+      assert {:ok, %{output: %{strict: true, wire_schema: wire}}} =
+               ExAgent.preview_request(agent, "go")
+
+      assert wire == projected_nullable_schema(["note", "value"])
+      assert [{"/v1/chat/completions", payload}] = requests()
+      if @strict_mode == :stream, do: assert(payload["stream"] == true)
+
+      assert payload["response_format"] == %{
+               "type" => "json_schema",
+               "json_schema" => %{"name" => "final_result", "strict" => true, "schema" => wire}
+             }
+    end
+
+    test "responses #{@strict_mode}: strict output tool branches keep R1.2 and function tool schemas" do
+      result = call(Jason.encode!(%{"arguments" => @nullable_output}), "result")
+      reply = turn(calls: [%{result | name: "render"}])
+      url = serve(:openai_responses_v1, @strict_mode, [reply, reply])
+      model = model(:openai_responses_v1, url, model: "openai:gpt-4o-mini")
+      explicit = Output.tool(@nullable_schema, name: "report")
+
+      function =
+        Output.function("render", @nullable_schema, fn data, _ -> {:ok, %{"rendered" => data}} end)
+
+      open = tool(@nullable_schema)
+      closed = %{tool(@object) | name: "closed"}
+
+      opts = [model: model, output: [explicit, function], tools: [open, closed]]
+      default = ExAgent.new(opts)
+      strict = ExAgent.new([output_strict: true] ++ opts)
+
+      for agent <- [default, strict] do
+        assert {:ok, %{output: %{"rendered" => @nullable_output}, output_name: "render"}} =
+                 run(agent, @strict_mode)
+      end
+
+      assert {:ok, %{output: %{strict: true, wire_schema: schemas, tools: tools}}} =
+               ExAgent.preview_request(strict, "go")
+
+      assert Enum.all?(tools, &(&1.parameters_json_schema == @nullable_schema))
+      assert [{"/v1/responses", before}, {"/v1/responses", after_strict}] = requests()
+
+      if @strict_mode == :stream do
+        assert before["stream"] == true
+        assert after_strict["stream"] == true
+      end
+
+      before_tools = Map.new(before["tools"], &{&1["name"], &1})
+      strict_tools = Map.new(after_strict["tools"], &{&1["name"], &1})
+
+      for name <- ~w(effect closed), do: assert(before_tools[name] == strict_tools[name])
+      assert strict_tools["effect"]["strict"] == false
+      assert strict_tools["closed"]["strict"] == true
+
+      for name <- ~w(report render) do
+        assert before_tools[name]["strict"] == false
+        assert before_tools[name]["parameters"]["properties"]["arguments"] == @nullable_schema
+        assert strict_tools[name]["strict"] == true
+        assert strict_tools[name]["parameters"] == schemas[name]
+        assert schemas[name]["required"] == ["arguments"]
+        assert schemas[name]["additionalProperties"] == false
+
+        assert schemas[name]["properties"]["arguments"] ==
+                 projected_nullable_schema(["note", "value"])
+      end
+    end
+  end
+
+  test "responses: a provider refusal is a typed error under strict output" do
+    message = %{
+      "id" => "refusal_item",
+      "type" => "message",
+      "role" => "assistant",
+      "status" => "completed",
+      "content" => [%{"type" => "refusal", "refusal" => "synthetic refusal"}]
+    }
+
+    body = %{responses(turn([])) | "output" => [message]}
+    reply = {200, [{"content-type", "application/json"}], Jason.encode!(body)}
+    url = serve(:openai_responses_v1, :buffered, [reply, reply])
+    model = model(:openai_responses_v1, url, model: "openai:gpt-4o-mini")
+
+    for mode <- [:native, :tool] do
+      agent =
+        ExAgent.new(
+          model: model,
+          output: @nullable_schema,
+          output_mode: mode,
+          output_strict: true
+        )
+
+      assert {:error,
+              %ExAgent.RunError{
+                reason:
+                  {:model_request_failed,
+                   %RequestError{
+                     reason: {:unsupported, :refused_output},
+                     partial_response: %{usage: %{input_tokens: 11, output_tokens: 7}}
+                   }},
+                partial: %{request_count: 1, output: nil}
+              }} = run(agent, :buffered)
+    end
+
+    assert [{"/v1/responses", _}, {"/v1/responses", _}] = requests()
+  end
+
+  test "responses: the default native output retains the 3.0 reasoning-prefix format digest" do
+    raw = Jason.encode!(@nullable_output)
+    reply = signed_turn(:openai_responses_v1, @encrypted, text: raw)
+    url = serve(:openai_responses_v1, :buffered, [reply, reply])
+    model = prefix_model(:openai_responses_v1, url)
+    opts = [model: model, output: @nullable_schema, output_mode: :native]
+
+    format = %{
+      type: "json_schema",
+      json_schema: %{name: "final_result", strict: false, schema: @nullable_schema}
+    }
+
+    digest =
+      :sha256
+      |> :crypto.hash(:erlang.term_to_binary(format, [:deterministic]))
+      |> Base.encode16(case: :lower)
+
+    for agent <- [ExAgent.new(opts), ExAgent.new([output_strict: false] ++ opts)] do
+      assert {:ok, %{messages: [_, response]}} = run(agent, :buffered)
+
+      assert get_in(response.continuation, ~w(message_metadata exagent_reasoning_prefix format)) ==
+               digest
+    end
+
+    assert [{_, payload}, {_, repeated}] = requests()
+    assert repeated == payload
+    assert payload["text"]["format"]["strict"] == false
+    assert payload["text"]["format"]["schema"] == @nullable_schema
+  end
+
+  defp projected_nullable_schema(required) do
+    @nullable_schema
+    |> put_in(["properties", "note", "anyOf"], [%{"type" => "string"}, %{"type" => "null"}])
+    |> Map.put("required", required)
+    |> Map.put("additionalProperties", false)
+  end
+
   test "anthropic: native output sends output_config.format and replays its history" do
     for mode <- [:buffered, :stream, :fragmented], reasoning <- [:disabled, :enabled] do
       thinking = if reasoning == :enabled, do: [{"Plan.", "sig-#{mode}"}], else: []
@@ -2546,6 +2808,45 @@ defmodule ExAgent.ReqLLMProfilesTest do
 
     assert error.reason == {:unsupported, :modality}
     assert requests() == []
+  end
+
+  test "responses: prompted unions allow text output instead of sending tool_choice required" do
+    first = %{
+      type: "object",
+      properties: %{code: %{type: "string"}},
+      required: ["code"],
+      additionalProperties: false
+    }
+
+    second = %{
+      type: "object",
+      properties: %{question: %{type: "string"}},
+      required: ["question"],
+      additionalProperties: false
+    }
+
+    union = [Output.tool(first, name: "answer"), Output.tool(second, name: "clarify")]
+    tool = Tool.new(name: "lookup", takes_ctx: false, call: fn _ -> {:ok, "found"} end)
+    reply = turn(text: ~s({"answer":{"code":"ok"}}))
+    url = serve(:openai_responses_v1, :buffered, [reply, reply])
+    model = model(:openai_responses_v1, url, model: "openai:gpt-4o-mini")
+
+    for tools <- [[], [tool]] do
+      agent =
+        ExAgent.new(
+          model: model,
+          output: union,
+          output_mode: :prompted,
+          tools: tools
+        )
+
+      assert {:ok, %{output: %{"code" => "ok"}, output_name: "answer"}} =
+               ExAgent.run(agent, "go")
+    end
+
+    assert [{"/v1/responses", no_tools}, {"/v1/responses", with_tools}] = requests()
+    assert no_tools["tool_choice"] != "required"
+    assert with_tools["tool_choice"] == "auto"
   end
 
   defp prompt, do: Message.new_request([%Part.User{content: "go"}])

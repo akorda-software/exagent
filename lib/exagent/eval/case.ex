@@ -201,7 +201,7 @@ defmodule ExAgent.Eval.Case do
   A C7 workflow record returns `{:error, {:unsupported, :continuation_workflow}}`.
   Invalid options raise `ArgumentError` before the redactor runs.
 
-  To reproduce offline, [record a v4 fixture](testing.md#turn-a-production-failure-into-a-ci-case)
+  To reproduce offline, [record a version 1 fixture](testing.md#turn-a-production-failure-into-a-ci-case)
   with an explicit test model and tool substitutes. A terminal captures an
   outcome and the retained history. Fixture matching needs the full model
   requests made by the test harness.

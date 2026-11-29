@@ -4,7 +4,7 @@ defmodule Mix.Tasks.Exagent.Qualify do
   alias ExAgent.Mix.MachineOutput
   alias ExAgent.Qualification
 
-  @shortdoc "Run protocol checks against a model endpoint"
+  @shortdoc "Run protocol and structured output checks against a model endpoint"
   @moduledoc stability: :candidate
   @moduledoc """
   Run seven small checks with stock ReqLLM and the model's automatic ExAgent profile.
@@ -13,6 +13,12 @@ defmodule Mix.Tasks.Exagent.Qualify do
 
       mix exagent.qualify --model openai:gpt-4o-mini
       mix exagent.qualify --model openai:gpt-4o-mini --base-url http://localhost:8080/v1 --json --yes
+      mix exagent.qualify --model openai:gpt-4o-mini --suite structured_output --json
+
+  `--suite protocol` is the default. `--suite structured_output` measures
+  five schema shapes across the output modes, formats, repair policies and
+  strict options the model supports. `--suite all` runs both suites. Each
+  applicable structured cell allows one corrective retry.
 
   The task asks before sending model requests. Use `--yes` to consent without a
   prompt. With `--base-url`, the task sends configured provider credentials
@@ -28,21 +34,20 @@ defmodule Mix.Tasks.Exagent.Qualify do
   @switches [
     model: [:string, :keep],
     base_url: [:string, :keep],
+    suite: [:string, :keep],
     json: [:boolean, :keep],
     yes: [:boolean, :keep]
   ]
   @moduledoc mix_switches: @switches
+  @suites %{"protocol" => :protocol, "structured_output" => :structured_output, "all" => :all}
 
   @impl true
   def run([flag]) when flag in ["--help", "-h"], do: Mix.Task.run("help", ["exagent.qualify"])
 
   def run(args) do
     opts = options!(args)
-    consent!(opts)
 
-    result = if opts[:json], do: MachineOutput.run(fn _ -> qualify(opts) end), else: qualify(opts)
-
-    case result do
+    case qualify(opts, opts[:suite]) do
       {:ok, report} ->
         print(report, opts[:json])
         if report.status == :fail, do: Mix.raise("Required model qualification checks failed.")
@@ -59,28 +64,54 @@ defmodule Mix.Tasks.Exagent.Qualify do
     end
   end
 
-  defp qualify(opts) do
+  defp qualify(opts, :protocol) do
+    consent!(opts, Qualification.limits())
+
+    report_output(opts, fn ->
+      start_app!()
+      Qualification.run(opts[:model], opts[:base_url])
+    end)
+  end
+
+  defp qualify(opts, suite) do
+    prepare = fn ->
+      start_app!()
+      Qualification.prepare(opts[:model], opts[:base_url], suite)
+    end
+
+    with {:ok, plan} <- report_output(opts, prepare) do
+      consent!(opts, plan.limits)
+      report_output(opts, fn -> {:ok, Qualification.run(plan)} end)
+    end
+  end
+
+  defp report_output(opts, fun),
+    do: if(opts[:json], do: MachineOutput.run(fn _ -> fun.() end), else: fun.())
+
+  defp start_app! do
     Mix.Task.run("app.config", ["--no-compile"])
 
     case Application.ensure_all_started(:exagent) do
       {:ok, _} -> :ok
       {:error, {app, _}} -> Mix.raise("Could not start #{app} for qualification.")
     end
-
-    Qualification.run(opts[:model], opts[:base_url])
   end
 
   defp options!(args) do
     {opts, rest, invalid} = OptionParser.parse(args, strict: @switches)
     model = opts[:model]
+    suite = Map.get(@suites, Keyword.get(opts, :suite, "protocol"))
 
     unless rest == [] and invalid == [] and Keyword.keys(opts) == Enum.uniq(Keyword.keys(opts)) and
+             suite != nil and
              is_binary(model) and Regex.match?(~r/\A[a-z][a-z0-9_-]*:[^\s[:cntrl:]]+\z/u, model) do
-      Mix.raise("Usage: mix exagent.qualify --model P:ID [--base-url URL] [--json] [--yes]")
+      Mix.raise(
+        "Usage: mix exagent.qualify --model P:ID [--base-url URL] [--suite protocol|structured_output|all] [--json] [--yes]"
+      )
     end
 
     validate_base_url!(opts[:base_url])
-    opts
+    Keyword.put(opts, :suite, suite)
   end
 
   defp validate_base_url!(nil), do: :ok
@@ -106,10 +137,10 @@ defmodule Mix.Tasks.Exagent.Qualify do
       end
   end
 
-  defp consent!(opts) do
+  defp consent!(opts, %{requests: requests, output_tokens: tokens}) do
     unless opts[:yes] do
-      %{requests: requests, output_tokens: tokens} = Qualification.limits()
       endpoint = opts[:base_url] || "the configured provider endpoint"
+      suite = if opts[:suite] == :protocol, do: "", else: " for the #{opts[:suite]} suite"
 
       credential_notice =
         if opts[:base_url],
@@ -117,7 +148,7 @@ defmodule Mix.Tasks.Exagent.Qualify do
           else: ""
 
       Mix.shell().error(
-        "Send up to #{requests} model requests for #{opts[:model]} to #{endpoint} " <>
+        "Send up to #{requests} model requests for #{opts[:model]} to #{endpoint}#{suite} " <>
           "with up to #{tokens} output tokens per request? Provider charges may apply." <>
           credential_notice <> " [y/N]"
       )
@@ -139,6 +170,12 @@ defmodule Mix.Tasks.Exagent.Qualify do
 
       Mix.shell().info(
         "[#{row.status}] #{row.id}#{optional}  #{row.requests} HTTP attempts  #{format_diagnostic(row.diagnostic)}"
+      )
+    end
+
+    for row <- Map.get(report, :structured_output, []) do
+      Mix.shell().info(
+        "[#{row.status}] #{row.id}  #{row.requests} HTTP attempts  #{row.latency_ms} ms  #{format_diagnostic(row.diagnostic)}"
       )
     end
 

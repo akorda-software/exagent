@@ -47,10 +47,16 @@ module docs before using a member, option, field, variant or Mix switch.
 
 ### Candidate structured output
 
-- Use `output_repair: :lenient` (candidate) with completed `:native` and
-  `:prompted` responses. Use `output_schema_format: :compact` (candidate)
-  to shorten the `:prompted` instruction. Frame 3 binds both options when
-  enabled. Keep the same policy and schema when resuming.
+- Use `output_strict: true` (candidate) with modes listed in
+  the profile's `strict_output_modes` field (candidate). Inspect the provider
+  projection in `preview.output.wire_schema`. JSV and any Ecto changeset still apply.
+- Use `output_repair: :lenient` (candidate) on structured `:tool`, `:native`, or
+  `:prompted` output. Output tools align decoded arguments after the mandatory tool-argument envelope check and
+  retain the original call for replay. Text repair can skip one initial
+  closed `<think>` block and validate an object from its suffix. Prompted
+  previews wait for the closing tag. Use `output_schema_format: :compact`
+  (candidate) to shorten the `:prompted` instruction. Frame 3 binds active
+  output policy. Keep the same policy and schema when resuming.
 - For a `:prompted` union (candidate), use
   `ExAgent.Output.tool(Schema, name: "invoice")` for a short outer key.
   Unnamed modules use `final_result_<name>`. Ask for one branch wrapper such as
@@ -65,7 +71,25 @@ module docs before using a member, option, field, variant or Mix switch.
 - Use `output_stream: [stream_text_fields: [:summary], not_null: [:vendor]]`
   (candidate) to publish text prefixes once `vendor` is complete and non-null.
   Stream drafts remain provisional. Read `result.output_checks` (candidate)
-  for advisory verdicts on the final accepted value.
+  for advisory verdicts on the final accepted value. In the candidate
+  `[:exagent, :output, :checks]` event, `failed_checks` and `error_checks`
+  list names in declaration order.
+
+### Measure output and request stability
+
+- In an Eval suite, use `Eval.output_checks/1` (candidate) for named
+  output verdicts, `Eval.tool_sequence/2` (candidate) for chronological
+  function calls and `Eval.budget/1` (candidate) for exact host counters and
+  estimated cost limits. An unknown cost fails an explicit cost limit.
+- Use `Message.Usage.cache_hit_ratio/1` (candidate) with qualified usage.
+  The ratio requires complete input and cache read coverage, plus complete
+  cache write coverage when creation tokens contribute to the denominator.
+- Use `ExAgent.Case.assert_stable_prefix/3` (candidate) with a Test agent
+  or a factory to check the first request across runs and consecutive
+  projections within each run.
+- With provider consent, use `mix exagent.qualify --model P:ID --suite structured_output --json` (candidate)
+  to record schema acceptance, repairs, retries, instruction bytes and latency
+  across the supported profile modes.
 
 ## Common LLM traps
 

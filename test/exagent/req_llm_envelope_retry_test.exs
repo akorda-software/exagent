@@ -274,6 +274,139 @@ defmodule ExAgent.ReqLLMEnvelopeRetryTest do
     refute_received {:effect, _, _}
   end
 
+  for mode <- [:buffered, :stream] do
+    @mode mode
+
+    test "lenient output in #{mode} still rejects fatal R1.2 arguments before output validation" do
+      invalid = [
+        ~s({"arguments":{"label":"bad","count":"7"}),
+        "[]",
+        ~s({"arguments":{"label":"bad","count":"7",}})
+      ]
+
+      duplicate = ~s({"arguments":{"label":"bad","count":"7","count":"8"}})
+      # Only buffered Responses exposes the original string to R1.2.
+      invalid = if @mode == :buffered, do: [duplicate | invalid], else: invalid
+
+      for json <- invalid do
+        bad = batch([call(@before, json, "final_result")])
+
+        good =
+          batch([call(@corrected, ~s({"arguments":{"label":"ok","count":"7"}}), "final_result")])
+
+        {model, peer} = serve(Enum.at(@profiles, 2), @mode, [bad, good])
+
+        agent =
+          ExAgent.new(
+            model: model,
+            output: @output_schema,
+            output_repair: :lenient,
+            capabilities: [%Observe{owner: self()}]
+          )
+
+        assert_invalid(run(agent, @mode), 1)
+        assert length(MCPHTTPServer.journal(peer)) == 1
+        refute_received {:model_hook, _}
+      end
+    end
+
+    test "lenient output in #{mode} preserves the Anthropic arguments on corrective replay" do
+      original = %{"arguments" => %{"label" => "repeat", "count" => "7"}}
+      first = batch([call(@before, Jason.encode!(original), "final_result")])
+
+      second =
+        batch([
+          call(@corrected, ~s({"arguments":{"label":"accepted","count":"8"}}), "final_result")
+        ])
+
+      {model, peer} = serve(Enum.at(@profiles, 3), @mode, [first, second])
+
+      agent =
+        ExAgent.new(
+          model: model,
+          output: @output_schema,
+          output_repair: :lenient,
+          output_validators: [
+            {:pure,
+             fn
+               %{"label" => "repeat", "count" => 7} -> {:retry, "Choose another label"}
+               %{"label" => "accepted", "count" => 8} -> :ok
+             end}
+          ]
+        )
+
+      assert {:ok,
+              %{
+                output: %{"label" => "accepted", "count" => 8},
+                request_count: 2,
+                output_repair: %{kinds: [:string_to_integer]}
+              } = result} = run(agent, @mode)
+
+      assert [_, %{json: replay, body: body}] = MCPHTTPServer.journal(peer)
+      assert {[original], ["Choose another label"]} == exchange(:messages, replay)
+      assert body =~ Jason.encode!(original)
+
+      assert {:ok, [_, response | _] = restored} =
+               Message.from_json(Message.to_json(result.messages))
+
+      assert restored == result.messages
+      assert [saved] = Response.tool_calls(response)
+      assert Jason.encode!(saved.args) == Jason.encode!(original["arguments"])
+      assert saved.metadata["arguments_codec"] == @enveloped
+    end
+  end
+
+  test "only admitted output tools align data after normal envelope and function retries" do
+    function = batch([call(@before, ~s({"arguments":{"value":"7"}}))])
+    flat = batch([call(@sibling, ~s({"label":"kept","count":"7"}), "final_result")])
+
+    valid =
+      batch([call(@corrected, ~s({"arguments":{"label":"kept","count":"7"}}), "final_result")])
+
+    {model, peer} = serve(hd(@profiles), :buffered, [function, flat, valid])
+
+    agent =
+      ExAgent.new(
+        model: model,
+        tools: [tool()],
+        output: @output_schema,
+        output_repair: :lenient,
+        capabilities: [%Observe{owner: self()}]
+      )
+
+    assert {:ok,
+            %{
+              output: %{"label" => "kept", "count" => 7},
+              request_count: 3,
+              output_repair: %{kinds: [:string_to_integer]}
+            } = result} = ExAgent.run(agent, "go")
+
+    refute_received {:effect, _, _}
+    assert_received {:model_hook, [@before]}
+    assert_received {:model_hook, [@corrected]}
+    refute_received {:model_hook, _}
+    assert [_, _, %{json: replay}] = MCPHTTPServer.journal(peer)
+    {arguments, returns} = exchange(:chat, replay)
+
+    assert arguments == [
+             %{"arguments" => %{"value" => "7"}},
+             %{"label" => "kept", "count" => "7"}
+           ]
+
+    assert [function_error, envelope_error] = returns
+    assert function_error =~ "/value"
+    assert envelope_error =~ @shape
+
+    parts = Message.parts(result.messages)
+
+    assert Enum.any?(
+             parts,
+             &match?(%Part.ToolReturn{tool_name: "effect", status: :validation_error}, &1)
+           )
+
+    assert Enum.any?(parts, &match?(%Part.Retry{tool_name: "final_result"}, &1))
+  end
+
   for backend <- [:ets, :postgres] do
     @backend backend
     if backend == :postgres, do: @tag(:postgres)

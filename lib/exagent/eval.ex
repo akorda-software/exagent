@@ -83,7 +83,7 @@ defmodule ExAgent.Eval do
   }
 
   alias ExAgent.Eval.ToolArguments
-  alias ExAgent.{Fixture, Message}
+  alias ExAgent.{Fixture, Message, Options}
   alias ExAgent.Message.{Part, Response}
   alias ExAgent.Tool.OutputLimit
 
@@ -1175,6 +1175,294 @@ defmodule ExAgent.Eval do
     do: {false, reason}
 
   defp partial_call_count(_, _, reason), do: {:error, reason}
+
+  @output_checks_options [:only, require_present: true, name: "output_checks", threshold: 1.0]
+  @doc stability: :candidate, validated_options: {@output_checks_options, []}
+  @doc """
+  Score the fraction of selected output checks that passed. Use `:only` to
+  select a nonempty list of names. With `:require_present` (the default),
+  absent selected names count as unpassed checks and no evidence scores zero.
+  Set it to `false` to score only present checks and earn one when none are
+  present. Reasons name absent required checks, failures and errors.
+  `:name` labels the evaluator and `:threshold` defaults to `1.0`.
+  """
+  @spec output_checks(keyword()) :: Evaluator.t()
+  def output_checks(opts \\ []) do
+    label = "Eval.output_checks"
+    opts = measurement_options!(opts, label, @output_checks_options)
+    only = opts[:only]
+    require_present = opts[:require_present]
+
+    if Keyword.has_key?(opts, :only) do
+      Options.check!(
+        match?([_ | _], only) and not List.improper?(only) and Enum.all?(only, &is_atom/1),
+        label,
+        :only,
+        "a nonempty list of atom names"
+      )
+    end
+
+    Options.check!(is_boolean(require_present), label, :require_present, "a boolean")
+    only = if only, do: Enum.sort(Enum.uniq(only))
+
+    builtin_evaluator(
+      opts[:name],
+      &output_check_score(&1, only, require_present),
+      {:output_checks, 1},
+      [only, require_present],
+      opts
+    )
+  end
+
+  defp output_check_score(outcome, only, require_present) do
+    checks =
+      case outcome do
+        %{result: %{output_checks: checks}} when is_map(checks) -> checks
+        _ -> %{}
+      end
+
+    checks = if only, do: Map.take(checks, only), else: checks
+
+    missing =
+      if only && require_present, do: Enum.reject(only, &Map.has_key?(checks, &1)), else: []
+
+    total = map_size(checks) + length(missing)
+
+    if total == 0 do
+      reason =
+        if only, do: "no selected output checks are present", else: "no output checks are present"
+
+      {if(require_present, do: 0.0, else: 1.0), reason}
+    else
+      names =
+        checks
+        |> Enum.sort()
+        |> Enum.group_by(fn {_, verdict} -> verdict.status end, &elem(&1, 0))
+        |> Map.put(:missing, missing)
+
+      score = length(Map.get(names, :passed, [])) / total
+
+      reason =
+        for {status, label} <- [
+              failed: "failed checks",
+              error: "checks with errors",
+              missing: "missing checks"
+            ],
+            checks = Map.get(names, status, []),
+            checks != [],
+            do: "#{label} #{Enum.map_join(checks, ", ", &inspect/1)}"
+
+      {score, if(reason != [], do: Enum.join(reason, ". "))}
+    end
+  end
+
+  @tool_sequence_options [match: :exact, name: "tool_sequence", threshold: 1.0]
+  @doc stability: :candidate, validated_options: {@tool_sequence_options, []}
+  @doc """
+  Compare function tool calls in chronological order from an agent run or
+  scenario. Output tool submissions and their retries are excluded.
+  `:exact` (the default) checks the complete sequence, `:in_order` checks
+  for a subsequence, and `:any_order` compares frequencies.
+  `:name` labels the evaluator and `:threshold` defaults to `1.0`.
+  """
+  @spec tool_sequence([String.t()], keyword()) :: Evaluator.t()
+  def tool_sequence(names, opts \\ []) do
+    label = "Eval.tool_sequence"
+    opts = measurement_options!(opts, label, @tool_sequence_options)
+    mode = opts[:match]
+
+    Options.check!(
+      is_list(names) and not List.improper?(names) and Enum.all?(names, &tool_sequence_name?/1),
+      label,
+      :names,
+      "a list of nonempty UTF-8 tool names"
+    )
+
+    Options.check!(
+      mode in [:exact, :in_order, :any_order],
+      label,
+      :match,
+      ":exact, :in_order or :any_order"
+    )
+
+    builtin_evaluator(
+      opts[:name],
+      &tool_sequence_score(&1, names, mode),
+      {:tool_sequence, 1},
+      [names, mode],
+      opts
+    )
+  end
+
+  defp tool_sequence_name?(name), do: is_binary(name) and name != "" and String.valid?(name)
+
+  defp tool_sequence_score(outcome, names, mode) do
+    histories = sequence_histories!(outcome)
+
+    actual =
+      Enum.flat_map(histories, fn {messages, output_name} ->
+        function_tool_names(messages, output_name)
+      end)
+
+    omitted? =
+      Enum.any?(histories, fn {messages, _} -> Enum.any?(messages, &response_parts_omitted?/1) end)
+
+    case {sequence_matches?(mode, names, actual), omitted?} do
+      {true, false} ->
+        true
+
+      {true, true} when mode == :in_order ->
+        true
+
+      {_, true} ->
+        {:error, "model response parts were omitted"}
+
+      {false, false} ->
+        {false, "expected #{inspect(names)}, observed #{inspect(actual)} (#{mode})"}
+    end
+  end
+
+  defp sequence_histories!(%{trajectory: turns}),
+    do: Enum.map(turns, &{&1.messages, terminal_output_tool(&1)})
+
+  defp sequence_histories!(%{result: %{steps: _}}),
+    do: raise(ArgumentError, "tool_sequence requires a single agent run or scenario")
+
+  defp sequence_histories!(outcome),
+    do: [{tool_history!(outcome, nil, "tool_sequence"), terminal_output_tool(outcome.result)}]
+
+  defp terminal_output_tool(%{output_mode: :tool, output_name: name}), do: name
+  defp terminal_output_tool(_), do: nil
+
+  defp function_tool_names(messages, output_name) do
+    {_, names, _} =
+      Enum.reduce(Enum.reverse(messages), {[], [], output_name}, fn
+        %Message.Request{parts: replies}, {_, names, output} ->
+          {replies, names, output}
+
+        %Response{parts: parts}, {replies, names, output} ->
+          names =
+            if excluded_sequence_batch?(replies, output) do
+              names
+            else
+              calls =
+                for %Part.ToolCall{tool_name: name, kind: kind} <- parts,
+                    kind != :output,
+                    do: name
+
+              calls ++ names
+            end
+
+          {[], names, nil}
+      end)
+
+    names
+  end
+
+  # An accepted output tool owns the terminal batch. Tool-linked Retry parts
+  # come from output validation or envelope correction before function dispatch.
+  defp excluded_sequence_batch?(replies, output_name) do
+    Enum.any?(replies, fn
+      %Part.Retry{tool_name: name} when is_binary(name) ->
+        true
+
+      %Part.ToolReturn{tool_name: ^output_name, status: :succeeded} when is_binary(output_name) ->
+        true
+
+      _ ->
+        false
+    end)
+  end
+
+  defp sequence_matches?(:exact, names, actual), do: names == actual
+
+  defp sequence_matches?(:any_order, names, actual),
+    do: Enum.frequencies(names) == Enum.frequencies(actual)
+
+  defp sequence_matches?(:in_order, names, actual), do: subsequence?(names, actual)
+
+  defp subsequence?([], _), do: true
+  defp subsequence?([name | names], [name | actual]), do: subsequence?(names, actual)
+  defp subsequence?(names, [_ | actual]), do: subsequence?(names, actual)
+  defp subsequence?(_, []), do: false
+
+  @budget_dimensions [:requests, :tool_calls, :cost_cents]
+  @budget_options @budget_dimensions ++ [name: "budget", threshold: 1.0]
+  @doc stability: :candidate, validated_options: {@budget_options, []}
+  @doc """
+  Check upper limits on the run's exact request and tool call counts or its
+  full estimated cost in cents. Supply at least one of `:requests`,
+  `:tool_calls` and `:cost_cents`. An unknown cost fails a cost limit.
+  `:name` labels the evaluator and `:threshold` defaults to `1.0`.
+  """
+  @spec budget(keyword()) :: Evaluator.t()
+  def budget(opts) do
+    label = "Eval.budget"
+    opts = measurement_options!(opts, label, @budget_options)
+    limits = for key <- @budget_dimensions, Keyword.has_key?(opts, key), do: {key, opts[key]}
+
+    Options.check!(
+      limits != [],
+      label,
+      :limits,
+      "at least one of :requests, :tool_calls or :cost_cents"
+    )
+
+    for {key, limit} <- limits do
+      if key == :cost_cents do
+        Options.check!(is_number(limit) and limit >= 0, label, key, "a non-negative number")
+      else
+        Options.check!(is_integer(limit) and limit >= 0, label, key, "a non-negative integer")
+      end
+    end
+
+    builtin_evaluator(opts[:name], &budget_score(&1, limits), {:budget, 1}, limits, opts)
+  end
+
+  defp budget_score(outcome, limits) do
+    result = outcome[:result] || %{}
+    values = for {key, limit} <- limits, do: {key, budget_value(result, key), limit}
+
+    unknown =
+      for {key, value, _} <- values, not is_number(value) or value < 0, do: "#{key} is unknown"
+
+    exceeded =
+      for {key, value, limit} <- values,
+          is_number(value) and value > limit,
+          do: "#{key} #{value} exceeds the limit of #{limit}"
+
+    cond do
+      unknown != [] -> {:error, Enum.join(unknown ++ exceeded, ". ")}
+      exceeded != [] -> {false, Enum.join(exceeded, ". ")}
+      true -> true
+    end
+  end
+
+  defp budget_value(result, :requests), do: Map.get(result, :request_count)
+  defp budget_value(%{cost_status: :unknown}, :cost_cents), do: nil
+  defp budget_value(result, key), do: Map.get(result, key)
+
+  defp measurement_options!(opts, label, allowed) do
+    opts = Options.validate!(opts, label, allowed)
+    name = opts[:name]
+    threshold = opts[:threshold]
+
+    Options.check!(
+      is_binary(name) and String.valid?(name) and String.trim(name) != "",
+      label,
+      :name,
+      "a nonblank UTF-8 name"
+    )
+
+    Options.check!(
+      is_number(threshold) and threshold >= 0 and threshold <= 1,
+      label,
+      :threshold,
+      "a number from 0 through 1"
+    )
+
+    opts
+  end
 
   @doc candidate_options: [:step]
   @doc """

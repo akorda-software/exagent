@@ -21,6 +21,7 @@ defmodule ExAgent.QualifyTest do
       assert {out, 0} = cli([flag])
       assert out =~ "Run seven small checks with stock ReqLLM"
       assert out =~ "mix exagent.qualify --model openai:gpt-4o-mini"
+      assert out =~ "--suite structured_output"
     end
   end
 
@@ -38,6 +39,9 @@ defmodule ExAgent.QualifyTest do
       {server, url} = server(@wire, script(@mode))
       {json, 0} = cli(@model, url)
       report = Jason.decode!(json)
+
+      assert Enum.sort(Map.keys(report)) ==
+               ~w(cases cost model output_mode profile request_limit requests status version)
 
       assert %{
                "version" => 1,
@@ -228,6 +232,173 @@ defmodule ExAgent.QualifyTest do
     assert MCPHTTPServer.journal(server) == []
   end
 
+  test "structured output consent reflects its profile and the selected suite" do
+    {server, url} = server(:chat, [])
+
+    for {suite, limit} <- [{"structured_output", 40}, {"all", 42}, {"protocol", 10}] do
+      prompt =
+        capture_io(:stderr, fn ->
+          assert capture_io("n\n", fn ->
+                   assert_raise Mix.Error, ~r/Qualification declined/, fn ->
+                     Qualify.run([
+                       "--model",
+                       @text_only,
+                       "--base-url",
+                       url,
+                       "--suite",
+                       suite,
+                       "--json"
+                     ])
+                   end
+                 end) == ""
+        end)
+
+      assert prompt =~ "up to #{limit} model requests"
+      assert prompt =~ url
+      assert MCPHTTPServer.journal(server) == []
+    end
+  end
+
+  test "the full Responses matrix reports supported cells, repairs and retries on loopback" do
+    {:ok, seen} = Agent.start_link(fn -> %{} end)
+
+    {server, url} =
+      start_server(:responses, fn request ->
+        [_, id, schema, mode] =
+          Regex.run(
+            ~r/structured_output ((flat|nested_optional|enum|union|object_list)_(tool|native|prompted)_\w+)/,
+            request.body
+          )
+
+        attempt =
+          Agent.get_and_update(seen, fn seen ->
+            next = Map.get(seen, id, 0) + 1
+            {next, Map.put(seen, id, next)}
+          end)
+
+        render(:responses, request.json, structured_turn(id, schema, mode, attempt))
+      end)
+
+    {json, 0} =
+      cli([
+        "--model",
+        @responses,
+        "--base-url",
+        url,
+        "--suite",
+        "structured_output",
+        "--json",
+        "--yes"
+      ])
+
+    assert %{
+             "version" => 1,
+             "suite" => "structured_output",
+             "status" => "pass",
+             "requests" => 57,
+             "request_limit" => 112,
+             "cases" => [],
+             "structured_output" => rows
+           } = Jason.decode!(json)
+
+    assert length(rows) == 120
+    assert length(Enum.uniq_by(rows, & &1["id"])) == 120
+    assert Enum.frequencies_by(rows, & &1["status"]) == %{"pass" => 56, "not_applicable" => 64}
+    assert length(MCPHTTPServer.journal(server)) == 57
+
+    assert MapSet.new(Enum.map(rows, & &1["schema"])) ==
+             MapSet.new(~w(flat nested_optional enum union object_list))
+
+    for row <- rows do
+      assert Enum.sort(Map.keys(row)) ==
+               ~w(diagnostic first_attempt_valid id latency_ms mode repair repair_kinds repaired_valid requests retries schema schema_format schema_instruction_bytes status strict)
+
+      assert is_integer(row["latency_ms"]) and row["latency_ms"] >= 0
+
+      if row["status"] == "not_applicable" do
+        assert row["requests"] == 0
+        assert row["schema_instruction_bytes"] == 0
+        assert row["diagnostic"]["code"] != nil
+      else
+        assert row["requests"] == row["retries"] + 1
+        assert row["schema_instruction_bytes"] > 0 == (row["mode"] == "prompted")
+      end
+    end
+
+    cells = Map.new(rows, &{&1["id"], &1})
+
+    assert %{
+             "first_attempt_valid" => false,
+             "repaired_valid" => true,
+             "repair_kinds" => ["string_to_integer"],
+             "retries" => 0
+           } =
+             cells["flat_tool_json_schema_lenient_default"]
+
+    assert %{
+             "first_attempt_valid" => false,
+             "repaired_valid" => true,
+             "repair_kinds" => ["leading_think_block", "enum_normalization"]
+           } =
+             cells["enum_prompted_compact_lenient_default"]
+
+    assert %{
+             "first_attempt_valid" => false,
+             "repaired_valid" => false,
+             "retries" => 1,
+             "diagnostic" => %{"code" => "valid_after_retry"}
+           } =
+             cells["flat_prompted_json_schema_none_default"]
+
+    assert %{"status" => "pass", "first_attempt_valid" => true, "strict" => true} =
+             cells["nested_optional_native_json_schema_none_strict"]
+
+    assert cells["flat_prompted_compact_none_default"]["schema_instruction_bytes"] <
+             cells["flat_prompted_json_schema_none_default"]["schema_instruction_bytes"]
+
+    refute json =~ "synthetic-key"
+    refute json =~ url
+  end
+
+  test "all runs the protocol and caps failing structured cells at two requests" do
+    turns =
+      [final(Jason.encode!(Probe.output())), final("Hello.")] ++
+        List.duplicate(final("invalid"), 40)
+
+    {server, url} = server(:chat, turns)
+
+    {json, 1} =
+      cli(["--model", @text_only, "--base-url", url, "--suite", "all", "--json", "--yes"])
+
+    assert %{
+             "version" => 1,
+             "suite" => "all",
+             "status" => "fail",
+             "requests" => 42,
+             "request_limit" => 42,
+             "cases" => protocol,
+             "structured_output" => structured
+           } = Jason.decode!(json)
+
+    assert Enum.sum(Enum.map(protocol, & &1["requests"])) == 2
+
+    assert Enum.frequencies_by(structured, & &1["status"]) == %{
+             "fail" => 20,
+             "not_applicable" => 100
+           }
+
+    assert length(MCPHTTPServer.journal(server)) == 42
+
+    for %{"status" => "fail"} = cell <- structured do
+      assert %{
+               "mode" => "prompted",
+               "requests" => 2,
+               "retries" => 1,
+               "diagnostic" => %{"code" => "output_retries_exhausted"}
+             } = cell
+    end
+  end
+
   test "rejects an off-loopback HTTP override before asking for consent" do
     prompt =
       capture_io(:stderr, fn ->
@@ -272,6 +443,12 @@ defmodule ExAgent.QualifyTest do
 
     assert_raise Mix.Error, ~r/Usage/, fn ->
       Qualify.run(["--model", @openai, "--model", @openai, "--yes"])
+    end
+
+    for switches <- [["--suite", "unknown"], ["--suite", "all", "--suite", "protocol"]] do
+      assert_raise Mix.Error, ~r/Usage/, fn ->
+        Qualify.run(["--model", @openai, "--yes"] ++ switches)
+      end
     end
 
     assert_raise Mix.Error, ~r/without credentials/, fn ->
@@ -387,6 +564,37 @@ defmodule ExAgent.QualifyTest do
   defp envelope(args), do: Jason.encode!(%{"arguments" => args})
   defp final(text \\ Probe.receipt()), do: %{text: text, finish: "stop"}
 
+  defp structured_turn("flat_prompted_json_schema_none_default", _, _, 1), do: %{text: "invalid"}
+
+  defp structured_turn("enum_prompted_compact_lenient_default", _, _, _),
+    do: %{text: ~s(<think>{"state":"waiting"}</think>{"state":" READY "})}
+
+  defp structured_turn(id, schema, mode, _) do
+    flat = %{"label" => "lantern", "count" => 7}
+
+    output =
+      case schema do
+        "flat" -> flat
+        "nested_optional" -> %{"record" => %{"label" => "lumen", "note" => nil}}
+        "enum" -> %{"state" => "ready"}
+        "union" when mode == "prompted" -> %{"record" => flat}
+        "union" -> flat
+        "object_list" -> %{"items" => [flat]}
+      end
+
+    output =
+      if id == "flat_tool_json_schema_lenient_default",
+        do: %{output | "count" => "7"},
+        else: output
+
+    if mode == "tool" do
+      name = if schema == "union", do: "record", else: "final_result"
+      %{calls: [%{id: "call_result", name: name, json: envelope(output)}]}
+    else
+      %{text: Jason.encode!(output)}
+    end
+  end
+
   defp server(wire, turns) do
     queue = start_supervised!({Agent, fn -> turns end})
 
@@ -400,6 +608,10 @@ defmodule ExAgent.QualifyTest do
       end
     end
 
+    start_server(wire, handler)
+  end
+
+  defp start_server(wire, handler) do
     server = start_supervised!({MCPHTTPServer, owner: self(), handler: handler})
     base = String.replace_suffix(MCPHTTPServer.url(server), "/mcp", "")
     {server, if(wire == :messages, do: base, else: base <> "/v1")}

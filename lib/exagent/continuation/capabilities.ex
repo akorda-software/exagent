@@ -40,6 +40,8 @@ defmodule ExAgent.Continuation.Capabilities do
     {:request_change, "Changes to bound tools or model settings between requests", @agent_frames,
      {:unsupported, :composition_request_change}},
     {:prompted_map, "Prompted JSON map output", @agent_frames, @workflow_projection},
+    {:strict_output, "Provider-constrained structured output", @agent_frames,
+     {:unsupported, :continuation_strict_output}},
     {:output_repair, "Lenient structured output repair", @agent_frames,
      {:unsupported, :continuation_output_repair}},
     {:compact_output_schema, "Compact prompted output schema format", @agent_frames,
@@ -111,6 +113,8 @@ defmodule ExAgent.Continuation.Capabilities do
 
   def run_frame(%{continuation: nil}), do: :live
   def run_frame(state), do: frame(state.continuation_version, state.parent_run_id)
+
+  def structured_output(%{output_strict: true}, frame), do: check(:strict_output, frame)
 
   def structured_output(%{output_repair: :lenient}, frame), do: check(:output_repair, frame)
 

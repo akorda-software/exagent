@@ -144,18 +144,23 @@ defmodule ExAgent.Fixture.Dispatch do
     # settings (`timeout`) do not change the response and stay out.
     {:ok, binding} = Model.continuation_binding(model)
 
+    output = %{
+      mode: p.output_mode,
+      schema: p.output_object && p.output_object.json_schema,
+      allow_text: p.allow_text_output,
+      final_step: p.final_step
+    }
+
+    output =
+      if Map.get(p, :output_strict) == true, do: Map.put(output, :strict, true), else: output
+
     %{
       v: 1,
       model: %{system: Model.system(model), name: Model.model_name(model), binding: binding},
       messages: messages,
       instructions: Enum.map(p.instructions, &Map.from_struct/1),
       tools: Enum.map(p.function_tools ++ p.output_tools, &Tool.definition/1),
-      output: %{
-        mode: p.output_mode,
-        schema: p.output_object && p.output_object.json_schema,
-        allow_text: p.allow_text_output,
-        final_step: p.final_step
-      },
+      output: output,
       settings: settings && settings |> Map.from_struct() |> Map.delete(:timeout)
     }
     |> Jason.encode!(maps: :strict)

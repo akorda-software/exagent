@@ -186,6 +186,70 @@ defmodule ExAgent.OutputSchema.BuilderTest do
     assert_raise ArgumentError, fn -> Builder.put_description(builder, :note, "  \t") end
   end
 
+  test "enum edits reject incompatible declared types at the edit boundary" do
+    for {type, valid, invalid} <- [
+          {:string, ["first", "second"], [1, 2]},
+          {:integer, [1.0, 1, 2], [2.5]},
+          {:number, [1, 2.5], ["2.5"]},
+          {:boolean, [true, false], [0, 1]}
+        ] do
+      assert_raise ArgumentError, ~r/:enum.*declared type/, fn ->
+        Builder.put_field(Builder.new(), :x, type, enum: invalid)
+      end
+
+      assert_raise ArgumentError, ~r/:not_enum.*declared type/, fn ->
+        Builder.put_field(Builder.new(), :x, type, not_enum: invalid)
+      end
+
+      builder = Builder.put_field(Builder.new(), :x, type, required: true, not_enum: valid)
+
+      assert_raise ArgumentError, ~r/:enum.*declared type/, fn ->
+        Builder.put_enum(builder, :x, invalid)
+      end
+
+      assert_raise ArgumentError, ~r/:enum.*declared type/, fn ->
+        Builder.add_enum_values(builder, :x, invalid)
+      end
+    end
+  end
+
+  test "enum edits allow nil only for declared or implicit null alternatives" do
+    for {type, opts} <- [
+          {:string, []},
+          {:string, [required: true, nullable: true]},
+          {%{"type" => ["string", "null"]}, [required: true]},
+          {%{"anyOf" => [%{"type" => "null"}, %{"type" => "string"}]}, [required: true]}
+        ] do
+      builder = Builder.put_field(Builder.new(), :x, type, opts ++ [enum: ["first", nil]])
+
+      assert %{} =
+               Builder.build!(Builder.put_field(builder, :other, type, opts ++ [not_enum: [nil]]))
+
+      schema =
+        builder
+        |> Builder.put_enum(:x, ["second", nil])
+        |> Builder.add_enum_values(:x, [nil, "third"])
+        |> Builder.build!()
+
+      assert {:ok, _} = ExAgent.OutputSchema.validate(schema, %{"x" => nil})
+      assert {:ok, _} = ExAgent.OutputSchema.validate(schema, %{"x" => "third"})
+      assert {:error, _} = ExAgent.OutputSchema.validate(schema, %{"x" => 7})
+    end
+
+    for option <- [:enum, :not_enum] do
+      assert_raise ArgumentError, ~r/declared type/, fn ->
+        Builder.put_field(Builder.new(), :x, :string, [nullable: false] ++ [{option, [nil]}])
+      end
+    end
+
+    builder = Builder.new() |> Builder.put_field(:x, :string, required: true)
+    assert_raise ArgumentError, ~r/declared type/, fn -> Builder.put_enum(builder, :x, [nil]) end
+
+    assert_raise ArgumentError, ~r/declared type/, fn ->
+      Builder.add_enum_values(builder, :x, [nil])
+    end
+  end
+
   test "build validates every edit with JSV and enforces the 64 KiB limit" do
     builder = Builder.new() |> Builder.put_field(:value, :string, description: "x")
     size = builder |> Builder.build!() |> Jason.encode!() |> byte_size()

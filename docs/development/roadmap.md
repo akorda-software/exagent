@@ -20,6 +20,56 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
   solo-HexDocs. Todo el trabajo nuevo hacia `3.1.0` entra en la rama `3.1.0`
   bajo política aditiva/SemVer (sin rupturas en APIs estables).
 
+- **F10 — Medición de salida estructurada: Eval, caché, prefijo estable y `qualify` (2026-11-29, implementado en `3.1.0`, candidato).**
+  Añade los evaluadores candidatos `Eval.output_checks/1`, `Eval.tool_sequence/2`
+  (`:exact | :in_order | :any_order`) y `Eval.budget/1` (`unknown != 0`), la función
+  pura `Message.Usage.cache_hit_ratio/1` (sin alterar `%Eval.Result{}` ni el JSON v1
+  de `Eval.Report`), la aserción offline `ExAgent.Case.assert_stable_prefix/2..3` y
+  la suite opt-in `mix exagent.qualify --suite structured_output | all` (matriz de
+  5 esquemas con recibo `--json` y techo de consentimiento por perfil). Pasaron 360
+  pruebas y 2 propiedades offline, incluyendo loopback HTTP de OpenAI Responses (56
+  celdas aprobadas / 64 inaplicables, 57 peticiones reales) y texto (`--suite all`),
+  con `priv/api-stability.exs` 100 % aditivo respecto a `v3.0.0`. Verificación integral
+  F8–F10 (`.exagent-local/f8-f10-verify-report.md`): `bin/check --partitions 9` **19/19**
+  (4.573 pruebas + 15 propiedades, 4 Dialyzer 0 sin filtrar, 49/49 `documentation_probe.exs`),
+  PostgreSQL 17.4 **443/443**, Kino 12/12 y `bin/check-livebook`. Revisión final independiente
+  de Claude Fable 5.2 (`xhigh`, `.exagent-local/coordination/REVIEW-f8-f10-final-fable52.md`):
+  **APTO CON AJUSTES** (0 P1, 3 P2 y 10 P3); los 3 P2 y P3-1/2/3/6/7/8 se corrigieron tras la
+  revisión con verificación focal + Dialyzer + ExDoc, sin segunda revisión independiente.
+  Cualificación en vivo (`mix exagent.qualify --suite structured_output`, 2026-11-29): detectó y
+  permitió corregir `allow_text_output: false` en uniones `:prompted` (`HTTP 400` por
+  `tool_choice: "required"` en OpenAI Responses); tras el arreglo aprobaron al primer intento
+  `openai:gpt-6-luna` **56/56** (18/18 strict, `:compact` −41,1 % bytes),
+  `anthropic:claude-haiku-5-5` **46/46** (8/8 strict) y `google:gemini-3.5-flash-lite` **19/19**
+  celdas sin `HTTP 429` (11 con 429 de cuota gratuita). Pendiente cualificación en vivo en OpenAI
+  Chat y servidores locales.
+  [Diseño](../architecture/design.md#2026-11-29--medición-de-salida-estructurada-evaluadores-eval-ratio-de-caché-prefijo-estable-y-suite-qualify-f10-310) · [Spec](specs/F8-F10-structured-output-complete.md)
+
+- **F9 — Cierre de la reparación de salida (2026-11-29, implementado en `3.1.0`, candidato).**
+  Las tools de salida admiten `output_repair: :lenient` tras R1.2, comprobando
+  JSV y Ecto antes de alinear tipos y aliases. El historial y los spans
+  conservan los argumentos originales. Frame 3 liga la política y rechaza
+  el rollback incompatible antes de mutar Store. El escáner y las previews
+  prompted comparten el filtro de un bloque `<think>` inicial. El escáner
+  exige escapes de controles en claves, el Builder valida tipos de enum y
+  la telemetría de checks lista los nombres fallidos y con error. Pasaron
+  567 casos offline y 443 en PostgreSQL 17.4 privado. Responses buffered
+  acredita el rechazo de duplicados que stock expone a R1.2. Evidencia en
+  `.exagent-local/f9-report.md`.
+  [Diseño](../architecture/design.md#2026-11-29--cierre-de-la-reparación-de-salida-f9-310) · [Spec](specs/F8-F10-structured-output-complete.md)
+
+- **F8 — Decodificación restringida para la salida (2026-11-29, implementado en `3.1.0`, candidato).**
+  `output_strict: true` activa la proyección interna de salida para OpenAI
+  Responses (`:native` y `:tool`), Chat de OpenAI y Anthropic Messages
+  (`:native`). La admisión comprueba el modo y el esquema en cada hoja de
+  Fallback. Frame 3 enlaza la política en la raíz y en delegados. Frame 10 y
+  11 la rechazan antes de reclamar un registro. Los canarios loopback
+  verifican el wire de ReqLLM 1.31, y ETS y PostgreSQL privado ejercitan la
+  pausa, el rollback y la reanudación. La selección final aprobó 445 casos
+  offline y 14 casos en PostgreSQL 17.4. La pasada integrada de PostgreSQL
+  aprobó 442 casos. La evidencia se recoge en `.exagent-local/f8-report.md`.
+  [Diseño](../architecture/design.md#2026-11-29--decodificación-restringida-para-la-salida-f8-310) · [Spec](specs/F8-F10-structured-output-complete.md)
+
 - **F7 — Salida estructurada BAML SOTA en Elixir (Bloques A–D, 2026-11-29, implementado en `3.1.0`, candidato).**
   Spec revisada previamente por Claude Opus 5.5 `high` ([F7](specs/F7-baml-sota-structured-output.md),
   `.exagent-local/coordination/REVIEW-f7-prereview-opus55.md`, dictámenes B1–B10) e implementada
@@ -53,9 +103,9 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
   225 HTML / 224 MD con 0 errores, TAR 525 archivos idéntico), suite completa PostgreSQL 17.4
   **440/440** (436 pruebas + 4 propiedades), `kino_exagent` **12/12**, `bin/check-livebook` y
   `documentation_probe.exs`. Limitaciones conocidas: sin mediciones contra modelos locales reales
-  ni proveedores de pago; las previews no aplican `exagent_field_aliases/0`; en streaming
-  `:prompted` + `:lenient`, un objeto dentro de `<think>` puede emitirse como borrador provisional
-  antes de que la validación final rechace la respuesta multi-objeto. Revisión final independiente de
+  ni proveedores de pago. Las previews no aplican `exagent_field_aliases/0`.
+  F9 cerró la emisión prematura de borradores de un bloque `<think>` inicial.
+  Revisión final independiente de
   Claude Opus 5.5 `high` (`.exagent-local/coordination/REVIEW-f7-final-opus55.md`): **APTO CON
   AJUSTES** (0 P1, 2 P2 y 8 P3); los 2 P2 y los P3-1/P3-2/P3-3/P3-4/P3-5/P3-8 se cerraron tras la
   revisión con verificación focal, sin segunda revisión independiente conforme a

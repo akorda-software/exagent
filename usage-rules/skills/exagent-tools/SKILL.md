@@ -50,10 +50,14 @@ ExAgent.Tool.new(
 
 - Set `output_schema_format: :compact` (candidate) on a `:prompted` agent to
   shorten the schema instruction. Local validation still uses the full schema.
-- Set `output_repair: :lenient` (candidate) on `:native` or `:prompted` for
-  bounded repair of a completed `:stop` response. Read accepted repair kinds
-  from `:output_repair` on the result. Duplicate keys, truncation and ambiguous
-  objects fail through the strict error path.
+- Set `output_strict: true` (candidate) for structured `:native` or `:tool`
+  in a mode declared in the model profile's `strict_output_modes` field (candidate).
+  The provider projection is available in `preview.output.wire_schema`.
+- Set `output_repair: :lenient` (candidate) for structured `:tool`, `:native`
+  or `:prompted`. In `:tool`, the mandatory tool-argument envelope check admits the envelope before schema alignment
+  and the original arguments remain in history. Text repair on `:stop` skips
+  a closed initial `<think>` block before looking for a single valid object.
+  Read the accepted kinds from `result.output_repair` (candidate).
 - A `:prompted` union (candidate) takes at least two structured branches. Use
   `ExAgent.Output.tool(Schema, name: "invoice")` for a short outer key. Unnamed
   modules use `final_result_<name>`. The model returns an object with one
@@ -70,7 +74,8 @@ ExAgent.Tool.new(
   that fails validation preserve the strict output or error.
 - Use `output_checks` (candidate) for ordered named advisory checks of the
   accepted output, after validators and guardrails. Read statuses from
-  `result.output_checks` (candidate) in the live result.
+  `result.output_checks` (candidate) in the live result. Use `failed_checks`
+  and `error_checks` from the candidate output checks Telemetry event for names.
 
 **Candidate API.** Build an object schema for `output:` at runtime.
 

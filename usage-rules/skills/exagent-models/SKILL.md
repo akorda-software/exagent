@@ -85,9 +85,16 @@ agent = ExAgent.new(
 - Fallback preflights every leaf. Default transient status retries apply
   before streaming data (a usage event commits the stream). Transport retry
   requires `retry_transport: true` and can incur another charge.
+- With `output_strict: true` (candidate), each leaf must advertise the
+  output mode in its `strict_output_modes` field (candidate) and represent
+  the schema. Use `ExAgent.preview_request/3` (candidate) to inspect the projection.
 - Quota estimate/reservation, confirmed request counts and qualified actual
   usage are separate. Partial reports can leave a quota or spend hold in
   place. Unknown cost requires reconciliation, including before settling zero.
+- `Message.Usage.cache_hit_ratio/1` (candidate) returns `{:ok, ratio}` when
+  the input and cache read counts are available and input semantics establish
+  the denominator. Cache writes also need full coverage when the denominator
+  includes their count. Incomplete evidence returns `:unknown`.
 
 ## Verify
 
@@ -95,4 +102,6 @@ Run `mix exagent.doctor --model PROVIDER:ID` for offline configuration.
 `mix exagent.doctor --base-url URL` (candidate) is available for explicit
 endpoints. Use `mix exagent.qualify --model PROVIDER:ID` (candidate) only for
 authorized acceptance of the deployed tool/stream/output combination.
+Use `mix exagent.qualify --model PROVIDER:ID --suite structured_output --json` (candidate)
+for the schema matrix and its request ceiling.
 Read `docs/guides/models-and-limits.md` and the tools/model contract page.

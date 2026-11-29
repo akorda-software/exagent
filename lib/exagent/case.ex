@@ -58,6 +58,36 @@ defmodule ExAgent.Case do
     %TestModel{script: script}
   end
 
+  @stable_prefix_options [run_opts: [], runs: 2]
+  @doc stability: :candidate, validated_options: {@stable_prefix_options, []}
+  @doc """
+  Assert that an agent with an `ExAgent.Models.Test` model sends stable
+  request projections. Pass the agent or a zero-argument factory. `:runs`
+  defaults to two fresh runs. `:run_opts` supplies options for each run.
+
+  The first projection must match across runs. Consecutive requests must
+  keep the same system parts, tools and output policy, and extend the exact
+  history prefix. A mismatch reports the request and the affected section.
+  The assertion covers the root ExAgent projection before provider encoding.
+  Supply offline tools and hooks for the test.
+  """
+  @spec assert_stable_prefix(ExAgent.t() | (-> ExAgent.t()), ExAgent.prompt(), keyword()) ::
+          :ok
+  def assert_stable_prefix(agent_or_factory, prompt, opts \\ []) do
+    label = "ExAgent.Case.assert_stable_prefix"
+    opts = Options.validate!(opts, label, @stable_prefix_options)
+
+    Options.check!(
+      is_integer(opts[:runs]) and opts[:runs] >= 1,
+      label,
+      :runs,
+      "a positive integer"
+    )
+
+    run_opts = opts[:run_opts] |> ExAgent.run_options!() |> ExAgent.Fixture.inherit()
+    ExAgent.Testing.StablePrefix.assert(agent_or_factory, prompt, run_opts, opts[:runs])
+  end
+
   @doc """
   Assert that the retained calls of this run include the named tool.
 

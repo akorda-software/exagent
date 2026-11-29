@@ -10,6 +10,7 @@ defmodule ExAgent do
                :output_repair,
                :output_schema_format,
                :output_stream,
+               :output_strict,
                :spend_budget
              ]
   @moduledoc "README.md"
@@ -31,6 +32,7 @@ defmodule ExAgent do
             output_repair: :none,
             output_schema_format: :json_schema,
             output_stream: nil,
+            output_strict: false,
             tools: [],
             handoffs: [],
             model_settings: %ModelSettings{},
@@ -70,6 +72,7 @@ defmodule ExAgent do
           output_repair: :none | :lenient,
           output_schema_format: :json_schema | :compact,
           output_stream: keyword() | nil,
+          output_strict: boolean(),
           tools: [Tool.t()],
           handoffs: [ExAgent.Handoff.t()],
           model_settings: ModelSettings.t(),
@@ -97,7 +100,7 @@ defmodule ExAgent do
 
   @type result :: ExAgent.Result.t()
 
-  @agent_options ~w(model instructions output output_mode output_repair output_schema_format output_stream tools model_settings
+  @agent_options ~w(model instructions output output_mode output_repair output_schema_format output_stream output_strict tools model_settings
                     output_retries tool_timeout max_concurrent_tools max_steps on_max_steps max_payload_bytes
                     max_history_bytes usage_limits capabilities output_validators output_checks name
                     observability skills rate_limiter spend_budget context_overflow handoffs)a
@@ -111,6 +114,7 @@ defmodule ExAgent do
     :output_repair,
     :output_schema_format,
     :output_stream,
+    :output_strict,
     :spend_budget
   ]
   @run_candidate_options [:observability, :on_input, :on_steering, :usage_limits]
@@ -137,14 +141,22 @@ defmodule ExAgent do
   separate JSON Schema to a model declaring native support. Explicit `:prompted`
   includes the schema in a request instruction. By default the answer must
   contain just the JSON object. Prompted output also accepts one enclosing
-  Markdown fence. With the candidate `output_repair: :lenient` option, either
-  mode can repair a completed answer before applying JSV and the Ecto changeset.
+  Markdown fence. The candidate `output_repair: :lenient` option can repair a
+  completed native or prompted answer, including skipping an initial `<think>`
+  block. For structured output tools it can align decoded arguments after the
+  tool envelope has passed validation. Repaired data must pass JSV and any
+  Ecto changeset before it can be accepted.
   Prompted output also accepts the candidate `output_schema_format: :compact`
   option to render a compact schema in the instruction, which is sent with
   the request only. Prompted output can also offer a list of two or more
   structured branches. The model selects one with a single outer key named
   after the branch. These options are available in volatile and Frame 3 runs.
   Native output takes a single object JSON Schema or Ecto schema module.
+
+  The candidate `output_strict: true` option asks a supported backend to
+  constrain structured `:native` or `:tool` output. The backend gets a
+  projection of the schema. JSV and any Ecto changeset still validate its
+  answer against the local definition. The default is `false`.
 
   The candidate `:output_stream` option configures structured output previews.
   `:stream_text_fields` lists top-level string or nullable string fields to
@@ -277,6 +289,7 @@ defmodule ExAgent do
       output_schema_format:
         Keyword.get(opts, :output_schema_format, defaults.output_schema_format),
       output_stream: Keyword.get(opts, :output_stream, defaults.output_stream),
+      output_strict: Keyword.get(opts, :output_strict, defaults.output_strict),
       tools: ExAgent.Run.Capabilities.inventory!(Keyword.get(opts, :tools, []), capabilities),
       handoffs: Keyword.get(opts, :handoffs, []),
       model_settings:
@@ -315,7 +328,7 @@ defmodule ExAgent do
       model,
       agent.tools != [] or agent.handoffs != [],
       native,
-      agent.output
+      if(agent.output_strict, do: nil, else: agent.output)
     )
   end
 
@@ -458,7 +471,9 @@ defmodule ExAgent do
   The preview includes the effective System parts, messages and structured
   output declaration. The `tools` field lists the visible function tool
   definitions from `ExAgent.Tool.definition/1`. Structured output tools appear
-  in `output.tools`. `projection_bytes` counts the JSON projection of messages,
+  in `output.tools`. `output.strict` reports the requested policy and
+  `output.wire_schema` shows the strict projection for supported built-ins.
+  `projection_bytes` counts the JSON projection of messages,
   advertised tools and any native schema. `estimated_tokens` uses ExAgent's
   byte-based estimator. Both describe the ExAgent projection before provider
   encoding.

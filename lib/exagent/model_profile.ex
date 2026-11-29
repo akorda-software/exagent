@@ -1,6 +1,6 @@
 defmodule ExAgent.ModelProfile do
   @moduledoc stability: :stable
-  @moduledoc candidate_fields: [:file_references, :reasoning_binding]
+  @moduledoc candidate_fields: [:file_references, :reasoning_binding, :strict_output_modes]
   @moduledoc """
   The capabilities a model declares for request admission and host discovery.
 
@@ -22,6 +22,9 @@ defmodule ExAgent.ModelProfile do
   - `supports_image_tool_results` — inline images inside a tool response.
   - `supports_json_schema_output` — `output_mode: :native`. It does not disable
     Ecto output through a tool.
+  - Candidate `strict_output_modes` — the subset of `[:native, :tool]` in
+    which the adapter constrains structured output when `output_strict` is
+    enabled. The default is empty.
   - Candidate `reasoning_binding` — `:prefix` when replayable reasoning depends on the
     earlier model input, `:none` by default. Adapters declaring `:prefix` must
     enforce it when admitting reasoning to their requests. A Fallback declares
@@ -41,6 +44,7 @@ defmodule ExAgent.ModelProfile do
             file_references: [],
             supports_image_tool_results: false,
             supports_json_schema_output: false,
+            strict_output_modes: [],
             reasoning_binding: :none,
             accounting_quality: :unknown
 
@@ -57,6 +61,7 @@ defmodule ExAgent.ModelProfile do
           file_references: [file_reference()],
           supports_image_tool_results: boolean(),
           supports_json_schema_output: boolean(),
+          strict_output_modes: [:native | :tool],
           reasoning_binding: reasoning_binding(),
           accounting_quality: accounting_quality()
         }
@@ -68,19 +73,67 @@ defmodule ExAgent.ModelProfile do
   def file_references(_), do: []
 
   @doc false
-  def check_request(%__MODULE__{supports_json_schema_output: supported}, _, %{
-        output_mode: :native
-      })
-      when supported != true, do: {:error, {:unsupported, :native_output}}
+  def strict_output_modes(%__MODULE__{} = profile) do
+    case Map.get(profile, :strict_output_modes) do
+      modes when is_list(modes) ->
+        if List.improper?(modes), do: [], else: Enum.filter([:native, :tool], &(&1 in modes))
 
-  def check_request(%__MODULE__{supports_tools: false}, _, params)
-      when params.function_tools != [] or params.output_tools != [],
-      do: {:error, {:unsupported, :tools}}
+      _ ->
+        []
+    end
+  end
 
-  def check_request(%__MODULE__{supports_tools: supported} = profile, messages, params)
-      when is_boolean(supported), do: check_images(profile, messages, params)
+  def strict_output_modes(_), do: []
 
-  def check_request(_, _, _), do: {:error, :invalid_model_profile}
+  @doc false
+  def check_strict_output(profile, %{output_strict: true} = params) do
+    if Map.get(params, :output_mode) in strict_output_modes(profile) and
+         strict_shape?(profile, params),
+       do: :ok,
+       else: {:error, {:unsupported, :strict_output}}
+  end
+
+  def check_strict_output(_, _), do: :ok
+
+  defp strict_shape?(%{supports_json_schema_output: true}, %{
+         output_mode: :native,
+         output_object: %{json_schema: schema},
+         output_tools: []
+       }),
+       do: is_non_struct_map(schema)
+
+  defp strict_shape?(%{supports_tools: true}, %{
+         output_mode: :tool,
+         output_tools: [_ | _] = tools,
+         allow_text_output: false
+       }),
+       do: not List.improper?(tools)
+
+  defp strict_shape?(_, _), do: false
+
+  @doc false
+  def check_request(profile, messages, params) do
+    with :ok <- check_strict_output(profile, params),
+         do: check_other_requirements(profile, messages, params)
+  end
+
+  defp check_other_requirements(%__MODULE__{supports_json_schema_output: supported}, _, %{
+         output_mode: :native
+       })
+       when supported != true, do: {:error, {:unsupported, :native_output}}
+
+  defp check_other_requirements(%__MODULE__{supports_tools: false}, _, params)
+       when params.function_tools != [] or params.output_tools != [],
+       do: {:error, {:unsupported, :tools}}
+
+  defp check_other_requirements(
+         %__MODULE__{supports_tools: supported} = profile,
+         messages,
+         params
+       )
+       when is_boolean(supported), do: check_images(profile, messages, params)
+
+  defp check_other_requirements(_, _, _), do: {:error, :invalid_model_profile}
 
   @doc false
   def check_images(%__MODULE__{supports_image_tool_results: true}, _, _), do: :ok

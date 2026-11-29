@@ -85,7 +85,9 @@ defmodule ExAgent.OutputChecksTest do
              run_id: id,
              root_run_id: id,
              attempt_id: result.attempt_id,
-             mode: :tool
+             mode: :tool,
+             failed_checks: [:missing, :invalid_utf8],
+             error_checks: [:raised, :retry, :wrong, :exited, :thrown]
            }
 
     refute_received {@event, _, _}

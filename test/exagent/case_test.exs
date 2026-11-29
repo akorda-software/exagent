@@ -5,6 +5,164 @@ defmodule ExAgent.CaseTest do
   alias ExAgent.Message.{Part, Usage}
   alias ExAgent.Models.Test, as: TestModel
 
+  defmodule ModifyRequest do
+    use ExAgent.Capability
+    defstruct [:fun]
+
+    def before_model_request(%{fun: fun}, request, _), do: {:ok, fun.(request)}
+  end
+
+  defmodule OtherModel do
+    @behaviour ExAgent.Model
+    defstruct [:owner]
+
+    def model_name(_), do: "other"
+    def system(_), do: "test"
+    def profile(_), do: %ExAgent.ModelProfile{supports_tools: true}
+
+    def request(%{owner: owner}, _, _, _) do
+      send(owner, :other_model_dispatched)
+      {:error, :unexpected_request}
+    end
+  end
+
+  test "stable prefix compares real Test projections through a full streamed tool turn" do
+    counter = :atomics.new(1, [])
+
+    factory = fn ->
+      :atomics.add(counter, 1, 1)
+      prefix_agent(instructions: ["One stable rule.", fn _ -> "Stable computed context." end])
+    end
+
+    assert :ok =
+             assert_stable_prefix(factory, "look up",
+               runs: 3,
+               run_opts: [stream_text: true, tool_call_deltas: true]
+             )
+
+    assert :atomics.get(counter, 1) == 3
+    assert :ok = assert_stable_prefix(prefix_agent(), "look up", runs: 1)
+  end
+
+  test "stable prefix identifies system drift, tool order and output policy across runs" do
+    counter = :atomics.new(1, [])
+
+    changing =
+      prefix_agent(instructions: fn _ -> "Instruction #{:atomics.add_get(counter, 1, 1)}" end)
+
+    assert_raise ExUnit.AssertionError, ~r/cross-run request 1.*:system/, fn ->
+      assert_stable_prefix(changing, "look up")
+    end
+
+    factory = fn ->
+      agent = prefix_agent()
+      tools = [prefix_tool("extra") | agent.tools]
+
+      if rem(:atomics.add_get(counter, 1, 1), 2) == 1,
+        do: %{agent | tools: tools},
+        else: %{agent | tools: Enum.reverse(tools)}
+    end
+
+    assert_raise ExUnit.AssertionError, ~r/cross-run request 1.*:tools/, fn ->
+      assert_stable_prefix(factory, "look up")
+    end
+
+    factory = fn ->
+      repair = if rem(:atomics.add_get(counter, 1, 1), 2) == 1, do: :lenient, else: :none
+
+      call = %Part.ToolCall{
+        tool_name: "final_result",
+        tool_call_id: "answer",
+        args: %{"code" => 7}
+      }
+
+      ExAgent.new(
+        model: test_model([{:tool_calls, [call]}]),
+        output: %{type: "object", properties: %{code: %{type: "integer"}}},
+        output_repair: repair
+      )
+    end
+
+    assert_raise ExUnit.AssertionError, ~r/cross-run request 1.*:output/, fn ->
+      assert_stable_prefix(factory, "calculate")
+    end
+  end
+
+  test "stable prefix reports the step and the first changed history message" do
+    history = [Message.new_request([%Part.User{content: "earlier"}])]
+
+    change = %ModifyRequest{
+      fun: fn request ->
+        if request.step == 2 do
+          [earlier, active | rest] = request.messages
+          active = %{active | parts: [%Part.User{content: "reworded"}]}
+          %{request | messages: [earlier, active | rest]}
+        else
+          request
+        end
+      end
+    }
+
+    assert_raise ExUnit.AssertionError, ~r/step 1 -> 2 changed :history at message 2/, fn ->
+      assert_stable_prefix(prefix_agent(capabilities: [change]), "look up",
+        run_opts: [message_history: history]
+      )
+    end
+
+    change = %ModifyRequest{
+      fun: fn request -> if request.step == 2, do: %{request | tools: []}, else: request end
+    }
+
+    assert_raise ExUnit.AssertionError, ~r/step 1 -> 2 changed :tools/, fn ->
+      assert_stable_prefix(prefix_agent(capabilities: [change]), "look up", runs: 1)
+    end
+  end
+
+  test "stable prefix rejects invalid options and refuses a hook-selected model" do
+    other = %OtherModel{owner: self()}
+
+    assert_raise ArgumentError, ~r/ExAgent.Models.Test/, fn ->
+      assert_stable_prefix(fn -> ExAgent.new(model: other) end, "look up")
+    end
+
+    for opts <- [
+          [runs: 0],
+          [runs: 1.5],
+          [run_opts: %{}],
+          [run_opts: [imaginary: true]],
+          [runs: 1, runs: 2]
+        ] do
+      assert_raise ArgumentError, fn -> assert_stable_prefix(prefix_agent(), "look up", opts) end
+    end
+
+    mutable = %ModifyRequest{fun: &%{&1 | model: other}}
+
+    assert_raise ExUnit.AssertionError, ~r/selected a non-Test model before dispatch/, fn ->
+      assert_stable_prefix(prefix_agent(capabilities: [mutable]), "look up")
+    end
+
+    refute_received :other_model_dispatched
+  end
+
+  test "stable prefix identifies a run failure before the first Test request" do
+    assert_raise ExUnit.AssertionError,
+                 ~r/run 1 produced no Test model requests.*\{:invalid_prompt_part, 0\}/,
+                 fn -> assert_stable_prefix(prefix_agent(), [42]) end
+  end
+
+  defp prefix_agent(opts \\ []) do
+    call = %Part.ToolCall{tool_name: "lookup", tool_call_id: "lookup", args: %{}}
+
+    defaults = [
+      model: test_model([{:tool_calls, [call]}, "done"]),
+      tools: [prefix_tool("lookup")]
+    ]
+
+    ExAgent.new(Keyword.merge(defaults, opts))
+  end
+
+  defp prefix_tool(name), do: ExAgent.Tool.new(name: name, call: fn _, _ -> "ok" end)
+
   test "a redacted regression case survives a JSON round trip" do
     terminal = ExAgent.run(ExAgent.new(model: test_model(["Answer"])), "Question")
 

@@ -178,6 +178,51 @@ defmodule ExAgent.Message.Usage do
   @doc false
   def canonical_details(usage), do: additive_details(usage.details)
 
+  @doc stability: :candidate
+  @doc """
+  Return the fraction of input tokens read from cache using the reported
+  input semantics. Inclusive input already counts cache traffic. For
+  exclusive input, add the cache read and any reported creation count to
+  the denominator. The read count can use the normalized `"cached_tokens"`
+  key. Input, cache reads and any cache creation count used in the
+  denominator must be marked `"available"`. Incomplete measurements
+  and invalid ratios return `:unknown`.
+  """
+  @spec cache_hit_ratio(t()) :: {:ok, float()} | :unknown
+  def cache_hit_ratio(%__MODULE__{
+        input_tokens: input,
+        details: details,
+        accounting: %{
+          "input_semantics" => semantics,
+          "availability" => %{"input" => "available", "cache_read" => "available"} = availability
+        }
+      })
+      when is_map(details) and is_number(input) and input >= 0 do
+    read = Map.get(details, "cache_read_input_tokens", Map.get(details, "cached_tokens"))
+    creation = Map.get(details, "cache_creation_input_tokens")
+
+    with true <- is_number(read) and read >= 0,
+         true <- is_nil(creation) or (is_number(creation) and creation >= 0),
+         total when is_number(total) and total > 0 and read <= total <-
+           cache_input_total(semantics, input, read, creation, availability["cache_write"]) do
+      {:ok, read / total}
+    else
+      _ -> :unknown
+    end
+  rescue
+    ArithmeticError -> :unknown
+  end
+
+  def cache_hit_ratio(%__MODULE__{}), do: :unknown
+
+  defp cache_input_total("inclusive", input, _read, _creation, _availability), do: input
+
+  defp cache_input_total("exclusive_cache", input, read, creation, availability)
+       when is_nil(creation) or availability == "available",
+       do: input + read + (creation || 0)
+
+  defp cache_input_total(_, _, _, _, _), do: nil
+
   @doc false
   def for_export(%__MODULE__{} = usage) do
     %__MODULE__{

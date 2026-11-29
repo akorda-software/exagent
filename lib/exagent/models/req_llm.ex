@@ -69,13 +69,15 @@ defmodule ExAgent.Models.ReqLLM do
   Tools need `tools.enabled` in the catalogue. Stock Ollama, LM Studio and
   vLLM also admit tool requests for local model IDs without catalogue
   capabilities. The host qualifies the deployed model's behavior. Chat
-  Completions rejects a catalogue `tools.strict`. Tools are sent with
-  `strict: false`, except on `:openai_responses_v1` when the envelope schema stays the same under
-  OpenAI strict mode: every object property required, no other properties, and
-  only `type`, `properties`, `required`, `additionalProperties`, `items`,
+  Completions rejects a catalogue `tools.strict`. Function tools default to
+  `strict: false`. Responses enables strict function tools when the existing
+  envelope schema qualifies. It must require every object property, close
+  every object and use only `type`, `properties`, `required`, `additionalProperties`, `items`,
   `anyOf`, `enum`, `minItems`/`maxItems`, numeric bounds, `pattern`,
-  `description` and `title`. In both cases, the arguments must be a complete
-  JSON object containing only the `"arguments"` object before a call can run.
+  `description` and `title`. With `output_strict: true` (candidate), Responses
+  projects output tools to a strict schema within the same envelope. Tool
+  arguments must be a complete JSON object containing only the
+  `"arguments"` object before a call can run.
   Duplicate keys can be rejected when stock passes through the original
   argument string, currently on buffered Responses. Stock normalizes
   arguments on other tool routes before ExAgent can check for duplicates.
@@ -108,7 +110,9 @@ defmodule ExAgent.Models.ReqLLM do
   - **OpenAI Responses.** Always `store: false` with
     `include: ["reasoning.encrypted_content"]`; `previous_response_id` is never
     sent. Encrypted reasoning items are replayed from the continuation. Native
-    output uses `text.format` with `strict: false`. `max_tokens` is sent as
+    output uses `text.format` with `strict: false` by default. The candidate
+    `output_strict: true` sets `strict: true` with the projected schema.
+    `max_tokens` is sent as
     `max_completion_tokens` and must be at least 16. Stock reads every status
     but `incomplete` as a stop; here only `completed` can authorize tools or
     output. `failed` is `:error`, `cancelled` is `:cancelled` and other
@@ -121,7 +125,9 @@ defmodule ExAgent.Models.ReqLLM do
   - **Chat Completions.** `:chat_tools_v1` keeps plain, unsigned thinking in
     `Part.Thinking` and emits `:thinking_delta` when stock emits thinking chunks.
     It omits these parts when sending history. Provider `reasoning_details`
-    and opaque or signed thinking reject. OpenAI Chat on a reasoning model sends
+    and opaque or signed thinking reject. OpenAI Chat native output supports
+    `output_strict: true` (candidate) via `response_format`.
+    OpenAI Chat on a reasoning model sends
     `reasoning_effort: none` and `max_completion_tokens`; it requires a nil
     temperature and `max_tokens` in 1..4096 (default 4096).
   - **Gemini.** Thought signatures on thought, text and function-call parts are
@@ -266,7 +272,8 @@ defmodule ExAgent.Models.ReqLLM do
     HistoryCodec,
     ModelSpec,
     ReasoningPrefix,
-    ResponsesPhase
+    ResponsesPhase,
+    StrictSchema
   }
 
   alias ExAgent.Models.ReqLLMEnvelope, as: Envelope
@@ -817,16 +824,19 @@ defmodule ExAgent.Models.ReqLLM do
     with {:ok, resolved} <- ModelSpec.resolve(model.model) do
       model = settle!(model)
       input = (resolved.modalities || %{})[:input] || []
+      tools? = tools_supported?(model, resolved)
+      native? = native_supported?(model, resolved)
 
       %{
         default
-        | supports_tools: tools_supported?(model, resolved),
+        | supports_tools: tools?,
           supports_image_input: :image in input,
           supports_audio_input:
             HistoryCodec.supports_audio_input?(resolved.provider, model.profile, input),
           file_references: HistoryCodec.file_references(resolved.provider, model.profile, input),
           supports_image_tool_results: image_results?(model, resolved),
-          supports_json_schema_output: native_supported?(model, resolved),
+          supports_json_schema_output: native?,
+          strict_output_modes: strict_output_modes(model, resolved, native?, tools?),
           reasoning_binding: reasoning_binding(model, resolved)
       }
     else
@@ -835,6 +845,48 @@ defmodule ExAgent.Models.ReqLLM do
   rescue
     _ -> %ModelProfile{accounting_quality: :normalized}
   end
+
+  @doc false
+  def strict_output_projection(model, params) do
+    case ModelSpec.resolve(model.model) do
+      {:ok, resolved} -> strict_output_projection(settle!(model), resolved, params)
+      _ -> {:error, {:unsupported, :strict_output}}
+    end
+  end
+
+  defp strict_output_projection(model, resolved, params) do
+    with :ok <- check_strict_output(model, resolved, params) do
+      case model.profile do
+        :anthropic_messages_v1 -> strict_anthropic_projection(params.output_object.json_schema)
+        _ -> StrictSchema.openai(params)
+      end
+    end
+  end
+
+  defp check_strict_output(model, resolved, %{output_strict: true} = params) do
+    tools? = tools_supported?(model, resolved)
+    native? = native_supported?(model, resolved)
+
+    ModelProfile.check_strict_output(
+      %ModelProfile{
+        supports_tools: tools?,
+        supports_json_schema_output: native?,
+        strict_output_modes: strict_output_modes(model, resolved, native?, tools?)
+      },
+      params
+    )
+  end
+
+  defp check_strict_output(_, _, _), do: :ok
+
+  defp strict_output_projection!(model, resolved, %{output_strict: true} = params) do
+    case strict_output_projection(model, resolved, params) do
+      {:ok, wire} -> wire
+      {:error, _} -> fail!({:unsupported, :strict_output})
+    end
+  end
+
+  defp strict_output_projection!(_, _, _), do: nil
 
   @impl true
   def request(model, messages, settings, params),
@@ -972,6 +1024,7 @@ defmodule ExAgent.Models.ReqLLM do
       validate_provider_defaults!(resolved)
       validate_profile!(model, resolved)
       route = request_route!(model, resolved)
+      output_projection = strict_output_projection!(model, resolved, params)
 
       credential = credential!(model, resolved)
       validate_auth!(model, resolved)
@@ -985,14 +1038,11 @@ defmodule ExAgent.Models.ReqLLM do
       settings = stream_settings!(model, settings, mode)
       settings = reasoning_settings!(model, resolved, settings)
 
-      definitions =
-        if tools_supported?(model, resolved),
-          do: Envelope.prepare!(params.function_tools ++ params.output_tools),
-          else: %{}
+      definitions = prepare_definitions(model, resolved, params, output_projection)
 
       opts =
         model
-        |> options!(resolved, settings, params, route, definitions, credential)
+        |> options!(resolved, settings, params, route, definitions, credential, output_projection)
         |> PromptCache.put_options(cache)
 
       {context, prefix, resets} =
@@ -1032,26 +1082,35 @@ defmodule ExAgent.Models.ReqLLM do
             response = %{response | finish_reason: Model.normalize_finish(finish)}
             streamed? = mode != :buffered
 
-            if Model.complete_finish?(response.finish_reason) do
-              accepted =
-                response!(response, resolved, route, model, params.output_mode, streamed?)
+            cond do
+              Map.get(params, :output_strict) == true and
+                  Backend.Response.refusals(response) != [] ->
+                response_error(
+                  {:unsupported, :refused_output},
+                  response,
+                  resolved,
+                  route,
+                  model,
+                  params.output_mode,
+                  streamed?
+                )
 
-              {:ok, ReasoningPrefix.bind_response(accepted, prefix), model}
-            else
-              {:error,
-               %RequestError{
-                 provider: resolved.provider,
-                 reason: {:incomplete_response, response.finish_reason},
-                 partial_response:
-                   partial_response(
-                     response,
-                     resolved,
-                     route,
-                     model,
-                     params.output_mode,
-                     streamed?
-                   )
-               }}
+              Model.complete_finish?(response.finish_reason) ->
+                accepted =
+                  response!(response, resolved, route, model, params.output_mode, streamed?)
+
+                {:ok, ReasoningPrefix.bind_response(accepted, prefix), model}
+
+              true ->
+                response_error(
+                  {:incomplete_response, response.finish_reason},
+                  response,
+                  resolved,
+                  route,
+                  model,
+                  params.output_mode,
+                  streamed?
+                )
             end
 
           {:error, error} ->
@@ -1180,6 +1239,16 @@ defmodule ExAgent.Models.ReqLLM do
     _, _ -> usage_only_response(response, model, resolved)
   end
 
+  defp response_error(reason, response, resolved, route, model, output_mode, streamed?) do
+    {:error,
+     %RequestError{
+       provider: resolved.provider,
+       reason: reason,
+       partial_response:
+         partial_response(response, resolved, route, model, output_mode, streamed?)
+     }}
+  end
+
   # Bad or truncated tool arguments can prevent projection without erasing a
   # stock usage report. No unvalidated content is retained on this path.
   defp usage_only_response(response, model, resolved) do
@@ -1198,8 +1267,9 @@ defmodule ExAgent.Models.ReqLLM do
   def request_stream(model, messages, settings, params) do
     with {:ok, resolved} <- ModelSpec.resolve(model.model),
          :ok <- pricing_options!(model, resolved),
-         %{profile: profile, total_timeout: timeout} when profile in @tool_profiles <-
-           settle!(model) do
+         model = settle!(model),
+         :ok <- check_strict_output(model, resolved, params),
+         %{profile: profile, total_timeout: timeout} when profile in @tool_profiles <- model do
       if is_integer(timeout) and timeout in 1..@max_total_timeout do
         ExAgent.Models.ReqLLMStream.new(
           fn register, emit ->
@@ -1224,6 +1294,9 @@ defmodule ExAgent.Models.ReqLLM do
         {:error, %RequestError{provider: :req_llm, reason: {:invalid_option, :total_timeout}}}
       end
     else
+      {:error, {:unsupported, :strict_output} = reason} ->
+        {:error, %RequestError{provider: :req_llm, reason: reason}}
+
       {:error, _} ->
         {:error, %RequestError{provider: :req_llm, reason: :invalid_model}}
 
@@ -1321,6 +1394,24 @@ defmodule ExAgent.Models.ReqLLM do
        do: tools_supported?(model, resolved) and caps(resolved, [:json, :schema]) == true
 
   defp native_supported?(_, _), do: false
+
+  defp strict_output_modes(
+         %{profile: :openai_responses_v1},
+         %{provider: provider},
+         native?,
+         tools?
+       )
+       when provider in [:openai, :azure],
+       do: for({mode, true} <- [native: native?, tool: tools?], do: mode)
+
+  defp strict_output_modes(%{profile: profile}, %{provider: provider}, true, _)
+       when {profile, provider} in [
+              {:chat_tools_v1, :openai},
+              {:anthropic_messages_v1, :anthropic}
+            ],
+       do: [:native]
+
+  defp strict_output_modes(_, _, _, _), do: []
 
   defp validate_profile!(model, resolved) do
     unless model.profile == :text_v1 or model.profile == catalogue_profile(resolved),
@@ -1668,7 +1759,26 @@ defmodule ExAgent.Models.ReqLLM do
   defp strict_tool?(%{profile: :openai_responses_v1}, wire), do: Envelope.strict?(wire)
   defp strict_tool?(_model, _wire), do: false
 
-  defp options!(model, resolved, settings, params, route, definitions, credential) do
+  defp prepare_definitions(model, resolved, params, projection) do
+    if tools_supported?(model, resolved) do
+      outputs = projected_tools(params, projection)
+      Envelope.prepare!(params.function_tools ++ outputs)
+    else
+      %{}
+    end
+  end
+
+  defp projected_tools(%{output_mode: :tool, output_tools: tools}, projection)
+       when is_map(projection) do
+    Enum.map(tools, fn tool ->
+      %{"properties" => %{"arguments" => schema}} = Map.fetch!(projection, tool.name)
+      %{tool | parameters_json_schema: schema}
+    end)
+  end
+
+  defp projected_tools(params, _), do: params.output_tools
+
+  defp options!(model, resolved, settings, params, route, definitions, credential, projection) do
     unless settings.extra == %{}, do: fail!({:unsupported_options, :extra})
 
     if Enum.any?(params.function_tools, &match?(%ExAgent.Tool{result_mode: :multimodal}, &1)) and
@@ -1679,7 +1789,9 @@ defmodule ExAgent.Models.ReqLLM do
          not tools_supported?(model, resolved),
        do: fail!({:unsupported, :tools})
 
-    provider_options = provider_options!(model, resolved, params, route.provider_options)
+    provider_options =
+      provider_options!(model, resolved, params, route.provider_options, projection)
+
     receive_timeout = receive_timeout!(settings.timeout, model.http_options, params.deadline)
 
     tools =
@@ -1863,7 +1975,7 @@ defmodule ExAgent.Models.ReqLLM do
 
   defp reasoning_options!(options, _, _, _), do: options
 
-  defp provider_options!(model, resolved, params, options) do
+  defp provider_options!(model, resolved, params, options, projection) do
     # Stateless Responses: no stored conversation and, for reasoning models,
     # the encrypted reasoning that replaces it.
     base =
@@ -1885,6 +1997,9 @@ defmodule ExAgent.Models.ReqLLM do
         else: base
 
     case params.output_mode do
+      :native when is_map(projection) ->
+        base ++ native_format(model.profile, projection, true)
+
       :native ->
         unless native_supported?(model, resolved), do: fail!({:unsupported, :native_output})
 
@@ -1904,24 +2019,39 @@ defmodule ExAgent.Models.ReqLLM do
     end
   end
 
-  # Anthropic takes the schema as `output_config.format` (stock merges the
-  # reasoning effort into the same map); OpenAI as a non-strict
-  # `response_format`.
-  defp native_format(:anthropic_messages_v1, schema) do
+  defp native_format(profile, schema), do: native_format(profile, schema, false)
+
+  # JSON Schema selects constrained decoding on Anthropic Messages.
+  defp native_format(:anthropic_messages_v1, schema, strict?) do
+    wire = if strict?, do: schema, else: anthropic_projection!(schema)
+    [output_config: %{format: %{type: "json_schema", schema: wire}}]
+  end
+
+  defp native_format(_profile, schema, strict?),
+    do: [
+      response_format: %{
+        type: "json_schema",
+        json_schema: %{name: "final_result", strict: strict?, schema: schema}
+      }
+    ]
+
+  defp strict_anthropic_projection(schema) do
+    {:ok, anthropic_projection!(Envelope.schema!(schema))}
+  catch
+    {:req_llm_adapter, {:unsupported, {:native_schema, keyword}}} ->
+      {:error, "Anthropic native output cannot express #{keyword}"}
+
+    {:req_llm_adapter, reason} ->
+      {:error, "Anthropic native output cannot express the schema (#{inspect(reason)})"}
+  end
+
+  defp anthropic_projection!(schema) do
     wire = anthropic_schema!(schema)
     {optional, unions} = anthropic_complexity(wire, {0, 0})
     if optional > 24, do: fail!({:unsupported, {:native_schema, "optional properties"}})
     if unions > 16, do: fail!({:unsupported, {:native_schema, "union types"}})
-    [output_config: %{format: %{type: "json_schema", schema: wire}}]
+    wire
   end
-
-  defp native_format(_profile, schema),
-    do: [
-      response_format: %{
-        type: "json_schema",
-        json_schema: %{name: "final_result", strict: false, schema: schema}
-      }
-    ]
 
   # Anthropic's constrained decoding accepts a subset of JSON Schema and answers
   # 400 to the rest. Constraints it cannot express leave the wire schema only:

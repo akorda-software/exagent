@@ -155,7 +155,9 @@ defmodule ExAgent.Telemetry do
       `%{count: 1}` and metadata `%{mode: :tool | :native | :prompted}`.
     * `[:exagent, :output, :checks]` (candidate) reports one set of verdict counts
       for an accepted run with checks. Measurements are `total, passed, failed, error`.
-      Metadata is `agent, run_id, root_run_id, attempt_id, mode`.
+      Metadata includes `agent, run_id, root_run_id, attempt_id, mode`, plus
+      `failed_checks` and `error_checks`. Both lists contain only check names
+      in declaration order.
     * `[:exagent, :output, :repaired]` (candidate) counts an output repair
       that passed schema validation. Measurements are `%{count: 1}`. Metadata
       includes `:agent`, `:run_id`, `:root_run_id`, `:attempt_id`, `:mode`,

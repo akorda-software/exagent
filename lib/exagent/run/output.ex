@@ -60,7 +60,7 @@ defmodule ExAgent.Run.Output do
       "additionalProperties" => false
     }
 
-    {:prompted, [], false, %{module: nil, json_schema: schema, branches: branches}}
+    {:prompted, [], true, %{module: nil, json_schema: schema, branches: branches}}
   end
 
   # `:native` and `:prompted` carry the schema as the output object; the
@@ -100,10 +100,15 @@ defmodule ExAgent.Run.Output do
     if aliases == %{}, do: object, else: Map.put(object, :aliases, aliases)
   end
 
-  def policy(%{output_repair: :none, output_schema_format: :json_schema}, _object), do: nil
+  def policy(
+        %{output_repair: :none, output_schema_format: :json_schema, output_strict: false},
+        _object
+      ),
+      do: nil
 
   def policy(agent, object) do
     policy = %{"version" => 1}
+    policy = if agent.output_strict, do: Map.put(policy, "strict", true), else: policy
 
     policy =
       if agent.output_repair == :lenient do
@@ -141,6 +146,18 @@ defmodule ExAgent.Run.Output do
   defp object_aliases(%{aliases: aliases}), do: aliases
   defp object_aliases(_), do: %{}
 
+  def tool_aliases(%ExAgent{output_repair: :lenient, output_mode: :tool, output: output}, tools) do
+    schemas = Map.new(tools, &{&1.name, &1.parameters_json_schema})
+
+    for %{name: name, module: module} <- ExAgent.Output.branches!(output),
+        aliases = Adapter.field_aliases!(module, Map.fetch!(schemas, name)),
+        map_size(aliases) > 0,
+        into: %{},
+        do: {name, aliases}
+  end
+
+  def tool_aliases(_, _), do: %{}
+
   # The output tools whose accepted value goes through an output function.
   def output_functions(%ExAgent{output: output, output_mode: :tool}) when output != :text,
     do: ExAgent.Output.functions!(output)
@@ -152,6 +169,15 @@ defmodule ExAgent.Run.Output do
   end
 
   def json_output_tools(_), do: []
+
+  def output_tool_modules(%ExAgent{output_mode: :tool, output_strict: true, output: output}) do
+    for branch <- ExAgent.Output.branches!(output),
+        is_atom(branch.module),
+        into: %{},
+        do: {branch.name, branch.module}
+  end
+
+  def output_tool_modules(_), do: %{}
 
   # A Frame10/11 map result must be backed by an output-tool resolution.
   # Check the definition before opening a workflow or preparing a loaded child.
@@ -280,16 +306,7 @@ defmodule ExAgent.Run.Output do
              {:ok, repaired, branch, %{kinds: [_ | _]} = receipt} <-
                OutputRepair.repair(source, select),
              {:ok, data} <- validate_object({:ok, repaired, branch}, invalid) do
-          ExAgent.Telemetry.execute([:output, :repaired], %{count: 1}, %{
-            agent: state.agent.name,
-            run_id: state.run_id,
-            root_run_id: state.root_run_id,
-            attempt_id: state.attempt_id,
-            mode: mode,
-            kinds: receipt.kinds,
-            repair_version: receipt.repair_version
-          })
-
+          report_repair(state, mode, receipt)
           accept_output(data, {mode, receipt}, %{state | output_name: Map.get(branch, :name)})
         else
           _ ->
@@ -332,10 +349,8 @@ defmodule ExAgent.Run.Output do
 
   defp alias_present?(_), do: false
 
-  defp validate_object({:ok, data, branch}, _invalid) do
-    with {:ok, ^data} <- Tool.validate_args(branch.validator, data),
-         do: cast_validated(branch.module || branch.json_schema, data)
-  end
+  defp validate_object({:ok, data, branch}, _invalid),
+    do: validate_decoded(branch.validator, branch.module || branch.json_schema, data)
 
   defp validate_object({:error, [_ | _] = errors}, _invalid), do: {:error, errors}
   defp validate_object(_, invalid), do: {:error, invalid}
@@ -391,10 +406,19 @@ defmodule ExAgent.Run.Output do
   # Models receive `:prompted` output as a text request: its schema reaches
   # them only through the instruction.
   def model_params(%{output_mode: :prompted} = params),
-    do: %{params | output_mode: :text, output_object: nil, output_policy: nil}
+    do: %{
+      params
+      | output_mode: :text,
+        allow_text_output: true,
+        output_object: nil,
+        output_policy: nil
+    }
 
   def model_params(%{output_mode: :native, output_policy: policy} = params) when is_map(policy),
     do: %{params | output_object: Map.delete(params.output_object, :aliases), output_policy: nil}
+
+  def model_params(%{output_policy: policy} = params) when is_map(policy),
+    do: %{params | output_policy: nil, output_tool_aliases: %{}}
 
   def model_params(params), do: params
 
@@ -426,17 +450,12 @@ defmodule ExAgent.Run.Output do
           with {:ok, args} <- ToolExecution.decode_args(call) do
             Observability.content(operation, :tool_arguments, args)
 
-            # JSV first, as for native output and function tools, so the
-            # changeset never casts what the advertised schema rejects.
-            validator = Map.fetch!(state.prepared_output, call.tool_name)
-
-            with {:ok, ^args} <- Tool.validate_args(validator, args),
-                 do: cast_validated(branch.module, args)
+            validate_tool_output(args, branch, state)
           end
         end
       )
 
-    with {:ok, data} <- validation,
+    with {:ok, data, receipt} <- validation,
          {:ok, data} <- check_output(data, state),
          {:ok, data} <- output_function(branch, data, state),
          {:ok, state} <- guard_output(data, state),
@@ -455,7 +474,7 @@ defmodule ExAgent.Run.Output do
            ) do
         :ok ->
           state = Run.append_returns(%{state | output_name: call.tool_name}, parts)
-          Run.succeed(data, {:tool, nil, checks}, state)
+          Run.succeed(data, {:tool, receipt, checks}, state)
 
         {:error, reason} ->
           Run.fail(state, reason)
@@ -496,6 +515,45 @@ defmodule ExAgent.Run.Output do
       {:stop, reason} ->
         Run.fail(state, reason)
     end
+  end
+
+  defp validate_tool_output(args, branch, state) do
+    validator = Map.fetch!(state.prepared_output, branch.name)
+    aliases = Map.get(state.params.output_tool_aliases, branch.name, %{})
+
+    strict =
+      with {:ok, data} <- validate_decoded(validator, branch.module, args), do: {:ok, data, nil}
+
+    if state.agent.output_repair == :lenient and
+         (match?({:error, _}, strict) or OutputRepair.alias_present?(args, aliases)) do
+      with {:ok, aligned, %{kinds: [_ | _]} = receipt} <-
+             OutputRepair.align_decoded(args, validator.parameters_json_schema, aliases),
+           {:ok, data} <- validate_decoded(validator, branch.module, aligned) do
+        report_repair(state, :tool, receipt)
+        {:ok, data, receipt}
+      else
+        _ -> strict
+      end
+    else
+      strict
+    end
+  end
+
+  defp report_repair(state, mode, receipt) do
+    ExAgent.Telemetry.execute([:output, :repaired], %{count: 1}, %{
+      agent: state.agent.name,
+      run_id: state.run_id,
+      root_run_id: state.root_run_id,
+      attempt_id: state.attempt_id,
+      mode: mode,
+      kinds: receipt.kinds,
+      repair_version: receipt.repair_version
+    })
+  end
+
+  defp validate_decoded(validator, module_or_schema, args) do
+    with {:ok, ^args} <- Tool.validate_args(validator, args),
+         do: cast_validated(module_or_schema, args)
   end
 
   # JSV has already validated the advertised schema in every mode.

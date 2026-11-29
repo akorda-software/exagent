@@ -50,7 +50,7 @@ common = [
   # The host may supply Phoenix PubSub. Unsubscribe checks its availability first.
   {"lib/exagent/pubsub.ex", :unknown_function, 216},
   # Preserve the defensive invalid adapter response in the request boundary.
-  {"lib/exagent/run/model_request.ex", :pattern_match_cov, 516},
+  {"lib/exagent/run/model_request.ex", :pattern_match_cov, 525},
   # Preserve propagation of a reviewer error without a measurable partial.
   {"lib/exagent/tool/advisor.ex", :pattern_match_cov, 170},
   # The reference walk checks seen paths through MapSet.member?/2.

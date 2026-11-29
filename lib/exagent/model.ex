@@ -1,10 +1,13 @@
 defmodule ExAgent.ModelRequestParameters do
   @moduledoc stability: :stable
+  @moduledoc candidate_fields: [:output_strict]
   @moduledoc internal_fields: [
                :attempt_observation,
                :dispatch_scope,
                :fixture,
                :output_policy,
+               :output_tool_aliases,
+               :output_tool_modules,
                :rate_admission,
                :stream_guard
              ]
@@ -28,9 +31,12 @@ defmodule ExAgent.ModelRequestParameters do
             output_functions: [],
             json_output_tools: [],
             output_mode: :text,
+            output_strict: false,
             allow_text_output: true,
             output_object: nil,
             output_policy: nil,
+            output_tool_aliases: %{},
+            output_tool_modules: %{},
             idempotency_key: nil,
             instructions: [],
             fixture: nil,
@@ -58,6 +64,11 @@ defmodule ExAgent.ModelRequestParameters do
   the continuation's output descriptor records them.
   `json_output_tools` names branches that produce string-keyed maps.
 
+  Candidate `output_strict` asks the adapter to constrain structured output
+  using the declared strict mode. It applies to the output object or output
+  tools. The adapter still receives the local schemas, and `function_tools`
+  follow their existing wire policy.
+
   A model never receives an agent's `output_mode: :prompted`: the request
   arrives as `:text` without `output_object`, and the schema travels as an
   instruction in the messages.
@@ -68,6 +79,7 @@ defmodule ExAgent.ModelRequestParameters do
           output_functions: [String.t()],
           json_output_tools: [String.t()],
           output_mode: output_mode(),
+          output_strict: boolean(),
           allow_text_output: boolean(),
           output_object: output_object() | nil,
           idempotency_key: String.t() | nil,

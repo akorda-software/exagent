@@ -36,11 +36,13 @@ description: >
   `:deps` and projects optional `:message_history`. Check `skipped_hooks` for
   memory preloads and before-request hooks. For a `:prompted` union, inspect
   `preview.output.rendered_schema` for the named wrapper.
+  For `output_strict: true` (candidate), inspect `preview.output.wire_schema`.
 - Set `output_stream: [stream_text_fields: [:summary], not_null: [:vendor]]`
   (candidate) on the agent to let `:output_partial` include open UTF-8 text
   once `vendor` is complete and non-null. Offer these fields at the top level.
   Text prefixes preserve complete JSON escapes. Each branch applies its own
-  configured fields.
+  configured fields. Prompted `:lenient` previews wait for the first closing
+  tag of a leading `<think>` block.
 - Read `result.output_checks` (candidate) on accepted live runs with named
   checks. `:failed` and `:error` verdicts are advisory. After a durable
   terminal is restored, this field is `nil`.

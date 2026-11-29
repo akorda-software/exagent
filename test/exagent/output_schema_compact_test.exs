@@ -349,7 +349,8 @@ defmodule ExAgent.OutputSchemaCompactTest do
 
     for {key, value, output, mode} <- [
           {:output_repair, :soft, @schema, :prompted},
-          {:output_repair, :lenient, @schema, :tool},
+          {:output_repair, :lenient, :text, :tool},
+          {:output_repair, :lenient, [:text], :tool},
           {:output_repair, :lenient, :text, :native},
           {:output_schema_format, :short, @schema, :prompted},
           {:output_schema_format, :compact, @schema, :tool},

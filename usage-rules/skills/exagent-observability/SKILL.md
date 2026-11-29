@@ -24,6 +24,10 @@ description: >
 - Subscribe to `[:exagent, :run, :stop]` for successful or paused attempts,
   and `[:exagent, :run, :exception]` for failures. Correlate run/root/parent
   IDs and attempt ID. Timings from Telemetry use native time units.
+- Subscribe to `[:exagent, :output, :checks]` (candidate) for verdict counts.
+  Metadata `failed_checks` and `error_checks` carries declared names in order.
+  `[:exagent, :output, :repaired]` (candidate) includes `:tool` repairs after
+  envelope and schema admission.
 - `Observability.OpenTelemetry.new/1` returns instrumentation configuration.
   Pass `observability:` (candidate) to the agent, run or Server. Use
   `Observability.OpenTelemetry.capture_context/0` and

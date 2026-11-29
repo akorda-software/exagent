@@ -6,6 +6,7 @@ defmodule ExAgent.OutputRepairDurableTest do
     Continuation,
     Coordination,
     Handoff,
+    Message,
     Output,
     Permissions,
     Store,
@@ -13,11 +14,12 @@ defmodule ExAgent.OutputRepairDurableTest do
     Tool
   }
 
-  alias ExAgent.Continuation.{Delegation, HandoffCatalog, Record, Writer}
+  alias ExAgent.Continuation.{Delegation, Frame, HandoffCatalog, Record, Writer}
   alias ExAgent.Coordination.{Composition, Flow}
-  alias ExAgent.Message.Part.ToolCall
+  alias ExAgent.Message.Part.{ToolCall, ToolReturn}
   alias ExAgent.Mix.CatalogLock
   alias ExAgent.Models.Test, as: TestModel
+  alias ExAgent.Run.Loop
 
   @settings [
     {[:output_repair], :continuation_output_repair},
@@ -55,6 +57,15 @@ defmodule ExAgent.OutputRepairDurableTest do
   @tag :postgres
   test "Frame 3 rolls back only the incompatible PostgreSQL run and admits its original policy" do
     assert_rollback(postgres(), :durable)
+  end
+
+  test "Frame 3 binds and resumes lenient output tools at the root and in delegates in ETS" do
+    assert_tool_rollback(ets(), :ephemeral)
+  end
+
+  @tag :postgres
+  test "Frame 3 binds and resumes lenient output tools at the root and in delegates in PostgreSQL" do
+    assert_tool_rollback(postgres(), :durable)
   end
 
   test "a prompted union with aliases, compact output and checks resumes in ETS" do
@@ -208,7 +219,12 @@ defmodule ExAgent.OutputRepairDurableTest do
 
     leaf = %{
       leaf
-      | output_checks: [check: fn output, _ -> send(owner, {:checked_child, output}) && :ok end]
+      | output_checks: [
+          check: fn output, _ ->
+            send(owner, {:checked_child, output})
+            :ok
+          end
+        ]
     }
 
     root = parent_of(leaf)
@@ -222,8 +238,14 @@ defmodule ExAgent.OutputRepairDurableTest do
   test "Frame 10 and 11 reject the four candidates at workflow and loaded-delegate admission" do
     store = ets()
 
-    for {keys, error} <- @settings do
-      child = candidate(keys)
+    tool = %{candidate([:output_repair]) | output_mode: :tool}
+
+    definitions = [
+      {tool, :continuation_output_repair}
+      | Enum.map(@settings, fn {keys, err} -> {candidate(keys), err} end)
+    ]
+
+    for {child, error} <- definitions do
       reason = {:unsupported, error}
       binding = agent_binding("child")
       entry = %{agent: child, binding: binding}
@@ -372,6 +394,123 @@ defmodule ExAgent.OutputRepairDurableTest do
     assert Store.Format.latest() == 1
   end
 
+  defp assert_tool_rollback(store, durability) do
+    assert {:ok, 1} = Store.format_level(store)
+
+    for scope <- [:root, :delegate] do
+      config = config(store, durability, "tool-#{scope}")
+
+      answer = %ToolCall{
+        tool_name: "invoice",
+        tool_call_id: "invoice",
+        args: %{"observation" => "recorded", "count" => "17"}
+      }
+
+      {model, approve_tool, opts} = paused_run(config, {:tool_calls, [answer]})
+      output = Output.tool(Invoice, name: "invoice")
+
+      output =
+        if scope == :delegate do
+          Output.function("invoice", Invoice, fn %Invoice{note: note, count: count}, _ ->
+            {:ok, %{"note" => note, "count" => count}}
+          end)
+        else
+          output
+        end
+
+      default = ExAgent.new(model: model, output: [output, :text], tools: [approve_tool])
+      enabled = %{default | output_repair: :lenient}
+      params = Loop.parameters(enabled, [])
+      assert {:ok, descriptor} = Frame.output_descriptor(params)
+      assert {:ok, legacy} = Frame.output_descriptor(Loop.parameters(default, []))
+      assert legacy == Map.delete(descriptor, "policy")
+
+      assert {:ok, aliases_digest} = Record.digest(params.output_tool_aliases)
+
+      assert %{
+               "version" => 1,
+               "repair" => "lenient",
+               "repair_version" => 1,
+               "aliases" => ^aliases_digest
+             } = descriptor["policy"]
+
+      {agent, rollback} =
+        if scope == :root do
+          {enabled, default}
+        else
+          permissions = Keyword.take(opts, [:permissions])
+          {parent_of(enabled, permissions), parent_of(default, permissions)}
+        end
+
+      assert {:ok, %{status: :paused}} = ExAgent.run(agent, "go", opts)
+      ready = approve(config)
+      saved = load(config)
+      root = frame(saved)
+      assert root["frame_version"] == 3
+
+      frame =
+        if scope == :root do
+          root
+        else
+          [%{"frame" => child}] = Map.values(root["children"])
+          child
+        end
+
+      assert {:ok, digest} = Frame.output_fingerprint(params)
+      assert frame["output_fingerprint"] == digest
+
+      assert {:error, %{reason: :continuation_output_changed}} =
+               ExAgent.resume(rollback, ready, opts)
+
+      assert load(config) === saved
+      refute_received :approved_tool_executed
+
+      if scope == :root do
+        Process.put({Invoice, :aliases}, %{note: ["another_name"]})
+
+        assert {:error, %{reason: :continuation_output_changed}} =
+                 ExAgent.resume(agent, ready, opts)
+
+        Process.delete({Invoice, :aliases})
+        assert load(config) === saved
+      end
+
+      assert {:ok, %{status: :succeeded} = result} = ExAgent.resume(agent, ready, opts)
+
+      if scope == :root do
+        assert %Invoice{note: "recorded", count: 17} = result.output
+        assert result.output_name == "invoice"
+
+        assert result.output_repair == %{
+                 kinds: [:field_alias, :string_to_integer],
+                 repair_version: 1
+               }
+
+        assert ^answer =
+                 Enum.find(
+                   Message.parts(result.messages),
+                   &match?(%ToolCall{tool_name: "invoice"}, &1)
+                 )
+      else
+        assert result.output == "parent finished"
+
+        assert [%{"note" => "recorded", "count" => 17}] =
+                 for(
+                   %ToolReturn{tool_name: "delegate", content: data} <-
+                     Message.parts(result.messages),
+                   do: data
+                 )
+      end
+
+      assert_received :approved_tool_executed
+      refute_received :approved_tool_executed
+      assert {:ok, %{status: :completed}} = Continuation.get(store, config.id)
+    end
+
+    assert {:ok, 1} = Store.format_level(store)
+    assert Store.Format.latest() == 1
+  end
+
   defp assert_union_resume(store, durability) do
     config = config(store, durability, "union")
     note = ~s(dijo "hola" hoy)
@@ -436,7 +575,10 @@ defmodule ExAgent.OutputRepairDurableTest do
     tool =
       Tool.new(
         name: "approve",
-        call: fn _, _ -> send(owner, :approved_tool_executed) && "approved" end
+        call: fn _, _ ->
+          send(owner, :approved_tool_executed)
+          "approved"
+        end
       )
 
     call = %ToolCall{tool_name: "approve", tool_call_id: "approval", args: %{}}
@@ -521,9 +663,12 @@ defmodule ExAgent.OutputRepairDurableTest do
     ExAgent.new([model: model, output: output, output_mode: :prompted] ++ Keyword.take(all, keys))
   end
 
-  defp parent_of(child) do
+  defp parent_of(child, opts \\ []) do
     tool =
-      Coordination.delegation_tool(child, name: "delegate", continuation: agent_binding("child"))
+      Coordination.delegation_tool(
+        child,
+        [name: "delegate", continuation: agent_binding("child")] ++ opts
+      )
 
     call = %ToolCall{tool_name: "delegate", tool_call_id: "delegate", args: %{"prompt" => "go"}}
     model = model({:tool_calls, [call]})

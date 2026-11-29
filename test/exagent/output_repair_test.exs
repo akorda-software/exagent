@@ -2,7 +2,7 @@ defmodule ExAgent.OutputRepairTest do
   use ExUnit.Case, async: true
   use ExUnitProperties
 
-  alias ExAgent.{Message, ModelProfile, OutputRepair, Result, RunError}
+  alias ExAgent.{Guardrail, Message, ModelProfile, Output, OutputRepair, Result, RunError}
   alias ExAgent.Message.{Part, Request, Response}
   alias ExAgent.Models.Test, as: TestModel
   alias ExAgent.TestSupport.StructuredOutputCorpus, as: Corpus
@@ -37,6 +37,156 @@ defmodule ExAgent.OutputRepairTest do
       |> validate_change(:amount, fn :amount, amount ->
         if Decimal.equal?(amount, Decimal.new("13")), do: [amount: "unavailable"], else: []
       end)
+    end
+  end
+
+  test "output tool repair aligns typed values and retains the original call bytes" do
+    name = observe_repairs("lenient tool #{System.unique_integer([:positive])}")
+    schema = put_in(@schema, ["properties", "enabled"], %{"type" => "boolean"})
+    args = ~s( {"count":"7","amount":"1.5","enabled":" TRUE ","tags":"9","state":" READY "} \n)
+    call = %Part.ToolCall{tool_name: "final_result", tool_call_id: "answer", args: args}
+
+    expected = %{
+      "count" => 7,
+      "amount" => 1.5,
+      "enabled" => true,
+      "tags" => [9],
+      "state" => "ready"
+    }
+
+    kinds = [
+      :string_to_integer,
+      :string_to_number,
+      :string_to_boolean,
+      :single_to_array,
+      :enum_normalization
+    ]
+
+    assert {:ok, result} = run([{:tool_calls, [call]}], :tool, :lenient, schema, name: name)
+    assert result.output == expected
+    assert result.output_name == "final_result"
+    assert result.output_mode == :tool
+    assert result.output_repair == %{kinds: kinds, repair_version: 1}
+    assert [%Response{} = response] = Enum.filter(result.messages, &is_struct(&1, Response))
+    assert [saved] = Response.tool_calls(response)
+    assert Jason.encode!(saved) == Jason.encode!(call)
+    assert saved.args === args
+
+    assert_received {@event, %{count: 1}, metadata}
+
+    assert metadata == %{
+             mode: :tool,
+             agent: name,
+             run_id: result.run_id,
+             root_run_id: result.root_run_id,
+             attempt_id: result.attempt_id,
+             kinds: kinds,
+             repair_version: 1
+           }
+
+    refute_received {@event, _, _}
+  end
+
+  test "the first output call selects the union branch and its function receives aligned data" do
+    owner = self()
+
+    output =
+      Output.function("choose", @schema, fn %{"count" => 7}, _ ->
+        send(owner, :output_function)
+        {:ok, %{"derived" => 14}}
+      end)
+
+    union = [output, Output.tool(@schema, name: "later"), :text]
+    first = %Part.ToolCall{tool_name: "choose", tool_call_id: "first", args: %{"count" => "7"}}
+    later = %Part.ToolCall{tool_name: "later", tool_call_id: "later", args: %{"count" => 8}}
+
+    assert {:ok,
+            %{
+              output: %{"derived" => 14},
+              output_name: "choose",
+              output_repair: %{kinds: [:string_to_integer]},
+              output_checks: %{derived: %{status: :passed}}
+            }} =
+             run([{:tool_calls, [first, later]}], :tool, :lenient, union,
+               output_validators: [fn %{"count" => 7} = data, _ -> {:ok, data} end],
+               capabilities: [Guardrail.output("derived", fn %{"derived" => 14} -> :ok end)],
+               output_checks: [derived: {:pure, fn %{"derived" => 14} -> :ok end}]
+             )
+
+    assert_received :output_function
+
+    bad = %{first | args: %{"count" => "bad"}}
+
+    # A later valid branch cannot hide the first branch's strict diagnostic.
+    strict = run([{:tool_calls, [bad, later]}], :tool, :none, union, output_retries: 0)
+    assert {:error, %RunError{}} = strict
+
+    assert outcome(run([{:tool_calls, [bad, later]}], :tool, :lenient, union, output_retries: 0)) ===
+             outcome(strict)
+
+    raw_text = ~s(<think>{"count":"9"}</think>{"count":"7"})
+
+    assert {:ok, %{output: ^raw_text, output_mode: :text, output_repair: nil}} =
+             run([raw_text], :tool, :lenient, union)
+
+    refute_received :output_function
+  end
+
+  test "only the first initial think block is skipped in native and prompted answers" do
+    final = ~s({"count":7})
+
+    for mode <- [:native, :prompted] do
+      for {raw, kinds} <- [
+            {"<think>plan {draft}</think>" <> final, [:leading_think_block]},
+            {"\uFEFF \t\r\n<think>{draft}</think>\n" <> final, [:bom, :leading_think_block]},
+            {"<think>unclosed <think>{draft}</think> ahead " <> final <> " after",
+             [:leading_think_block, :surrounding_text]},
+            {"<think>{draft}</think><think>ordinary prose</think>" <> final,
+             [:leading_think_block, :surrounding_text]},
+            {"prefix <think>ordinary prose</think>" <> final, [:surrounding_text]},
+            {"<THINK>ordinary prose</THINK>" <> final, [:surrounding_text]}
+          ] do
+        assert {:ok, %{output: %{"count" => 7}, output_repair: %{kinds: ^kinds}} = result} =
+                 run([raw], mode, :lenient, @schema)
+
+        assert [%Response{parts: [%Part.Text{content: ^raw}]}] =
+                 Enum.filter(result.messages, &is_struct(&1, Response))
+      end
+
+      for raw <- [
+            "<think>" <> final <> "</think>",
+            "<think>" <> final,
+            "<think>" <> final <> "</think>{\"count\":\"invalid\"}",
+            "<think>{draft}</think><think>" <> final <> "</think>" <> final
+          ] do
+        strict = run([raw], mode, :none, @schema, output_retries: 0)
+        assert {:error, %RunError{}} = strict
+        assert outcome(run([raw], mode, :lenient, @schema, output_retries: 0)) === outcome(strict)
+      end
+    end
+  end
+
+  test "raw controls are repairable in value strings and array items only" do
+    schema = %{"type" => "object"}
+
+    for mode <- [:native, :prompted], control <- ["\n", "\r", "\t"] do
+      key = "a" <> control <> "b"
+      raw = ~s({"#{key}":"v"})
+      strict = run([raw], mode, :none, schema, output_retries: 0)
+      assert {:error, %RunError{}} = strict
+      assert outcome(run([raw], mode, :lenient, schema, output_retries: 0)) === outcome(strict)
+
+      value = "x" <> control <> "y"
+      raw = ~s({"a":"#{value}","items":["#{value}"]})
+
+      assert {:ok,
+              %{
+                output: %{"a" => ^value, "items" => [^value]},
+                output_repair: %{kinds: [:unescaped_control_chars]}
+              }} = run([raw], mode, :lenient, schema)
+
+      assert {:ok, %{output: %{^key => "v"}, output_repair: nil}} =
+               run([Jason.encode!(%{key => "v"})], mode, :lenient, schema)
     end
   end
 

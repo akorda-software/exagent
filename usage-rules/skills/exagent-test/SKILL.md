@@ -3,7 +3,8 @@ name: exagent-test
 description: >
   Use this skill when testing an ExAgent 3.0 app offline with scripted model
   turns, stream terminals or tool receipts, or replaying a deterministic
-  Eval regression case in ExUnit or CI.
+  Eval regression case in ExUnit or CI. Includes 3.1 candidate verdict,
+  tool sequence, budget and request-prefix checks.
 ---
 
 # Test an ExAgent integration
@@ -16,6 +17,7 @@ description: >
 | Control stream chunks, usage and terminal | `ExAgent.Models.Test.stream/2` |
 | Score a portable regression case | `Eval.Case.new/3` and `Eval.run/3` |
 | Replay deterministic provider fixtures | `ExAgent.Fixture` and `mix exagent.eval` |
+| Detect changes in repeated requests | `ExAgent.Case.assert_stable_prefix/3` (candidate) |
 
 ## Exact APIs
 
@@ -29,6 +31,19 @@ description: >
   `%ExAgent.Eval.Report{}`. Target is an agent or a two-argument function.
   `Eval.equals/0` grades expected output. `Eval.tool_called/2` can check
   `status: :succeeded` and `args: predicate`.
+- `Eval.output_checks/1` (candidate) scores passed verdicts over selected
+  names. Absent selected names count as unpassed and appear in the reason
+  unless you set `require_present: false`. `Eval.tool_sequence/2` (candidate)
+  reads chronological function calls from an agent run or scenario and
+  excludes output tool submissions and retries. It supports `:exact`,
+  `:in_order` subsequences and `:any_order` with equal frequencies.
+  `Eval.budget/1` (candidate) checks exact request/tool counts and fails a
+  cost limit when the full cost is unknown.
+- `ExAgent.Case.assert_stable_prefix/3` (candidate) accepts a Test agent or
+  a zero-argument factory, with `runs: 2` and `run_opts: []` by default.
+  It compares the first projection across runs and checks for stable system,
+  tools, output and an unchanged history prefix from one request to the next.
+  Supply offline application tools and hooks.
 - Capture an authorized persisted turn with `mix exagent.eval.capture`
   (candidate) after enabling and reviewing redacted retained evidence.
 

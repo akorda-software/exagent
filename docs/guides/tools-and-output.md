@@ -692,31 +692,36 @@ schema_preview = preview.output.rendered_schema
 Key boundaries to keep in mind:
 
 - **Strict path first, full validation always.** ExAgent tries the exact 3.0.0
-  strict parser first. Repair runs only on `finish_reason: :stop` in `:prompted`
-  or `:native` (never on `:tool` arguments or `final_result`, and never on
-  `:length` truncation), and the repaired object still passes JSV, your Ecto
-  changeset, `output_validators`, and `Guardrail` output checks.
+  strict parser first. On `:prompted` and `:native` replies (`finish_reason: :stop`),
+  `:lenient` runs bounded lexical repair plus schema-aligned coercions. On `:tool`
+  mode output calls (`final_result`, union branches, and `ExAgent.Output.function/4`),
+  `:lenient` runs schema-aligned coercions only *after* the mandatory tool-argument
+  envelope check passes (never lexical repair, never on function tools), preserving
+  original `ToolCall` arguments in conversation history and spans. In every mode,
+  the repaired value still passes JSV, your Ecto changeset, `output_validators`,
+  and `Guardrail` output checks.
 - **Deterministic repairs and field aliases.** Besides surrounding prose,
   fences, comments, trailing commas, numeric strings, single-value-to-array
   wrapping (never comma-splitting), and ASCII enum normalization, `:lenient`
-  escapes raw `\n`/`\r`/`\t` inside JSON strings, coerces ASCII `"true"` /
-  `"false"` strings for boolean fields, repairs single-line interior quotes
-  inside string-typed object values when strict structural boundaries and schema
-  pointer checks pass, and remaps exact-byte keys declared by an Ecto module's
-  optional `exagent_field_aliases/0` (even on optional fields). If a response
-  supplies both a canonical key and an alias, supplies two aliases for the same
-  field, or produces a remapped value that fails validation, ExAgent falls back
-  to the strict path (preserving monotonicity).
+  skips one well-formed leading `<think>…</think>` block (`:leading_think_block`),
+  escapes raw `\n`/`\r`/`\t` inside JSON string values (object keys still require
+  valid JSON escapes), coerces ASCII `"true"` / `"false"` strings for boolean
+  fields, repairs single-line interior quotes inside string-typed object values
+  when strict structural boundaries and schema pointer checks pass, and remaps
+  exact-byte keys declared by an Ecto module's optional `exagent_field_aliases/0`
+  (even on optional fields). If a response supplies both a canonical key and an
+  alias, supplies two aliases for the same field, or produces a remapped value
+  that fails validation, ExAgent falls back to the strict path (preserving
+  monotonicity).
 - **No guessing.** Truncated JSON, missing commas between object members,
   multiple top-level objects, duplicate keys, `NaN`/`Infinity`, locale-formatted
   numbers (`"1.234,56"`), fuzzy or ambiguous enums, unquoted keys, and
   single/typographic quotes are never repaired and fall back to the strict retry
-  error. Provider tags like `<think>` are not recognized as syntax: a thinking
-  block without braces is discarded as surrounding text (`:surrounding_text`),
-  while one containing a draft object makes the answer ambiguous and falls back
-  to the strict error. `result.output_repair.kinds` reports changes relative to
-  the raw assistant text.
-- **Volatile runs and Frame 3.** `output_repair: :lenient`,
+  error. Content inside a leading `<think>` block is never accepted as the
+  answer: an unclosed `<think>` or a block with no valid JSON object after the
+  first `</think>` falls back to the strict error, and history keeps the raw
+  text. `result.output_repair.kinds` reports changes relative to the raw reply.
+- **Volatile runs and Frame 3.** `output_strict: true`, `output_repair: :lenient`,
   `output_schema_format: :compact`, prompted unions, and `output_checks` work in
   volatile runs, Frame 3 root/delegate continuations, and `ExAgent.Catalog`
   (bound inside the Frame 3 output descriptor without changing the Store format
@@ -811,7 +816,8 @@ are captured as `%{status: :error, message: ...}` (bounded to 512 UTF-8 bytes)
 without failing the accepted output, while run deadlines and cancellations still
 stop execution before commit. Check verdicts are live-only (`nil` when no checks
 are configured or on restored results), and `[:exagent, :output, :checks]` emits
-content-free `total`, `passed`, `failed`, and `error` counts with run lineage.
+content-free `total`, `passed`, `failed`, and `error` counts plus declared
+`failed_checks` and `error_checks` names with run lineage.
 
 ### Build dynamic schemas at runtime
 
@@ -871,11 +877,11 @@ agent =
 - `:not_null` withholds `:output_partial` emissions until every listed field has
   a complete, non-null value.
 - Under `output_mode: :prompted` with `output_repair: :lenient`, previews strip
-  leading prose or Markdown fences, skip in-object comments, and select prompted
-  union branches from the outer key. Note that a JSON-like object inside a
-  leading `<think>` block can appear as a provisional draft before final
-  validation rejects the multi-object response. Event shapes in `ExAgent.Event`,
-  `ExAgent.Server`, and `ExAgent.Chat` are unchanged.
+  leading prose or Markdown fences, skip in-object comments, wait for the first
+  `</think>` while a leading `<think>` block is open, and select prompted union
+  branches from the outer key. Tool-mode previews show pre-alignment values.
+  Event shapes in `ExAgent.Event`, `ExAgent.Server`, and `ExAgent.Chat` are
+  unchanged.
 
 See [Known limits](known-limits.md) for the exact list of keywords not rendered
 in `:compact`, the provider description loopback matrix, and preview caveats.
@@ -989,6 +995,38 @@ Structured output defaults to `output_mode: :tool`, which works reliably across
 every tool-capable provider and supports multiple output schemas. Switch to
 `output_mode: :native` when you have a single schema and want provider-side
 constrained decoding on a model that declares native JSON Schema support.
+
+### Require provider-constrained output
+
+**Candidate API.**
+
+Set `output_strict: true` on `ExAgent.new/1` when you want ExAgent to fail
+closed before IO unless the model route can enforce your output schema at
+decoding time (OpenAI Responses `:native` and `:tool` output, OpenAI Chat
+`:native`, qualifying Anthropic Messages `:native`, and `ExAgent.Models.Test`;
+`ExAgent.Models.Fallback` requires every leaf to support it):
+
+```elixir
+agent =
+  ExAgent.new(
+    model: "openai:gpt-6-luna",
+    output: MyApp.Invoice,
+    output_mode: :native,
+    output_strict: true
+  )
+
+{:ok, preview} = ExAgent.preview_request(agent, ticket)
+# preview.output.strict == true and preview.output.wire_schema shows the projected schema
+```
+
+ExAgent projects closed-object schemas internally without mutating the model's
+response, keeps JSV and your Ecto changeset as local validation authority, and
+never alters function tools. Ecto schemas (with nullable optionals and
+`embeds_many`) and `ExAgent.OutputSchema.Builder` schemas project directly;
+hand-written schemas with non-nullable optional fields (on OpenAI routes),
+free-key maps, `oneOf`, `patternProperties`, or tuples raise `ArgumentError`
+with the offending field path. Supported in volatile runs and Frame 3; rejected
+in Composition and Flow.
 
 ## Ask for JSON in text with `:prompted`
 

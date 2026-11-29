@@ -10,22 +10,38 @@ Target: **3.1.0** (additive minor release in development on branch `3.1.0`; `mai
 
 ### Added
 
-- **Lenient structured output repair and Ecto field aliases (candidate):** opt-in
-  `output_repair: :lenient` on `ExAgent.new/1` for `:prompted` and `:native` runs
-  with `finish_reason: :stop` (default `:none` keeps exact 3.0.0 behavior).
-  Performs deterministic O(n) lexical repair (UTF-8 BOM, unique balanced top-level
-  object extraction across prose and Markdown fences, in-object `//` and `/* */`
-  comments, trailing commas, raw `\n`/`\r`/`\t` control characters inside JSON
-  strings, and strictly bounded single-line interior quotes verified against
-  string-typed schema pointers) plus schema-aligned coercions (canonical JSON
-  numeric strings, ASCII `"true"`/`"false"` boolean strings, single-value-to-array,
-  unambiguous ASCII case/trim enum matching, and optional Ecto
-  `exagent_field_aliases/0` key remapping including on optional fields while
-  falling back to the strict path on canonical+alias conflicts, dual-alias
-  conflicts, or remapped values that fail validation so strict acceptances stay
-  monotonic). Re-runs full JSV, Ecto
-  changeset, `output_validators` and guardrails without ever touching tool
-  arguments or `final_result`. Exposes candidate receipt `Result.output_repair`
+- **Provider-constrained structured output (candidate).** Set `output_strict: true`
+  on `ExAgent.new/1` to constrain native output on OpenAI Chat, OpenAI Responses
+  and qualifying Anthropic Messages models, or output tools on OpenAI Responses.
+  `ModelProfile.strict_output_modes` advertises the modes. Fallback checks every
+  leaf before dispatch. `ExAgent.preview_request/2..3` exposes `output.strict`
+  and `output.wire_schema`. ExAgent validates the original schema with JSV and
+  any Ecto changeset and preserves returned nulls. OpenAI Responses refusals
+  exposed by ReqLLM report `{:unsupported, :refused_output}` under strict output.
+  Frame 3 root and delegate runs bind the option in the output policy. The
+  default `false` preserves existing fingerprints, cassette keys and wire
+  behavior. To resume a paused strict run after rolling back to `3.0.0`, restore
+  the strict-capable release and the same agent definition. `3.0.0` rejects the
+  resume with `:continuation_output_changed` before changing the record.
+  Composition and Flow durables reject the option with
+  `{:unsupported, :continuation_strict_output}`.
+
+- **Lenient structured output repair and Ecto field aliases (candidate).** Opt in
+  with `output_repair: :lenient` on `ExAgent.new/1`. For completed `:prompted`
+  and `:native` answers, lexical repairs include UTF-8 BOM, one initial
+  `<think>…</think>` block, unique object extraction, Markdown fences, comments,
+  trailing commas, raw `\n`/`\r`/`\t` in string values, and bounded interior
+  quotes verified against string schema properties. Object keys require valid
+  JSON escapes. A leading `<think>` block requires a closing tag and a valid
+  object in the suffix. The history retains the raw text.
+  All structured modes support schema-aligned numeric and boolean strings,
+  single-value arrays, unambiguous ASCII case/trim enum matching, and Ecto
+  `exagent_field_aliases/0` key remapping. Output tools align the decoded map
+  after it passes R1.2, including named branches and `Output.function/4`.
+  Function tools and free-text union branches follow their usual paths.
+  History and spans use original call arguments. A collision or an aligned
+  value that fails JSV or Ecto preserves the strict result. Host validators
+  and guardrails still run on accepted schema data. Exposes candidate receipt `Result.output_repair`
   (`%{kinds: [...], repair_version: 1}` or `nil`), candidate Telemetry event
   `[:exagent, :output, :repaired]` (content-free, with run lineage), and counter
   metric `exagent.output.repaired.count` tagged by `:mode` in
@@ -49,9 +65,10 @@ Target: **3.1.0** (additive minor release in development on branch `3.1.0`; `mai
   Flow (Frame 11).
 - **Frame 3 durable output policy binding without bumping Store format:**
   `ExAgent.Store` remains at format level `1` (no table-wide upgrade lock). When
-  an agent enables non-default candidate output policies (`output_repair: :lenient`,
-  `output_schema_format: :compact`, or lenient Ecto field aliases), Frame 3 binds
-  a `"policy"` block inside the persisted `output_descriptor`. Default `3.0.0`
+  an agent enables non-default candidate output policies (`output_strict: true`,
+  `output_repair: :lenient`, `output_schema_format: :compact`, or lenient Ecto
+  field aliases), Frame 3 binds a `"policy"` block inside the persisted
+  `output_descriptor`. Default `3.0.0`
   agents produce byte-identical descriptors, fingerprints and catalog locks.
   Migration / rollback note: rolling back an application to `3.0.0` while a Frame 3
   run with a non-default output policy is paused fails closed on resume with
@@ -64,7 +81,8 @@ Target: **3.1.0** (additive minor release in development on branch `3.1.0`; `mai
   `{:fail, message}` (other returns, exceptions and `ModelRetry` record
   `%{status: :error, message: ...}` bounded to 512 UTF-8 bytes). Exposes live-only
   verdicts in `Result.output_checks` (`nil` when empty or on restored results) and
-  content-free counts in `[:exagent, :output, :checks]`. Supported in volatile
+  counts in `[:exagent, :output, :checks]` with `failed_checks` and `error_checks`
+  metadata listing names in declaration order. Supported in volatile
   runs, Frame 3 root/delegate continuations (re-run on unfinished response cursor
   recovery) and `ExAgent.Catalog` (folded into the catalog fingerprint when
   non-empty); rejected in Composition (Frame 10) and Flow (Frame 11).
@@ -72,15 +90,17 @@ Target: **3.1.0** (additive minor release in development on branch `3.1.0`; `mai
   provides a pure, immutable JSON Schema map builder (`new/0`, `from_schema/1`,
   `put_field/4`, `drop_field/2`, `put_enum/3`, `add_enum_values/3`,
   `put_description/3`, `build/1`, `build!/1`) with nested and nullable path edits,
-  JSV preparation and the 64 KiB schema ceiling.
+  JSV preparation and the 64 KiB schema ceiling. `put_field/4`, `put_enum/3`
+  and `add_enum_values/3` raise `ArgumentError` on enum values outside the
+  field's declared type. Use `nil` for nullable fields only.
 - **Semantic structured streaming controls and lenient streaming previews (candidate):**
   opt-in `output_stream: [stream_text_fields: [...], not_null: [...]]` streams
   plain top-level string fields mid-value (stopping safely before incomplete JSON
   escapes and UTF-8 boundaries) and withholds `:output_partial` events until listed
   `not_null` fields are complete and non-null, without changing `Event`, `Server`
   or `Chat` event shapes. Prompted `:lenient` streaming previews share the prefix
-  scanner with `OutputRepair` and select prompted union branches from the outer
-  envelope key.
+  scanner with `OutputRepair`, select prompted union branches from the outer
+  envelope key and wait for the first `</think>` if a leading block is open.
 - **Field descriptions on Ecto output schemas (candidate):** optional
   `exagent_field_descriptions/0` convention on `embedded_schema` modules (and
   embedded child schemas), validated at construction and reflected as JSON Schema
@@ -97,6 +117,24 @@ Target: **3.1.0** (additive minor release in development on branch `3.1.0`; `mai
   previews (including prompted unions and `OutputSchema.Builder` schemas),
   raw-to-repaired inspection with `output_name` and `output_checks`, `Eval.Case`
   export and optional `ExAgent.Fixture` recording.
+- **Structured-output evaluation, cache hit ratio, prefix stability and qualification suite (candidate):**
+  - `ExAgent.Eval.output_checks/1` scores `Result.output_checks` verdicts by name
+    (`:only`, `:require_present`); `ExAgent.Eval.tool_sequence/2` asserts called tool
+    order (`:exact | :in_order | :any_order`); `ExAgent.Eval.budget/1` checks
+    `:requests`, `:tool_calls` and `:cost_cents` while treating unknown cost as a
+    failure (`unknown != 0`).
+  - `ExAgent.Message.Usage.cache_hit_ratio/1` returns `{:ok, float()} | :unknown`
+    according to `"input_semantics"` (`"inclusive"` vs `"exclusive_cache"`) without
+    altering `%Message.Usage{}`, `%Eval.Result{}` or the published v1 `Eval.Report`
+    JSON format.
+  - `ExAgent.Case.assert_stable_prefix/2..3` checks offline with `Models.Test` that
+    repeated runs produce identical first projections and consecutive steps preserve
+    `:system`, `:tools`, `:output` and `:history` prefixes, reporting the first
+    diverging request and section.
+  - `mix exagent.qualify` adds opt-in `--suite structured_output | all` (default
+    `protocol` keeps exact 3.0.0 behavior and JSON v1 keys) exercising a 5-schema
+    matrix across applicable modes, formats, repair and strict decoding with
+    explicit `:not_applicable` rows, adjusted consent limits and `--json` receipts.
 
 ## [3.0.0] - 2026-11-28
 

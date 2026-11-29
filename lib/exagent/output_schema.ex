@@ -9,8 +9,8 @@ defmodule ExAgent.OutputSchema do
   Valid results have string keys throughout. By default the run requires the
   model's data to pass schema validation as supplied. The candidate
   `output_repair: :lenient` option can repair completed native or prompted
-  answers before schema validation. It preserves supplied keys and values
-  except for the schema-aligned conversions.
+  answers and align decoded arguments from structured output tools after
+  envelope validation. Repaired data passes the same schema validation.
 
   Declare `{:ecto, "~> 3.14 and >= 3.14.3"}` in the application's dependencies
   to compile Ecto output support.

@@ -20,13 +20,20 @@ defmodule ExAgent.Run.ModelRequest do
   require Model
 
   def request_model(state) do
-    with :ok <- ExAgent.Continuation.Writer.check_request_projection(state),
+    with :ok <- check_test_model(state),
+         :ok <- ExAgent.Continuation.Writer.check_request_projection(state),
          :ok <- check_file_references(state) do
       prepare_request(state)
     else
       {:error, reason} -> Run.fail(state, reason)
     end
   end
+
+  defp check_test_model(%{on_test_request: observer, model: model})
+       when is_function(observer, 2) and not is_struct(model, ExAgent.Models.Test),
+       do: {:error, {:unsupported, :test_request_model}}
+
+  defp check_test_model(_), do: :ok
 
   defp check_file_references(state) do
     with {:error, reason} <-
@@ -285,6 +292,8 @@ defmodule ExAgent.Run.ModelRequest do
                       dispatch_scope: if(state.continuation, do: state.execution_scope)
                   }
               }
+
+              if state.on_test_request, do: state.on_test_request.(messages, state.params)
 
               if state.stream_text,
                 do:

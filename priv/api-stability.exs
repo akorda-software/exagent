@@ -30,6 +30,7 @@
               {:output_retries, :optional, :no_validator_default, :stable},
               {:output_schema_format, :optional, :no_validator_default, :candidate},
               {:output_stream, :optional, :no_validator_default, :candidate},
+              {:output_strict, :optional, :no_validator_default, :candidate},
               {:output_validators, :optional, :no_validator_default, :stable},
               {:rate_limiter, :optional, :no_validator_default, :stable},
               {:skills, :optional, :no_validator_default, :stable},
@@ -39,7 +40,7 @@
               {:usage_limits, :optional, :no_validator_default, :stable}
             ],
             candidate_options: [:context_overflow, :handoffs, :observability, :output_checks,
-             :output_repair, :output_schema_format, :output_stream, :spend_budget]
+             :output_repair, :output_schema_format, :output_stream, :output_strict, :spend_budget]
           ]},
          {:function, :preview_request, 3,
           [
@@ -270,6 +271,7 @@
          {:output_retries, 1, :optional, :stable},
          {:output_schema_format, :json_schema, :optional, :candidate},
          {:output_stream, nil, :optional, :candidate},
+         {:output_strict, false, :optional, :candidate},
          {:output_validators, [], :optional, :stable},
          {:rate_limiter, nil, :optional, :stable},
          {:spend_budget, nil, :optional, :candidate},
@@ -355,6 +357,15 @@
          {:function, :assert_cost, 2, [stability: :stable, arities: [2]]},
          {:function, :assert_event, 3, [stability: :stable, arities: [2, 3]]},
          {:function, :assert_output, 2, [stability: :stable, arities: [2]]},
+         {:function, :assert_stable_prefix, 3,
+          [
+            stability: :candidate,
+            arities: [2, 3],
+            validated_options: [
+              {:run_opts, :optional, {:default, []}, :candidate},
+              {:runs, :optional, {:default, 2}, :candidate}
+            ]
+          ]},
          {:function, :assert_tool_called, 3, [stability: :stable, arities: [2, 3]]},
          {:function, :assert_usage, 2, [stability: :stable, arities: [2]]},
          {:function, :from_map, 1, [stability: :stable, arities: [1]]},
@@ -776,12 +787,35 @@
     {ExAgent.Eval,
      [
        api: [
+         {:function, :budget, 1,
+          [
+            stability: :candidate,
+            arities: [1],
+            validated_options: [
+              {:cost_cents, :optional, :no_validator_default, :candidate},
+              {:name, :optional, {:default, "budget"}, :candidate},
+              {:requests, :optional, :no_validator_default, :candidate},
+              {:threshold, :optional, {:default, 1.0}, :candidate},
+              {:tool_calls, :optional, :no_validator_default, :candidate}
+            ]
+          ]},
          {:function, :calibration, 3, [stability: :candidate, arities: [3]]},
          {:function, :contains, 1, [stability: :stable, arities: [0, 1]]},
          {:function, :equals, 1, [stability: :stable, arities: [0, 1]]},
          {:function, :evaluator, 3, [stability: :stable, arities: [2, 3]]},
          {:function, :judge, 1, [stability: :candidate, arities: [1]]},
          {:function, :matches, 2, [stability: :stable, arities: [1, 2]]},
+         {:function, :output_checks, 1,
+          [
+            stability: :candidate,
+            arities: [0, 1],
+            validated_options: [
+              {:name, :optional, {:default, "output_checks"}, :candidate},
+              {:only, :optional, :no_validator_default, :candidate},
+              {:require_present, :optional, {:default, true}, :candidate},
+              {:threshold, :optional, {:default, 1.0}, :candidate}
+            ]
+          ]},
          {:function, :run, 3,
           [
             stability: :stable,
@@ -801,6 +835,16 @@
           [stability: :stable, arities: [0, 1], candidate_options: [:step]]},
          {:function, :tool_called, 2,
           [stability: :stable, arities: [1, 2], candidate_options: [:step]]},
+         {:function, :tool_sequence, 2,
+          [
+            stability: :candidate,
+            arities: [1, 2],
+            validated_options: [
+              {:match, :optional, {:default, :exact}, :candidate},
+              {:name, :optional, {:default, "tool_sequence"}, :candidate},
+              {:threshold, :optional, {:default, 1.0}, :candidate}
+            ]
+          ]},
          {:type, :outcome, 0, [stability: :stable, candidate_fields: [:simulation, :trajectory]]},
          {:type, :score, 0, [stability: :stable]},
          {:type, :usage, 0, [stability: :stable]}
@@ -1507,6 +1551,7 @@
     {ExAgent.Message.Usage,
      [
        api: [
+         {:function, :cache_hit_ratio, 1, [stability: :candidate, arities: [1]]},
          {:function, :service_tier, 1, [stability: :candidate, arities: [1]]},
          {:function, :with_estimated_cost, 2, [stability: :candidate, arities: [2]]},
          {:type, :t, 0, [stability: :stable]},
@@ -1590,6 +1635,7 @@
          {:accounting_quality, :unknown, :optional, :stable},
          {:file_references, [], :optional, :candidate},
          {:reasoning_binding, :none, :optional, :candidate},
+         {:strict_output_modes, [], :optional, :candidate},
          {:supports_audio_input, false, :optional, :stable},
          {:supports_image_input, false, :optional, :stable},
          {:supports_image_tool_results, false, :optional, :stable},
@@ -1630,6 +1676,7 @@
          {:output_functions, [], :optional, :stable},
          {:output_mode, :text, :optional, :stable},
          {:output_object, nil, :optional, :stable},
+         {:output_strict, false, :optional, :candidate},
          {:output_tools, [], :optional, :stable},
          {:tool_call_deltas, false, :optional, :stable}
        ]

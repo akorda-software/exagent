@@ -8,6 +8,7 @@ defmodule ExAgent.Run.Config do
   alias ExAgent.{ModelSettings, Options, OutputSchema, Permissions, Retention, Tool, UsageLimits}
   alias ExAgent.Message.Part
   alias ExAgent.Observability.OpenTelemetry
+  alias ExAgent.Run.{Loop, StrictOutput}
 
   @definition "ExAgent.new"
   @retention "an integer from 1 to 67108864"
@@ -20,7 +21,7 @@ defmodule ExAgent.Run.Config do
   # Internal plumbing of Server, run_child/4 and streams, outside the
   # documented options.
   @internal_options ~w(on_event run_id runtime_namespace prepend_instructions parent_context
-                       observability_operation job_notice on_handoff on_stream_progress)a
+                       observability_operation job_notice on_handoff on_stream_progress on_test_request)a
   # The run/3 options of a durable leaf: a Composition or Flow step and a
   # delegated child loaded from a catalog. The workflow or the parent owns the
   # continuation, the input history, streaming and tracing.
@@ -122,6 +123,7 @@ defmodule ExAgent.Run.Config do
         OutputSchema.Streaming.validate!(child.output_stream, branches)
       end
 
+      strict_output!(child)
       nested_output_policies!(child)
     end)
   end
@@ -154,23 +156,27 @@ defmodule ExAgent.Run.Config do
     validate_output_aliases!(agent, branches)
     OutputSchema.Streaming.validate!(agent.output_stream, branches)
 
-    Enum.map(branches, fn branch ->
-      if is_map(branch.module),
-        do: OutputSchema.Adapter.validate_json_definition!(branch.module)
+    names =
+      Enum.map(branches, fn branch ->
+        if is_map(branch.module),
+          do: OutputSchema.Adapter.validate_json_definition!(branch.module)
 
-      case agent.output_schema_format do
-        :compact ->
-          compact_output!(branch.module)
+        case agent.output_schema_format do
+          :compact ->
+            compact_output!(branch.module)
 
-        :json_schema when is_atom(branch.module) ->
-          OutputSchema.Adapter.validate_field_descriptions!(branch.module)
+          :json_schema when is_atom(branch.module) ->
+            OutputSchema.Adapter.validate_field_descriptions!(branch.module)
 
-        :json_schema ->
-          :ok
-      end
+          :json_schema ->
+            :ok
+        end
 
-      branch.name
-    end)
+        branch.name
+      end)
+
+    strict_output!(agent)
+    names
   end
 
   defp prompted_branches!(%{output_mode: :prompted, output: output}, branches)
@@ -199,9 +205,9 @@ defmodule ExAgent.Run.Config do
 
     check!(
       agent.output_repair == :none or
-        (agent.output_mode in [:native, :prompted] and agent.output != :text),
+        (agent.output_mode in [:native, :prompted, :tool] and agent.output not in [:text, [:text]]),
       :output_repair,
-      "`:lenient` only with structured :native or :prompted output"
+      "`:lenient` only with structured :native, :prompted or :tool output"
     )
 
     check!(
@@ -217,6 +223,27 @@ defmodule ExAgent.Run.Config do
       "`:compact` only with structured :prompted output"
     )
   end
+
+  defp strict_output!(%{output_strict: false}), do: :ok
+
+  defp strict_output!(%{output_strict: true} = agent) do
+    case StrictOutput.projection(agent.model, Loop.parameters(agent, [])) do
+      {:ok, _} ->
+        :ok
+
+      {:error, {:unsupported, :strict_output}} ->
+        Options.invalid!(
+          @definition,
+          :output_strict,
+          "structured :native or :tool output supported by every model, with no :text branch"
+        )
+
+      {:error, reason} ->
+        Options.invalid!(@definition, :output_strict, "a representable schema (#{reason})")
+    end
+  end
+
+  defp strict_output!(_), do: Options.invalid!(@definition, :output_strict, "a boolean")
 
   defp compact_output!(output) do
     case output |> OutputSchema.json_schema() |> OutputSchema.Compact.render() do
@@ -340,6 +367,7 @@ defmodule ExAgent.Run.Config do
     optional!(run, label, :max_concurrent_tools, &integer?(&1, 1), "a positive integer")
     optional!(run, label, :on_progress, &is_function(&1, 1), "a function of arity 1")
     optional!(run, label, :on_stream_progress, &is_function(&1, 2), "a function of arity 2")
+    optional!(run, label, :on_test_request, &is_function(&1, 2), "a function of arity 2")
     optional!(run, label, :on_handoff, &is_function(&1, 2), "a function of arity 2")
     optional!(run, label, :on_steering, &is_function(&1, 1), "a function of arity 1")
     optional!(run, label, :on_input, &is_function(&1, 1), "a function of arity 1")

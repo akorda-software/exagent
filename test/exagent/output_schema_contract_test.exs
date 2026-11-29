@@ -14,6 +14,7 @@ defmodule ExAgent.OutputSchemaContractTest do
              output_repair: :none,
              output_schema_format: :json_schema,
              output_stream: nil,
+             output_strict: false,
              observability: nil,
              context_overflow: nil,
              handoffs: []
@@ -29,7 +30,13 @@ defmodule ExAgent.OutputSchemaContractTest do
     original_fields =
       %ExAgent{}
       |> Map.from_struct()
-      |> Map.drop([:output_checks, :output_repair, :output_schema_format, :output_stream])
+      |> Map.drop([
+        :output_checks,
+        :output_repair,
+        :output_schema_format,
+        :output_stream,
+        :output_strict
+      ])
 
     assert Enum.sort(Map.keys(original_fields)) ==
              [

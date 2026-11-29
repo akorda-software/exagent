@@ -812,6 +812,20 @@ defmodule DocumentationProbe do
     apply(DocumentationAgentTest, :"test returns the validated final output", [%{}])
   end
 
+  test "testing guide checks stable prompt prefixes across runs and tool steps" do
+    {_, _, diagnostics} =
+      evaluate(block("docs/guides/testing.md", "## Verify prompt-cache prefix stability"))
+
+    clean!(diagnostics)
+
+    assert :ok =
+             apply(
+               PrefixStabilityTest,
+               :"test instructions and multi-step history preserve the prompt prefix",
+               [%{}]
+             )
+  end
+
   @tag :tmp_dir
   test "testing guide redacts an incident and replays the regression on cassette v1", %{
     tmp_dir: dir

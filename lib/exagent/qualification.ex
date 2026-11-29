@@ -5,7 +5,7 @@ defmodule ExAgent.Qualification do
   alias ExAgent.Message.{Response, Usage}
   alias ExAgent.Models.ReqLLM, as: Adapter
   alias ExAgent.Models.ReqLLM.ModelSpec
-  alias ExAgent.Qualification.{Cost, Probe}
+  alias ExAgent.Qualification.{Cost, Probe, StructuredOutput}
   alias ExAgent.Tool.JSON
 
   @cases [
@@ -33,46 +33,84 @@ defmodule ExAgent.Qualification do
   def limits, do: %{requests: Enum.sum(Keyword.values(@cases)), output_tokens: @max_output_tokens}
 
   def run(spec, base_url) do
+    with {:ok, plan} <- prepare(spec, base_url, :protocol), do: {:ok, run(plan)}
+  end
+
+  def prepare(spec, base_url, suite) do
     with {:ok, resolved} <- ModelSpec.resolve(spec),
          :ok <- allow_endpoint_override(resolved.provider, base_url),
          {:ok, provider} <- ReqLLM.provider(resolved.provider),
          {:ok, model} <- adapter(resolved, base_url) do
       profile = Model.profile(model)
-      mode = output_mode(profile)
-      run_marker = "ExAgent qualification " <> Base.encode16(:crypto.strong_rand_bytes(12))
-
-      rows =
-        for {id, limit} <- @cases do
-          case unavailable(id, model, profile) do
-            nil -> run_case(id, limit, model, mode, run_marker)
-            reason -> row(id, :not_applicable, diagnostic(reason), 0, 0, nil)
-          end
-        end
-
-      attempts = Enum.sum(Enum.map(rows, & &1.requests))
+      protocol = if suite == :structured_output, do: [], else: protocol_cases(model, profile)
+      structured = if suite == :protocol, do: [], else: StructuredOutput.plan(profile)
+      requests = request_limit(suite, protocol, structured)
 
       {:ok,
        %{
-         version: 1,
-         model: spec,
-         profile: model.profile,
-         output_mode: mode,
-         status:
-           if(Enum.any?(rows, &(&1.required and &1.status == :fail)), do: :fail, else: :pass),
-         requests: attempts,
-         request_limit: limits().requests,
-         cost:
-           Cost.bound(
-             resolved,
-             catalogue_endpoint?(resolved, provider, base_url),
-             limits().requests
-           ),
-         cases: rows
+         spec: spec,
+         model: model,
+         suite: suite,
+         output_mode: output_mode(profile),
+         protocol: protocol,
+         structured: structured,
+         limits: %{requests: requests, output_tokens: @max_output_tokens},
+         cost: Cost.bound(resolved, catalogue_endpoint?(resolved, provider, base_url), requests)
        }}
     else
       {:error, :endpoint_override_unsupported} = error -> error
       _ -> {:error, :model_configuration}
     end
+  end
+
+  def run(plan) do
+    marker = "ExAgent qualification " <> Base.encode16(:crypto.strong_rand_bytes(12))
+
+    protocol =
+      for {id, limit, unavailable} <- plan.protocol do
+        if unavailable,
+          do: row(id, :not_applicable, diagnostic(unavailable), 0, 0, nil),
+          else: run_case(id, limit, plan.model, plan.output_mode, marker)
+      end
+
+    structured =
+      StructuredOutput.run(
+        plan.structured,
+        plan.model,
+        marker,
+        output_tokens(:typed_output, plan.model)
+      )
+
+    failed? =
+      Enum.any?(protocol, &(&1.required and &1.status == :fail)) or
+        Enum.any?(structured, &(&1.status == :fail))
+
+    report = %{
+      version: 1,
+      model: plan.spec,
+      profile: plan.model.profile,
+      output_mode: plan.output_mode,
+      status: if(failed?, do: :fail, else: :pass),
+      requests: Enum.sum(Enum.map(protocol ++ structured, & &1.requests)),
+      request_limit: plan.limits.requests,
+      cost: plan.cost,
+      cases: protocol
+    }
+
+    if plan.suite == :protocol,
+      do: report,
+      else: Map.merge(report, %{suite: plan.suite, structured_output: structured})
+  end
+
+  defp protocol_cases(model, profile) do
+    for {id, limit} <- @cases, do: {id, limit, unavailable(id, model, profile)}
+  end
+
+  defp request_limit(:protocol, _protocol, _structured), do: limits().requests
+
+  defp request_limit(_, protocol, structured) do
+    protocol_limit = for {_, limit, nil} <- protocol, reduce: 0, do: (sum -> sum + limit)
+    protocol_limit + StructuredOutput.request_limit(structured)
   end
 
   defp adapter(resolved, base_url) do
@@ -117,7 +155,6 @@ defmodule ExAgent.Qualification do
     marker = "#{run_marker} #{id}"
     counters = :atomics.new(2, [])
     count_effect = fn _ -> :atomics.add(counters, 2, 1) end
-    handler = {__MODULE__, make_ref()}
 
     {options, prompt} = scenario(id, mode, count_effect)
 
@@ -133,19 +170,26 @@ defmodule ExAgent.Qualification do
         ] ++ options
       )
 
-    :ok = :telemetry.attach(handler, @transport_event, &__MODULE__.observe/4, {marker, counters})
+    {{outcome, evidence}, requests} =
+      observe_requests(marker, counters, fn -> execute(id, agent, with_marker(prompt, marker)) end)
 
-    {outcome, evidence} =
-      try do
-        execute(id, agent, prompt <> "\n\nTest reference: " <> marker)
-      after
-        :ok = :telemetry.detach(handler)
-      end
-
-    requests = :atomics.get(counters, 1)
     effects = :atomics.get(counters, 2)
     {status, reason} = check(id, outcome, evidence, requests, effects)
     row(id, status, reason, requests, effects, reported_usage(outcome))
+  end
+
+  def with_marker(prompt, marker), do: prompt <> "\n\nTest reference: " <> marker
+
+  def observe_requests(marker, counters, execute) do
+    handler = {__MODULE__, make_ref()}
+    :ok = :telemetry.attach(handler, @transport_event, &__MODULE__.observe/4, {marker, counters})
+
+    try do
+      result = execute.()
+      {result, :atomics.get(counters, 1)}
+    after
+      :ok = :telemetry.detach(handler)
+    end
   end
 
   # Count calls into the transport, including connect failures. A reference in
@@ -406,7 +450,7 @@ defmodule ExAgent.Qualification do
   defp underlying({:model_request_failed, %RequestError{reason: reason}}), do: reason
   defp underlying(reason), do: reason
 
-  defp run_diagnostic({:model_request_failed, %RequestError{} = error}) do
+  def run_diagnostic({:model_request_failed, %RequestError{} = error}) do
     cond do
       error.status in 400..599 ->
         diagnostic(:http_error, %{http_status: error.status})
@@ -419,14 +463,14 @@ defmodule ExAgent.Qualification do
     end
   end
 
-  defp run_diagnostic({:incomplete_response, finish}),
+  def run_diagnostic({:incomplete_response, finish}),
     do: diagnostic(:incomplete_response, %{finish: finish})
 
-  defp run_diagnostic({:timeout, _}), do: diagnostic(:timeout)
+  def run_diagnostic({:timeout, _}), do: diagnostic(:timeout)
 
-  defp run_diagnostic({:usage_limit_exceeded, dimension, _}),
+  def run_diagnostic({:usage_limit_exceeded, dimension, _}),
     do: diagnostic(:usage_limit_exceeded, %{dimension: dimension})
 
-  defp run_diagnostic(reason) when is_atom(reason) and not is_nil(reason), do: diagnostic(reason)
-  defp run_diagnostic(_), do: diagnostic(:run_failed)
+  def run_diagnostic(reason) when is_atom(reason) and not is_nil(reason), do: diagnostic(reason)
+  def run_diagnostic(_), do: diagnostic(:run_failed)
 end

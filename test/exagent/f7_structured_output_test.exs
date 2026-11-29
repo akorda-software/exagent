@@ -4,6 +4,7 @@ defmodule ExAgent.F7StructuredOutputTest do
 
   alias ExAgent.{Output, OutputRepair, OutputSchema, Run, RunError}
   alias ExAgent.Continuation.{Frame, Record}
+  alias ExAgent.Message.Part.ToolCall
   alias ExAgent.Models.Test, as: TestModel
   alias ExAgent.Run.{Loop, OutputPreview}
 
@@ -237,6 +238,53 @@ defmodule ExAgent.F7StructuredOutputTest do
     assert_strict_failure(~s({"id":7,"ref":7}), ConstrainedCard)
   end
 
+  test "tool aliases align optional fields and keep strict successes on conflict or failed validation" do
+    for {args, expected, kinds} <- [
+          {%{"reference" => 7, "title" => "label"}, "label", [:field_alias]},
+          {%{"reference" => 7, "label" => "keep", "title" => "alias"}, "keep", []},
+          {%{"reference" => 7, "title" => 123}, nil, []},
+          {%{"reference" => 7, "title" => "too long"}, nil, []},
+          {%{"reference" => 7, "Title" => "label"}, nil, []}
+        ] do
+      assert {:ok, %{output: %ConstrainedCard{reference: 7, label: ^expected}} = result} =
+               execute_tool(args, ConstrainedCard, :lenient)
+
+      if kinds == [] do
+        assert {:ok, %{output: strict, output_repair: nil}} =
+                 execute_tool(args, ConstrainedCard, :none)
+
+        assert result.output == strict
+        assert result.output_repair == nil
+      else
+        assert result.output_repair == %{kinds: kinds, repair_version: 1}
+      end
+    end
+
+    aliases = %{"title" => "first", "nombre" => "second"}
+
+    assert {:ok, %{output: %Card{label: nil}, output_repair: nil}} =
+             execute_tool(aliases, Card, :lenient)
+
+    assert {:ok,
+            %{
+              output: %Folder{primary: %Card{label: "first"}, cards: [%Card{label: "second"}]},
+              output_repair: %{kinds: [:field_alias]}
+            }} =
+             execute_tool(
+               %{"main" => %{"title" => "first"}, "cards" => [%{"nombre" => "second"}]},
+               Folder,
+               :lenient
+             )
+
+    bad = %{"id" => 7, "ref" => 8}
+
+    assert {:error, %RunError{reason: reason, output_failure: failure}} =
+             execute_tool(bad, ConstrainedCard, :none)
+
+    assert {:error, %RunError{reason: ^reason, output_failure: ^failure}} =
+             execute_tool(bad, ConstrainedCard, :lenient)
+  end
+
   test "request hooks see the stable output object for aliased schemas and prompted unions" do
     for {output, raw, name, module} <- [
           {Card, ~s({"title":"kept"}), nil, Card},
@@ -460,6 +508,11 @@ defmodule ExAgent.F7StructuredOutputTest do
 
   defp execute(raw, output \\ @schema, repair \\ :lenient),
     do: ExAgent.run(agent(raw, output, repair), "extract")
+
+  defp execute_tool(args, output, repair) do
+    call = %ToolCall{tool_name: "final_result", tool_call_id: "output", args: args}
+    ExAgent.run(agent({:tool_calls, [call]}, output, repair, output_mode: :tool), "extract")
+  end
 
   defp agent(raw, output, repair, opts \\ []) do
     [

@@ -22,7 +22,7 @@ defmodule ExAgent.Eval.Scenario do
 
   Evaluators receive `outcome.trajectory`, a list of maps in turn order. Each
   map includes the prompt, performed actions, run ID, continuation ID, final
-  status and output of that turn, new messages, qualified Eval accounting,
+  status, output, output mode and name of that turn, new messages, qualified Eval accounting,
   tool call count and the runtime's effect attempt counters. An independent
   host-side observer can use the run ID to verify a real effect.
   """
@@ -362,6 +362,8 @@ defmodule ExAgent.Eval.Scenario do
       run_id: result[:run_id],
       continuation_id: get_in(result, [:continuation, :id]),
       output: result[:output],
+      output_mode: result[:output_mode],
+      output_name: result[:output_name],
       status: result[:status],
       messages: result[:new_messages] || [],
       accounting: Accounting.counts(result, error),

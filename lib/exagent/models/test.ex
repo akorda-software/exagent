@@ -236,8 +236,18 @@ defmodule ExAgent.Models.Test do
   @impl true
   def profile(%__MODULE__{} = model) do
     case Map.get(model, :profile) do
-      nil -> @default_profile
-      profile -> profile
+      nil ->
+        modes =
+          for {mode, true} <- [
+                native: @default_profile.supports_json_schema_output,
+                tool: @default_profile.supports_tools
+              ],
+              do: mode
+
+        %{@default_profile | strict_output_modes: modes}
+
+      profile ->
+        profile
     end
   end
 

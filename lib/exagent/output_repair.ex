@@ -7,6 +7,7 @@ defmodule ExAgent.OutputRepair do
   @repair_version 1
   @kind_order [
     :bom,
+    :leading_think_block,
     :markdown_fence,
     :surrounding_text,
     :comments,
@@ -38,14 +39,8 @@ defmodule ExAgent.OutputRepair do
       pointers = if name = Map.get(branch, :name), do: pointers && pointers[name], else: pointers
 
       with :ok <- validate_quotes(pointers, schema, aliases),
-           {:ok, data, kinds} <- align_aliases(data, aliases, kinds) do
-        {data, kinds} = align(data, schema, kinds)
-
-        {:ok, data, branch,
-         %{
-           kinds: Enum.filter(@kind_order, &Map.has_key?(kinds, &1)),
-           repair_version: @repair_version
-         }}
+           {:ok, data, receipt} <- align_object(data, schema, aliases, kinds) do
+        {:ok, data, branch, receipt}
       end
     else
       _ -> :error
@@ -57,12 +52,34 @@ defmodule ExAgent.OutputRepair do
          do: {:ok, data, receipt}
   end
 
+  def align_decoded(data, schema, aliases) do
+    with {:ok, data} when is_map(data) <- JSON.normalize(data),
+         {:ok, schema} <- JSON.normalize(schema) do
+      align_object(data, schema, aliases, %{})
+    else
+      _ -> :error
+    end
+  end
+
+  defp align_object(data, schema, aliases, kinds) do
+    with {:ok, data, kinds} <- align_aliases(data, aliases, kinds) do
+      {data, kinds} = align(data, schema, kinds)
+
+      {:ok, data,
+       %{
+         kinds: Enum.filter(@kind_order, &Map.has_key?(kinds, &1)),
+         repair_version: @repair_version
+       }}
+    end
+  end
+
   defp decode({:text, raw}), do: Scanner.decode(raw)
   defp decode({:ok, data}) when is_map(data), do: {:ok, data, %{}, nil}
   defp decode(_), do: :error
 
   def alias_present?(data, %{fields: fields, embeds: embeds}) when is_map(data) do
     Enum.any?(data, fn {key, value} ->
+      key = if is_atom(key), do: Atom.to_string(key), else: key
       Map.has_key?(fields, key) or alias_present?(value, embeds[key])
     end)
   end

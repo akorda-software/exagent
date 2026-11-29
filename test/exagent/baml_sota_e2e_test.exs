@@ -249,7 +249,9 @@ defmodule ExAgent.BAMLSotaE2ETest do
              run_id: run_id,
              root_run_id: run_id,
              attempt_id: result.attempt_id,
-             mode: :prompted
+             mode: :prompted,
+             failed_checks: [:reference],
+             error_checks: []
            }
 
     refute_received {@checks_event, _, _}

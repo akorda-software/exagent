@@ -591,10 +591,11 @@ defmodule ExAgent.TestSupport.StructuredOutputCorpus do
         :reject,
         ~s(Option A: {"vendor":"First","amount":10,"tax_rate":0,"status":"draft"} or Option B: {"vendor":"Second","amount":20,"tax_rate":21,"status":"approved"})
       ),
+      # Preserve the case ID used in the published strict-outcome digest.
       entry(
         :prohibited_think_tag_with_draft_object,
-        :multiple_objects,
-        :reject,
+        :leading_think_block,
+        :repair,
         "<think>draft {\"vendor\":\"X\"}</think>\n#{@base}"
       ),
       entry(

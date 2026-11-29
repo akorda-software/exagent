@@ -3,7 +3,7 @@ defmodule ExAgent.Run.Restore do
   # Single-agent continuation glue: restored delegated child trees, scope
   # rejoining, model/output preflight, writer opening and model reconciliation.
 
-  alias ExAgent.{Model, ModelRequestParameters, Tool}
+  alias ExAgent.{Model, Tool}
 
   alias ExAgent.Continuation.{
     Capabilities,
@@ -46,18 +46,7 @@ defmodule ExAgent.Run.Restore do
          state = %{state | continuation_frame: frame},
          # Administrative validation, not a run: the callback's reason is returned as is.
          {:ok, _} <- continuation_model_preflight_with_outputs(state, &validate_model_history/4),
-         {mode, outputs, allow_text, object} = Output.output_config(state.agent),
-         params = %ModelRequestParameters{
-           function_tools: visible_tools(state, Map.values(state.prepared_tools)),
-           output_tools: outputs,
-           output_functions: Output.output_functions(state.agent),
-           json_output_tools: Output.json_output_tools(state.agent),
-           output_mode: mode,
-           output_object: object,
-           output_policy: Output.policy(state.agent, object),
-           allow_text_output: allow_text,
-           instructions: state.agent.instructions
-         },
+         params = restored_parameters(state, Map.values(state.prepared_tools)),
          {:ok, state} <- Output.prepare_request_output(%{state | params: params}),
          :ok <- Loop.check_model_requirements(state),
          :ok <- Retention.check(List.last(state.messages), state.max_payload_bytes, :response),
@@ -419,25 +408,13 @@ defmodule ExAgent.Run.Restore do
   end
 
   defp preflight_request(state) do
-    {mode, outputs, allow_text, object} = Output.output_config(state.agent)
-
     tools =
       if state.continuation_frame && state.run_step > 0 &&
            not (state.handoff_journal != nil and is_nil(state.model_request_id)),
          do: Map.values(state.prepared_tools),
          else: state.agent.tools ++ ExAgent.Handoff.tools(state.agent.handoffs)
 
-    params = %ModelRequestParameters{
-      function_tools: visible_tools(state, tools),
-      output_tools: outputs,
-      output_functions: Output.output_functions(state.agent),
-      json_output_tools: Output.json_output_tools(state.agent),
-      output_mode: mode,
-      output_object: object,
-      output_policy: Output.policy(state.agent, object),
-      allow_text_output: allow_text,
-      instructions: state.agent.instructions
-    }
+    params = restored_parameters(state, tools)
 
     frame = Capabilities.frame(state.continuation_version, state.parent_run_id)
 
@@ -446,6 +423,11 @@ defmodule ExAgent.Run.Restore do
          do: restore_retry_request(%{state | params: params})
   rescue
     _ -> {:error, :invalid_continuation_configuration}
+  end
+
+  defp restored_parameters(state, tools) do
+    params = Loop.parameters(state.agent, visible_tools(state, tools))
+    %{params | instructions: state.agent.instructions}
   end
 
   defp visible_tools(state, tools),

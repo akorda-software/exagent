@@ -6,9 +6,8 @@ defmodule ExAgent.OutputRepair.Scanner do
   @whitespace [?\s, ?\t, ?\r, ?\n]
 
   def decode(raw) do
-    {raw, kinds} = strip_bom(raw)
-
-    with {:ok, <<?{, rest::binary>> = start} <- object_start(raw),
+    with {:ok, raw, kinds} <- input(raw),
+         {:ok, <<?{, rest::binary>> = start} <- object_start(raw),
          scan = %{size: byte_size(raw), comments: comment_index(raw), kinds: kinds},
          {:ok, tail, body, pointers, scan} <- members(rest, ?}, 0, [], %{}, scan),
          :none <- object_start(tail),
@@ -26,11 +25,29 @@ defmodule ExAgent.OutputRepair.Scanner do
   end
 
   def preview_prefix(raw) do
-    {raw, _kinds} = strip_bom(raw)
-
-    case object_start(raw) do
-      {:ok, <<?{, rest::binary>> = object} -> clean_prefix(rest, object, [], [?}])
+    with {:ok, raw, _kinds} <- input(raw),
+         {:ok, <<?{, rest::binary>> = object} <- object_start(raw) do
+      clean_prefix(rest, object, [], [?}])
+    else
       _ -> :error
+    end
+  end
+
+  defp input(raw) do
+    {raw, kinds} = strip_bom(raw)
+
+    case spaces(raw) do
+      <<"<think>", block::binary>> ->
+        case :binary.match(block, "</think>") do
+          {offset, length} ->
+            {:ok, drop(block, offset + length), Map.put(kinds, :leading_think_block, true)}
+
+          :nomatch ->
+            :error
+        end
+
+      _ ->
+        {:ok, raw, kinds}
     end
   end
 
@@ -170,7 +187,7 @@ defmodule ExAgent.OutputRepair.Scanner do
   end
 
   defp member(<<?", _::binary>> = input, ?}, _index, scan) do
-    with {:ok, tail, key, nil, scan} <- string(input, false, scan),
+    with {:ok, tail, key, nil, scan} <- string(input, :key, scan),
          {:ok, <<?:, tail::binary>>, scan, _} <- take_trivia(tail, scan),
          {:ok, input, scan, comments?} <- take_trivia(tail, scan),
          {:ok, tail, value, path, scan} <- value(input, not comments?, scan),
@@ -218,7 +235,7 @@ defmodule ExAgent.OutputRepair.Scanner do
     do: string(text, text, [], quotes?, 0, ?", scan)
 
   defp string(<<?", tail::binary>> = quote, segment, pieces, quotes?, count, previous, scan) do
-    boundary = if quotes?, do: quote_boundary(tail, count, scan), else: :close
+    boundary = if quotes? == true, do: quote_boundary(tail, count, scan), else: :close
 
     case boundary do
       :close when rem(count, 2) == 0 ->
@@ -239,6 +256,10 @@ defmodule ExAgent.OutputRepair.Scanner do
 
   defp string(<<?\\, escaped, tail::binary>>, segment, pieces, quotes?, count, _previous, scan),
     do: string(tail, segment, pieces, quotes?, count, escaped, scan)
+
+  defp string(<<byte, _::binary>>, _segment, _pieces, :key, _count, _previous, _scan)
+       when byte in [?\n, ?\r, ?\t],
+       do: :error
 
   defp string(<<byte, tail::binary>> = control, segment, pieces, _quotes?, count, previous, scan)
        when byte in [?\n, ?\r, ?\t] do

@@ -57,6 +57,7 @@ defmodule ExAgent.OutputSchema.Builder do
   and adds a null alternative to the supplied schema. Field options also include
   `:description`, `:enum`, `:not_enum`, `:format`, `:pattern`, `:minimum`,
   `:maximum`, `:min_length`, `:max_length`, `:min_items` and `:max_items`.
+  Enum values must match the declared field type. A nullable field permits `nil`.
   """
   @spec put_field(t(), name(), field_schema(), keyword()) :: t()
   def put_field(%__MODULE__{schema: schema} = builder, name, type_or_schema, opts \\ []) do
@@ -66,12 +67,12 @@ defmodule ExAgent.OutputSchema.Builder do
     nullable = boolean_option!(opts, :nullable, not required)
 
     field = type_schema!(type_or_schema)
+    field = if nullable and not nullable?(field), do: %{"anyOf" => [field, @null]}, else: field
 
     constraints =
-      Map.new(Keyword.drop(opts, [:required, :nullable, :description]), &constraint!/1)
+      Map.new(Keyword.drop(opts, [:required, :nullable, :description]), &constraint!(&1, field))
 
     field = update_nullable(field, &Map.merge(object_form(&1), constraints))
-    field = if nullable and not nullable?(field), do: %{"anyOf" => [field, @null]}, else: field
 
     field =
       if Keyword.has_key?(opts, :description),
@@ -108,19 +109,22 @@ defmodule ExAgent.OutputSchema.Builder do
 
   @doc """
   Replace a field's enum. A path such as `[:lines, :category]` walks into array
-  items and nullable objects to reach the named field.
+  items and nullable objects to reach the named field. Values must match the
+  field's declared type.
   """
   @spec put_enum(t(), field_path(), [scalar()]) :: t()
   def put_enum(builder, path, values) do
-    values = enum_values!(values, :enum)
-    edit_field(builder, path, &edit_enum(&1, fn _ -> values end))
+    edit_field(builder, path, &edit_enum(&1, values, fn _current, new -> new end))
   end
 
-  @doc "Append new enum values in order, keeping the first occurrence of each JSON value."
+  @doc "Append values of the field's declared type, keeping the first occurrence of each JSON value."
   @spec add_enum_values(t(), field_path(), [scalar()]) :: t()
   def add_enum_values(builder, path, values) do
-    values = enum_values!(values, :enum)
-    edit_field(builder, path, &edit_enum(&1, fn current -> unique(current ++ values) end))
+    edit_field(
+      builder,
+      path,
+      &edit_enum(&1, values, fn current, new -> unique(current ++ new) end)
+    )
   end
 
   @doc "Set a field description, including on the outer schema of a nullable field."
@@ -163,6 +167,13 @@ defmodule ExAgent.OutputSchema.Builder do
     if is_boolean(value), do: value, else: invalid!(key, "a boolean")
   end
 
+  defp constraint!({:enum, values}, field), do: {"enum", enum_values!(values, :enum, field)}
+
+  defp constraint!({:not_enum, values}, field),
+    do: {"not", %{"enum" => enum_values!(values, :not_enum, field)}}
+
+  defp constraint!(option, _field), do: constraint!(option)
+
   defp constraint!({key, value}) when key in [:minimum, :maximum] and is_number(value),
     do: {Atom.to_string(key), value}
 
@@ -173,9 +184,6 @@ defmodule ExAgent.OutputSchema.Builder do
       do: {Atom.to_string(key), value},
       else: invalid!(key, "UTF-8 text")
   end
-
-  defp constraint!({:enum, values}), do: {"enum", enum_values!(values, :enum)}
-  defp constraint!({:not_enum, values}), do: {"not", %{"enum" => enum_values!(values, :not_enum)}}
 
   defp constraint!({key, value}) when is_integer(value) and value >= 0 do
     field = %{
@@ -200,16 +208,37 @@ defmodule ExAgent.OutputSchema.Builder do
     Map.put(object_form(schema), "description", text)
   end
 
-  defp enum_values!(values, key) do
+  defp enum_values!(values, key, schema) do
     unless match?([_ | _], values) and not List.improper?(values) and
              Enum.all?(values, &scalar?/1),
            do: invalid!(key, "a non-empty list of JSON scalars")
+
+    unless Enum.all?(values, &enum_type?(&1, schema)),
+      do: invalid!(key, "values that match the field's declared type")
 
     unique(values)
   end
 
   defp scalar?(value) when is_binary(value), do: String.valid?(value)
   defp scalar?(value), do: is_number(value) or is_boolean(value) or is_nil(value)
+
+  defp enum_type?(nil, schema), do: nullable?(schema)
+
+  defp enum_type?(value, %{"type" => type}),
+    do: Enum.any?(List.wrap(type), &matches_type?(value, &1))
+
+  defp enum_type?(value, schema) do
+    case nullable_branch(schema) do
+      {_, inner} -> enum_type?(value, inner)
+      nil -> true
+    end
+  end
+
+  defp matches_type?(value, "string"), do: is_binary(value)
+  defp matches_type?(value, "integer"), do: is_number(value) and trunc(value) == value
+  defp matches_type?(value, "number"), do: is_number(value)
+  defp matches_type?(value, "boolean"), do: is_boolean(value)
+  defp matches_type?(_value, _type), do: false
 
   defp unique(values) do
     Enum.uniq_by(values, fn
@@ -218,10 +247,12 @@ defmodule ExAgent.OutputSchema.Builder do
     end)
   end
 
-  defp edit_enum(schema, fun) do
+  defp edit_enum(schema, values, merge) do
+    values = enum_values!(values, :enum, schema)
+
     update_nullable(schema, fn inner ->
       inner = object_form(inner)
-      Map.put(inner, "enum", fun.(Map.get(inner, "enum", [])))
+      Map.put(inner, "enum", merge.(Map.get(inner, "enum", []), values))
     end)
   end
 
