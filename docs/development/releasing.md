@@ -1,13 +1,25 @@
 # Publicar ExAgent en Hex
 
-La versión2.0.0 ya está publicada: [release](https://github.com/akorda-software/exagent/releases/tag/v2.0.0),
-[Hex](https://hex.pm/packages/exagent/2.0.0) y [recibo](../archive/orchestration/2026-10-01-v2-codex/RELEASE-PUBLICATION.md).
-Por decisión
-2026-10-04 se trabaja directamente en `main`: commit/push de cambios verificados,
-sin una PR obligatoria. Publicar una release estable en GitHub activa la subida
-a Hex. El usuario configuró `HEX_API_KEY` en GitHub el2026-10-04. El job de cada
-release comprueba la publicación y sus bytes públicos; tener el secreto guardado
-por sí solo no acredita autenticación. Las pruebas aceptadas conservan sus recibos.
+La versión `3.0.0` ya está publicada: [release](https://github.com/akorda-software/exagent/releases/tag/v3.0.0),
+[Hex](https://hex.pm/packages/exagent/3.0.0), [HexDocs](https://hexdocs.pm/exagent/3.0.0/) y
+[workflow 46252278105](https://github.com/akorda-software/exagent/actions/runs/46252278105).
+(La primera publicación automatizada `2.0.0` conserva su
+[recibo histórico](../archive/orchestration/2026-10-01-v2-codex/RELEASE-PUBLICATION.md).)
+
+Por decisión `2026-11-29`, se trabaja con **una rama por release**:
+- `main` permanece en la última versión estable publicada (`3.0.0`) para sacar
+  hotfixes (`3.0.1`, etc.) o actualizaciones solo-HexDocs (`documentation.yml`).
+- La evolución de la siguiente release ocurre en su rama dedicada (p. ej. `3.1.0`).
+- Al preparar la publicación de una nueva minor/major, la rama de release se
+  integra en `main` antes de crear el tag `vX.Y.Z`, de modo que `bin/release-check`
+  siga verificando ancestralidad sobre `origin/main` sin cambiar los workflows.
+- Si sale un hotfix en `main`, se vuelve a integrar `main` en la rama de la
+  release siguiente (`3.1.0`).
+
+Publicar una release estable en GitHub activa la subida a Hex. El usuario
+configuró `HEX_API_KEY` en GitHub el 2026-10-04. El job de cada release
+comprueba la publicación y sus bytes públicos; tener el secreto guardado por sí
+solo no acredita autenticación. Las pruebas aceptadas conservan sus recibos.
 
 ## TOTP y la clave de publicación
 
@@ -100,8 +112,10 @@ moduledocs sin alterar el comportamiento publicado. Nunca se usa `--replace`.
    `--prepare` lee el checkout y construye el TAR offline antes de crear el
    tag. Inspecciona el archivo real y enumera los bloqueos. Para conservar
    un TAR validado, añade `--output /ruta/exagent.tar`.
-3. Comitear y pushear la preparación directamente en `main`. La versión
-   oficial debe incluir el workflow y corresponder a un commit ya integrado.
+3. Integrar la rama de release (p. ej. `3.1.0`) en `main` —o comitear en `main`
+   si es un hotfix `3.0.x`— y pushear la preparación a `origin/main`. La versión
+   oficial debe incluir el workflow y corresponder a un commit ya integrado en
+   `origin/main`.
 4. Crear el tag de la versión sobre ese commit y pushearlo, sin mover un tag existente.
    Un push del tag por sí solo no publica en Hex.
 5. Opcionalmente, ejecutar **Publish official release to Hex** desde Actions

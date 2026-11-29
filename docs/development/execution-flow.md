@@ -27,10 +27,18 @@ publicación automática en Hex. El workflow compila y verifica documentación/T
 no repite las suites largas locales. Preview manual no publica ni recibe la clave.
 Ver [procedimiento de publicación](releasing.md).
 
-**Decisión2026-10-04:** trabajar directamente en `main` y subir allí los cambios
-verificados. Una PR no es un paso obligatorio del flujo de este mantenedor único.
-Commit/push y release siguen siendo operaciones distintas: el push a `main` no
-publica en Hex; publicar una release estable en GitHub activa el workflow.
+**Decisión 2026-11-29 (ramas por release):** tras publicar `3.0.0`, `main` se
+conserva en la línea estable publicada (`3.0.0` y sus hotfixes `3.0.x` o
+actualizaciones solo-HexDocs vía `documentation.yml`). Cada nueva release
+menor o mayor evoluciona en su propia rama dedicada (empezando por `3.1.0`),
+creada desde `main`. Si entra un hotfix en `main`, se integra después en la
+rama de la siguiente release. Al cerrar y verificar `3.1.0`, la rama se integra
+en `main`, se etiqueta `v3.1.0` y se publica la release en GitHub (manteniendo
+la comprobación de ancestralidad sobre `origin/main` en `bin/release-check`).
+Commit, push, merge a `main`, tag y publicación siguen siendo pasos separados.
+
+**Decisión 2026-10-04 (histórica para 2.x–3.0.0):** se trabajó directamente en
+`main` sin PR obligatoria antes de adoptar las ramas por release el 2026-11-29.
 
 ## Un solo recorrido
 

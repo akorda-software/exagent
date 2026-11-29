@@ -1,9 +1,10 @@
 # Diseño de ExAgent
 
-Contratos vigentes por subsistema, para la 3.0.0 en desarrollo. Es un documento
-vivo: describe lo que el código hace hoy, sus invariantes y las decisiones que
-siguen en pie. Cuando cambie un contrato, actualiza la sección del subsistema y
-añade una entrada breve al [registro de decisiones](#12-registro-de-decisiones).
+Contratos vigentes por subsistema tras la publicación de 3.0.0, en evolución
+aditiva hacia 3.1.0 (rama `3.1.0`). Es un documento vivo: describe lo que el
+código hace hoy, sus invariantes y las decisiones que siguen en pie. Cuando
+cambie un contrato, actualiza la sección del subsistema y añade una entrada
+breve al [registro de decisiones](#12-registro-de-decisiones).
 
 El historial anterior (unas 300 decisiones fechadas de la etapa 1.x–2.x, con
 sus pruebas y alternativas) se conserva literal en
@@ -56,9 +57,11 @@ se queda en la aplicación salvo que revele una necesidad general.
 
 ### 2.1. Política de evolución y compatibilidad
 
-ExAgent tiene pocos usuarios externos (unas 2.000 descargas). La 3.0.0 es la
-ventana para corregir contratos defectuosos antes de estabilizar. Después, las
-mejoras preferirán extensiones aditivas y deprecaciones planificadas.
+Con `3.0.0` publicada en Hex, las APIs marcadas como estables siguen SemVer:
+el ciclo `3.1.0` (y el resto de la serie `3.x`) prioriza extensiones aditivas y
+deprecaciones planificadas, sin rupturas en contratos estables. Las APIs
+marcadas como candidatas pueden evolucionar entre menores cuando compense y con
+migración documentada (véase [niveles de estabilidad](#3-mapa-de-módulos-y-estabilidad)).
 
 - **Preservar por defecto.** Preferir cambios internos o aditivos que resuelvan
   bien el problema. No renombrar firmas, opciones o resultados por gusto.

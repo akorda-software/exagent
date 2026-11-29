@@ -12,9 +12,21 @@ one independent review per objective, no re-review chains or routine parent reru
 Give the owner causal edit scope, not per-file permission loops. Dispatched workers
 do not delegate or expand their task merely from reading another document.
 
-Current phase: the 3.0.0 contract window (roadmap K0–K9), then adoption features
-(F1–F5) and release gates (G1–G4). Breaking changes are allowed in this window when
-they follow design §2.2; group changes to one concept into one unit.
+Current phase: post-3.0.0 additive evolution targeting **3.1.0** on branch
+`3.1.0` (with `3.0.0` published on Hex from `main` / tag `v3.0.0`).
+
+Branching model (2026-11-29):
+
+- Keep `main` on the latest published stable release line (`3.0.0` → `3.0.x`
+  hotfixes and HexDocs-only updates via `documentation.yml`).
+- Develop all `3.1.0` changes on branch `3.1.0`; merge `3.1.0` into `main` only
+  when releasing `3.1.0` (so `bin/release-check` preserves `origin/main`
+  ancestry). If a `3.0.x` hotfix lands on `main`, merge `main` back into `3.1.0`.
+- Keep `@version "3.0.0"` in `mix.exs` until the release-prep commit for
+  `3.1.0` so package/doc installation checks stay aligned with Hex.
+- Stability policy: `3.0.0` stable APIs follow SemVer (additive changes only in
+  `3.1.0`; no breaking changes to stable contracts). Candidate APIs may evolve
+  when justified under design §2.2 with a documented migration.
 
 Standing decisions that are not reopened without new evidence:
 

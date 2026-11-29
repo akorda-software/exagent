@@ -6,6 +6,8 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+Target: **3.1.0** (additive minor release in development on branch `3.1.0`; `main` stays on the published `3.0.0` baseline for `3.0.x` hotfixes).
+
 ## [3.0.0] - 2026-11-28
 
 ExAgent 3.0.0 expands durable OTP execution with persisted approvals, deferred work

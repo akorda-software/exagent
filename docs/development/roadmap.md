@@ -1,6 +1,8 @@
 # Roadmap de ExAgent
 
-Tablero vivo hacia la 3.0.0. Cada unidad es un objetivo funcional con un
+Tablero vivo de ExAgent tras la publicación de `3.0.0`, en preparación del
+ciclo aditivo **`3.1.0`** (rama `3.1.0`; `main` permanece en `3.0.0` / tag
+`v3.0.0` para hotfixes `3.0.x`). Cada unidad es un objetivo funcional con un
 criterio de cierre comprobable, y se ejecuta según
 [el flujo de trabajo](execution-flow.md). Al cerrar una unidad, actualiza su
 estado y su evidencia aquí, la sección afectada del
@@ -12,6 +14,24 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
 (`01`–`07`, sección «Candidatos 3.0»), e `I:<informe>` a su investigación.
 
 ## Estado
+
+- **Ciclo actual (`3.1.0`, rama `3.1.0`, abierto el 2026-11-29).** `main` queda
+  congelada en `v3.0.0` (`f1b8ba8f`) para hotfixes `3.0.x` y parches
+  solo-HexDocs. Todo el trabajo nuevo hacia `3.1.0` entra en la rama `3.1.0`
+  bajo política aditiva/SemVer (sin rupturas en APIs estables).
+
+- **Publicación oficial de `3.0.0` (G4 cerrado, 2026-11-29).** Publicada en
+  [GitHub Release v3.0.0](https://github.com/akorda-software/exagent/releases/tag/v3.0.0),
+  [Hex.pm](https://hex.pm/packages/exagent/3.0.0) y
+  [HexDocs 3.0.0](https://hexdocs.pm/exagent/3.0.0/) desde `f1b8ba8f` vía
+  [run 46252278105](https://github.com/akorda-software/exagent/actions/runs/46252278105)
+  (success, 2m 53s). Tarball verificado en vivo: 518 ficheros, 11/11 skills,
+  SHA-256 externo `129b852c38178783ec708f7ee54dcadb1b78b7c60413745c2a249422b6c23100`,
+  inner `CHECKSUM` `e72ca48222d52a055788e9c489e18dc5f38fb2b2785a081a5365074f549673bf`.
+  Ramas documental humana + LLM (`llms.txt` 34,8 KB, `llms-full.txt` 367,2 KB)
+  servidas en HTTP 200 tras doble revisión independiente (Opus 5.5 + GPT-6.2-Sol)
+  y `EXAGENT_OFFLINE=1 bin/check --partitions 9` en verde (4.455 tests offline,
+  46/46 `documentation_probe.exs`, 0 fugas en `gitleaks`).
 
 - **Cierre de la ventana 3.0 (ola 31, propuesta 1).** Clave de catálogo única,
   edición con el catálogo del Server, una forma de error para el input
@@ -2059,14 +2079,13 @@ plantillas coinciden con main. Recibo en
   generado final incluye regeneración, agente de fondo, bandeja raíz y
   conciliación. Queda pendiente sobre las fuentes integradas y requiere
   autorización de gasto.
-- **G4. Publicación pendiente.** `bin/release-check v3.0.0 --prepare`
-  valida textos, versiones, requisitos de compañeros y el TAR real.
-  En `101382b` identifica los seis grupos de bloqueos. El fixture con los
-  metadatos y el paquete preparados pasa. GitHub admite candidatas
-  `-rc.N` para comprobar y conservar artefactos. En la ola 45 la preparación
-  de 3.0.0 sale con código 0 y el verificador de contenido acredita 512
-  archivos en el TAR. Quedan el commit, tag, push y publicación en Hex,
-  cada uno con autorización expresa.
+- **G4. Publicado (`v3.0.0`, 2026-11-29).** Commit `f1b8ba8f` en `main`, tag
+  `v3.0.0`, [GitHub Release](https://github.com/akorda-software/exagent/releases/tag/v3.0.0),
+  [workflow 46252278105](https://github.com/akorda-software/exagent/actions/runs/46252278105)
+  (`success`), [Hex.pm](https://hex.pm/packages/exagent/3.0.0) (518 ficheros,
+  11/11 skills, SHA-256 `129b852c38178783ec708f7ee54dcadb1b78b7c60413745c2a249422b6c23100`)
+  y [HexDocs 3.0.0](https://hexdocs.pm/exagent/3.0.0/) verificados en vivo.
+  Recibo archivado en `.exagent-local/coordination/EVIDENCE-w25.txt` (`w47-publish`).
 
 ## Backlog 3.x (aditivo)
 
