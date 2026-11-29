@@ -54,6 +54,7 @@ defmodule ExAgent.Run.Restore do
            json_output_tools: Output.json_output_tools(state.agent),
            output_mode: mode,
            output_object: object,
+           output_policy: Output.policy(state.agent, object),
            allow_text_output: allow_text,
            instructions: state.agent.instructions
          },
@@ -433,6 +434,7 @@ defmodule ExAgent.Run.Restore do
       json_output_tools: Output.json_output_tools(state.agent),
       output_mode: mode,
       output_object: object,
+      output_policy: Output.policy(state.agent, object),
       allow_text_output: allow_text,
       instructions: state.agent.instructions
     }

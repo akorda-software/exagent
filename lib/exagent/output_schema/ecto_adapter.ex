@@ -78,6 +78,9 @@ if Code.ensure_loaded?(Ecto) do
     defp embed_properties(%{"anyOf" => [schema | _]}), do: embed_properties(schema)
     defp embed_properties(%{"items" => schema}), do: embed_properties(schema)
     defp embed_properties(%{"properties" => props}), do: props
+    defp embed_properties(%{anyOf: [schema | _]}), do: embed_properties(schema)
+    defp embed_properties(%{items: schema}), do: embed_properties(schema)
+    defp embed_properties(%{properties: props}), do: props
     defp embed_properties(_), do: %{}
 
     # embedded_dump omits virtuals. Only fields offered to the model are cast,
@@ -114,6 +117,77 @@ if Code.ensure_loaded?(Ecto) do
 
     defp add_virtual_changes(nil, dumped), do: dumped
 
+    def field_descriptions?(mod), do: field_convention?(mod, :exagent_field_descriptions, %{})
+    def field_aliases?(mod), do: field_convention?(mod, :exagent_field_aliases, %{})
+
+    defp field_convention?(mod, callback, seen) do
+      if Map.has_key?(seen, mod) or not Code.ensure_loaded?(mod) do
+        false
+      else
+        seen = Map.put(seen, mod, true)
+
+        function_exported?(mod, callback, 0) or
+          Enum.any?(mod.__schema__(:embeds), fn field ->
+            field_convention?(mod.__schema__(:embed, field).related, callback, seen)
+          end)
+      end
+    end
+
+    def field_aliases!(mod, properties) do
+      fields = field_aliases!(mod, properties, read_aliases!(mod))
+
+      embeds =
+        for field <- mod.__schema__(:embeds),
+            key = Atom.to_string(field),
+            related = mod.__schema__(:embed, field).related,
+            aliases = field_aliases!(related, embed_properties(properties[key])),
+            map_size(aliases) > 0,
+            into: %{},
+            do: {key, aliases}
+
+      if fields == %{} and embeds == %{}, do: %{}, else: %{fields: fields, embeds: embeds}
+    end
+
+    defp field_aliases!(mod, properties, aliases) when is_non_struct_map(aliases) do
+      Enum.reduce(aliases, %{}, fn {field, names}, index ->
+        unless is_atom(field) and Map.has_key?(properties, Atom.to_string(field)) do
+          invalid_aliases!(mod, "must use offered atom fields, got #{inspect(field)}")
+        end
+
+        unless match?([_ | _], names) and not List.improper?(names) do
+          invalid_aliases!(mod, "requires a non-empty list for #{inspect(field)}")
+        end
+
+        Enum.reduce(names, index, fn name, index ->
+          unless is_binary(name) and String.valid?(name) and String.trim(name) != "" do
+            invalid_aliases!(mod, "requires non-blank UTF-8 aliases for #{inspect(field)}")
+          end
+
+          if Map.has_key?(properties, name) or Map.has_key?(index, name) do
+            invalid_aliases!(mod, "has a duplicate or canonical alias #{inspect(name)}")
+          end
+
+          Map.put(index, name, Atom.to_string(field))
+        end)
+      end)
+    end
+
+    defp field_aliases!(mod, _properties, _aliases),
+      do: invalid_aliases!(mod, "must return a map")
+
+    defp read_aliases!(mod) do
+      if function_exported?(mod, :exagent_field_aliases, 0),
+        do: mod.exagent_field_aliases(),
+        else: %{}
+    rescue
+      _ -> invalid_aliases!(mod, "raised while reading field aliases")
+    catch
+      kind, _ -> invalid_aliases!(mod, "failed while reading field aliases (#{kind})")
+    end
+
+    defp invalid_aliases!(mod, message),
+      do: raise(ArgumentError, "#{inspect(mod)}.exagent_field_aliases/0 #{message}")
+
     def json_schema(mod) do
       changeset = apply_changeset(struct(mod), %{})
       required = changeset.required |> Enum.uniq() |> Enum.map(&Atom.to_string/1)
@@ -141,8 +215,42 @@ if Code.ensure_loaded?(Ecto) do
           end
         end)
 
-      %{type: "object", properties: properties, required: required}
+      %{type: "object", properties: describe_fields(mod, properties), required: required}
     end
+
+    defp describe_fields(mod, properties) do
+      descriptions =
+        if function_exported?(mod, :exagent_field_descriptions, 0),
+          do: read_descriptions!(mod),
+          else: %{}
+
+      unless is_non_struct_map(descriptions) do
+        invalid_descriptions!(mod, "must return a map")
+      end
+
+      Enum.reduce(descriptions, properties, fn {field, text}, properties ->
+        unless is_atom(field) and Map.has_key?(properties, Atom.to_string(field)) do
+          invalid_descriptions!(mod, "must use offered atom fields, got #{inspect(field)}")
+        end
+
+        unless is_binary(text) and String.valid?(text) and String.trim(text) != "" do
+          invalid_descriptions!(mod, "requires non-empty UTF-8 text for #{inspect(field)}")
+        end
+
+        Map.update!(properties, Atom.to_string(field), &Map.put(&1, :description, text))
+      end)
+    end
+
+    defp read_descriptions!(mod) do
+      mod.exagent_field_descriptions()
+    rescue
+      _ -> invalid_descriptions!(mod, "raised while reading field descriptions")
+    catch
+      kind, _ -> invalid_descriptions!(mod, "failed while reading field descriptions (#{kind})")
+    end
+
+    defp invalid_descriptions!(mod, message),
+      do: raise(ArgumentError, "#{inspect(mod)}.exagent_field_descriptions/0 #{message}")
 
     # Fold the changeset's declared validations into the per-field schemas. We run
     # the schema's changeset once (on empty data) purely to read `.validations`,

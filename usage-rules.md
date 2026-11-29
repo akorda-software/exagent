@@ -32,6 +32,7 @@ module docs before using a member, option, field, variant or Mix switch.
 |---|---|
 | `ExAgent.new/1` | Keyword configuration → agent struct. Invalid definitions and impossible profile combinations raise `ArgumentError` before IO. |
 | `ExAgent.run/3` | `{:ok, %ExAgent.Result{status: :succeeded, output: output}}`, `{:ok, %ExAgent.Result{status: :paused, continuation: ref}}`, or `{:error, %ExAgent.RunError{reason: reason, partial: partial}}` after valid configuration. |
+| `ExAgent.preview_request/2` (candidate), `ExAgent.preview_request/3` (candidate) | Project the first request with optional `:deps`, `:message_history` and `:model_settings`. Returns `{:ok, preview}` or an instruction callback error. Invalid configuration raises `ArgumentError`. |
 | `ExAgent.run!/3` | Returns accepted output. Raises the run error or `ExAgent.RunPaused`. |
 | `ExAgent.run_stream/3` | Lazy enumerable. Consume once. Deltas and drafts are provisional. Full consumption ends with one `{:result, result}` or `{:error, error}`. Pass along unknown element types with a catch-all. |
 | `ExAgent.Server.chat/3`, `ExAgent.Server.resume/3` | `{:ok, result}` or `{:error, reason}`. An error may be a boundary reason, a run error or `%ExAgent.CheckpointError{}`. `:result_unconfirmed` requires a read of the original operation. |
@@ -43,6 +44,28 @@ module docs before using a member, option, field, variant or Mix switch.
 | `ExAgent.Store.scoped/2`, `ExAgent.Store.namespace/1` | Scope the backend with a host-owned nonempty UTF-8 namespace. Read the namespace from the opaque scoped value. A nil namespace uses legacy unscoped keys. |
 | `ExAgent.Catalog.new/1`, `ExAgent.Catalog.cast/1`, `ExAgent.Catalog.resolve/2` | Build from versioned host entries. Cast returns `{:ok, catalog}` or `:error`. Resolve a saved identity to `{:ok, entry}` or `{:error, reason}`. |
 | `ExAgent.Migration.up/1`, `ExAgent.Migration.down/1` | In a host Ecto migration, pin `version: 1` up and `version: 0` down for a fresh or 2.x install. Both return `:ok` when queued in the migration. |
+
+### Candidate structured output
+
+- Use `output_repair: :lenient` (candidate) with completed `:native` and
+  `:prompted` responses. Use `output_schema_format: :compact` (candidate)
+  to shorten the `:prompted` instruction. Frame 3 binds both options when
+  enabled. Keep the same policy and schema when resuming.
+- For a `:prompted` union (candidate), use
+  `ExAgent.Output.tool(Schema, name: "invoice")` for a short outer key.
+  Unnamed modules use `final_result_<name>`. Ask for one branch wrapper such as
+  `{"invoice": {...}}`. Read `result.output_name` and `result.output` from the
+  accepted result.
+- Use `exagent_field_descriptions/0` (candidate) for Ecto field guidance and
+  `exagent_field_aliases/0` (candidate) for exact keys during lenient repair.
+  Conflicting spellings or a remap that fails validation preserve the strict
+  output or error.
+- Build a runtime JSON Schema with `ExAgent.OutputSchema.Builder` (candidate).
+  Rebuild the same map when resuming a durable run.
+- Use `output_stream: [stream_text_fields: [:summary], not_null: [:vendor]]`
+  (candidate) to publish text prefixes once `vendor` is complete and non-null.
+  Stream drafts remain provisional. Read `result.output_checks` (candidate)
+  for advisory verdicts on the final accepted value.
 
 ## Common LLM traps
 

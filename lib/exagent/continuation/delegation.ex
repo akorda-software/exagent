@@ -41,7 +41,8 @@ defmodule ExAgent.Continuation.Delegation do
 
     guards = if frame == :agent_delegate, do: guardrail_boundary(agent, frame), else: :ok
 
-    with :ok <- overflow,
+    with :ok <- Capabilities.structured_output(agent, frame),
+         :ok <- overflow,
          :ok <- guards do
       Enum.reduce_while(agent.tools, :ok, fn
         %{delegation: %__MODULE__{delegate: %ExAgent{} = child}}, :ok ->

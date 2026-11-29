@@ -617,12 +617,278 @@ agent = ExAgent.new(model: model, output: schema, output_mode: :prompted)
 {:ok, %ExAgent.Result{output: %{"metres" => 12}}} = ExAgent.run(agent, "Distance?")
 ```
 
+## Compact prompted schemas and lenient output repair
+
+**Candidate API.**
+
+Local and budget models often wrap prompted JSON in prose, multiple Markdown
+fences, trailing commas, comments, raw control characters inside strings, or
+quote numeric and boolean fields as strings — burning retries even when the
+payload is clear. In volatile runs and Frame 3 durable continuations, you can
+pair `output_mode: :prompted` with a compact TypeScript-style schema
+(`output_schema_format: :compact`), deterministic lenient repair
+(`output_repair: :lenient`), and optional per-field descriptions and aliases via
+`exagent_field_descriptions/0` and `exagent_field_aliases/0` ("BAML-style"
+prompted extraction):
+
+```elixir
+defmodule DraftSummary do
+  use Ecto.Schema
+  import Ecto.Changeset
+
+  @primary_key false
+  embedded_schema do
+    field :supplier, :string
+    field :amount, :float
+    field :status, Ecto.Enum, values: [:draft, :approved]
+  end
+
+  def changeset(schema, attrs) do
+    schema
+    |> cast(attrs, [:supplier, :amount, :status])
+    |> validate_required([:supplier, :amount, :status])
+    |> validate_number(:amount, greater_than_or_equal_to: 0)
+  end
+
+  def exagent_field_descriptions do
+    %{
+      supplier: "Issuer name, not the recipient",
+      amount: "Net amount before tax"
+    }
+  end
+end
+
+fence = "```"
+dirty = """
+Here is the draft:
+#{fence}json
+{
+  // extracted from header
+  "supplier": "Acme Fictional SL",
+  "amount": "120.50",
+  "status": "APPROVED",
+}
+#{fence}
+"""
+
+agent =
+  ExAgent.new(
+    model: %ExAgent.Models.Test{script: [dirty]},
+    output: DraftSummary,
+    output_mode: :prompted,
+    output_schema_format: :compact,
+    output_repair: :lenient
+  )
+
+# Inspect the projected prompt before dispatch.
+{:ok, preview} = ExAgent.preview_request(agent, "Extract the draft")
+schema_preview = preview.output.rendered_schema
+
+{:ok, result} = ExAgent.run(agent, "Extract the draft")
+%{amount: 120.5, status: :approved} = result.output
+%{schema: schema_preview, repairs: result.output_repair.kinds}
+```
+
+Key boundaries to keep in mind:
+
+- **Strict path first, full validation always.** ExAgent tries the exact 3.0.0
+  strict parser first. Repair runs only on `finish_reason: :stop` in `:prompted`
+  or `:native` (never on `:tool` arguments or `final_result`, and never on
+  `:length` truncation), and the repaired object still passes JSV, your Ecto
+  changeset, `output_validators`, and `Guardrail` output checks.
+- **Deterministic repairs and field aliases.** Besides surrounding prose,
+  fences, comments, trailing commas, numeric strings, single-value-to-array
+  wrapping (never comma-splitting), and ASCII enum normalization, `:lenient`
+  escapes raw `\n`/`\r`/`\t` inside JSON strings, coerces ASCII `"true"` /
+  `"false"` strings for boolean fields, repairs single-line interior quotes
+  inside string-typed object values when strict structural boundaries and schema
+  pointer checks pass, and remaps exact-byte keys declared by an Ecto module's
+  optional `exagent_field_aliases/0` (even on optional fields). If a response
+  supplies both a canonical key and an alias, supplies two aliases for the same
+  field, or produces a remapped value that fails validation, ExAgent falls back
+  to the strict path (preserving monotonicity).
+- **No guessing.** Truncated JSON, missing commas between object members,
+  multiple top-level objects, duplicate keys, `NaN`/`Infinity`, locale-formatted
+  numbers (`"1.234,56"`), fuzzy or ambiguous enums, unquoted keys, and
+  single/typographic quotes are never repaired and fall back to the strict retry
+  error. Provider tags like `<think>` are not recognized as syntax: a thinking
+  block without braces is discarded as surrounding text (`:surrounding_text`),
+  while one containing a draft object makes the answer ambiguous and falls back
+  to the strict error. `result.output_repair.kinds` reports changes relative to
+  the raw assistant text.
+- **Volatile runs and Frame 3.** `output_repair: :lenient`,
+  `output_schema_format: :compact`, prompted unions, and `output_checks` work in
+  volatile runs, Frame 3 root/delegate continuations, and `ExAgent.Catalog`
+  (bound inside the Frame 3 output descriptor without changing the Store format
+  level; default 3.0.0 fingerprints stay byte-identical, and rolling back to
+  3.0.0 fails closed with `:continuation_output_changed` without mutating the
+  stored record). Durable Composition and Flow (Frame 10/11) reject them. Adding
+  or editing `exagent_field_descriptions/0` or `exagent_field_aliases/0` (under
+  `:lenient`) changes the durable schema fingerprint and
+  `mix exagent.catalog.lock` version.
+- **Interactive playground.** In Livebook, `KinoExAgent.playground/2` (candidate,
+  `kino_exagent 0.2.0`) compares `:json_schema` vs `:compact` request previews
+  side by side (including prompted unions and `ExAgent.OutputSchema.Builder`
+  schemas), shows raw text → applied repair kinds → validated struct with
+  `output_name` and `output_checks`, and exports an `ExAgent.Eval.Case` (plus
+  optional `ExAgent.Fixture` cassette).
+
+### Select a typed union in prompted mode
+
+**Candidate API.**
+
+In `output_mode: :prompted`, pass a list of two or more structured schemas
+(Ecto modules or object JSON Schema maps). Name each branch with
+`ExAgent.Output.tool/2` for clean outer keys (unnamed Ecto modules default to
+`final_result_<name>`). ExAgent wraps the branches in an explicit single-key
+envelope (`{"<branch>": {...}}`) so the model picks a branch unambiguously and
+`result.output_name` records the selected branch in O(1):
+
+```elixir
+draft_schema = %{
+  type: "object",
+  properties: %{supplier: %{type: "string"}, amount: %{type: "number"}},
+  required: ["supplier", "amount"],
+  additionalProperties: false
+}
+
+clarification_schema = %{
+  type: "object",
+  properties: %{question: %{type: "string"}},
+  required: ["question"],
+  additionalProperties: false
+}
+
+agent =
+  ExAgent.new(
+    model: %ExAgent.Models.Test{
+      script: [~s({"draft_summary":{"supplier":"Acme","amount":42.0}})]
+    },
+    output: [
+      ExAgent.Output.tool(draft_schema, name: "draft_summary"),
+      ExAgent.Output.tool(clarification_schema, name: "clarification")
+    ],
+    output_mode: :prompted,
+    output_schema_format: :compact,
+    output_repair: :lenient
+  )
+
+{:ok, %ExAgent.Result{output: %{"supplier" => "Acme", "amount" => 42.0}, output_name: "draft_summary"}} =
+  ExAgent.run(agent, "Extract or ask a clarifying question")
+```
+
+Lenient repair never guesses a branch for an unlabelled object. Mixing `:text`
+or `ExAgent.Output.function/4` in `:prompted`, or passing a union in `:native`,
+raises `ArgumentError` (use `output_mode: :tool` for those shapes).
+
+### Record non-blocking output checks
+
+**Candidate API.**
+
+Unlike `:output_validators` (which retry or reject a run), `:output_checks` run
+soft, non-blocking assertions after `output_validators`, any output function,
+and output guardrails — right before the final result is committed. Each check
+is `{name_atom, fn output, ctx -> :ok | {:fail, message} end}` or
+`{name_atom, {:pure, fn output -> :ok | {:fail, message} end}}`:
+
+```elixir
+agent =
+  ExAgent.new(
+    model: model,
+    output: DraftSummary,
+    output_mode: :prompted,
+    output_checks: [
+      {:positive_amount, {:pure, fn d -> if(d.amount > 0, do: :ok, else: {:fail, "expected amount > 0"}) end}}
+    ]
+  )
+
+{:ok, result} = ExAgent.run(agent, "Extract the draft")
+%{positive_amount: %{status: :passed, message: nil}} = result.output_checks
+```
+
+Unexpected returns, raised exceptions, and `ExAgent.ModelRetry` inside a check
+are captured as `%{status: :error, message: ...}` (bounded to 512 UTF-8 bytes)
+without failing the accepted output, while run deadlines and cancellations still
+stop execution before commit. Check verdicts are live-only (`nil` when no checks
+are configured or on restored results), and `[:exagent, :output, :checks]` emits
+content-free `total`, `passed`, `failed`, and `error` counts with run lineage.
+
+### Build dynamic schemas at runtime
+
+**Candidate API.**
+
+When enum values or fields come from your database or tenant config at runtime,
+compose a plain object JSON Schema map with `ExAgent.OutputSchema.Builder`:
+
+```elixir
+alias ExAgent.OutputSchema.Builder
+
+schema =
+  Builder.new()
+  |> Builder.put_field(:supplier, :string, required: true, description: "Issuer name")
+  |> Builder.put_field(:category, :string, required: true, enum: ["travel", "hosting"])
+  |> Builder.add_enum_values(:category, ["legal"])
+  |> Builder.put_description(:category, "Tenant expense category")
+  |> Builder.build!()
+
+agent = ExAgent.new(model: model, output: schema, output_mode: :prompted, output_schema_format: :compact)
+```
+
+`Builder` is pure and immutable, validates with JSV against the 64 KiB schema
+ceiling, and supports nested and nullable field paths (such as
+`[:lines, :category]`). To seed from an Ecto module's JSON Schema, pass
+`ExAgent.OutputSchema.json_schema(MySchema) |> Builder.from_schema()` explicitly;
+agents using built maps validate with JSV and return string-keyed maps (not Ecto
+structs). In durable runs, reconstruct the exact same built schema on resume so
+the output fingerprint matches.
+
+### Stream partial fields with semantic controls
+
+**Candidate API.**
+
+Pair `ExAgent.run_stream/3` with `output_stream:` to control how
+`{:output_partial, %{step: step, output: draft}}` previews appear while JSON is
+still arriving:
+
+```elixir
+agent =
+  ExAgent.new(
+    model: model,
+    output: schema,
+    output_mode: :prompted,
+    output_repair: :lenient,
+    output_stream: [
+      stream_text_fields: [:summary],
+      not_null: [:supplier]
+    ]
+  )
+```
+
+- `:stream_text_fields` publishes plain top-level `string` (or nullable `string`)
+  fields mid-value as chunks arrive, stopping cleanly before incomplete JSON
+  escapes and UTF-8 boundaries. Fields with `enum`, `const`, `pattern`,
+  `format`, or `minLength` are rejected at construction.
+- `:not_null` withholds `:output_partial` emissions until every listed field has
+  a complete, non-null value.
+- Under `output_mode: :prompted` with `output_repair: :lenient`, previews strip
+  leading prose or Markdown fences, skip in-object comments, and select prompted
+  union branches from the outer key. Note that a JSON-like object inside a
+  leading `<think>` block can appear as a provisional draft before final
+  validation rejects the multi-object response. Event shapes in `ExAgent.Event`,
+  `ExAgent.Server`, and `ExAgent.Chat` are unchanged.
+
+See [Known limits](known-limits.md) for the exact list of keywords not rendered
+in `:compact`, the provider description loopback matrix, and preview caveats.
+
 ## Select among output schemas
 
 Pass a list to `output:` (such as `[MyApp.Answer, MyApp.Clarification]` or
 `[MyApp.Answer, :text]`) when an agent may return one of several typed shapes —
 for example, either a structured database query or a plain-text clarifying
 question. Inspect `result.output_name` to branch cleanly on which schema won.
+Tool mode supports all unions (including `:text` and output functions); prompted
+mode also supports structured-only unions through a single-key branch envelope
+(see [Select a typed union in prompted mode](#select-a-typed-union-in-prompted-mode)).
 
 ## Turn the output into a value
 
@@ -741,6 +1007,7 @@ agent =
 {:ok, %ExAgent.Result{output: %MyApp.Invoice{}}} = ExAgent.run(agent, ticket)
 ```
 
-API: `ExAgent.Tools`, `ExAgent.Tool`, `ExAgent.Output`, `ExAgent.Permissions`,
+API: `ExAgent.Tools`, `ExAgent.Tool`, `ExAgent.Output`, `ExAgent.OutputSchema`,
+`ExAgent.OutputSchema.Builder`, `ExAgent.Permissions`,
 `ExAgent.Capability`, `ExAgent.Guardrail`, `ExAgent.Sandbox`,
 `ExAgent.Tool.OutputLimit`, `ExAgent.Tool.Search`, `ExAgent.Tool.CodeMode`.

@@ -93,9 +93,9 @@ defmodule ExAgent.Event do
 
   `:run_finished` and `:run_paused` carry `result_payload/1`, which keeps
   `new_messages` but neither the whole history (`messages`) nor `steps`: read
-  the conversation with `ExAgent.Server.history/1`. A tool output's
-  `:run_finished` payload includes the selected branch in `:output_name`,
-  which also survives `strip_content/1`. `:run_failed` and
+  the conversation with `ExAgent.Server.history/1`. For tool outputs and
+  prompted unions, the `:run_finished` payload includes the selected branch
+  in `:output_name`. This field survives `strip_content/1`. `:run_failed` and
   `:server_request_cancelled` carry `error_payload/1`. All terminals carry
   `payload.persistence`.
 
@@ -547,7 +547,8 @@ defmodule ExAgent.Event do
   value uses the run's payload byte limit. If projection fails, `:output` is
   `%{serialization_error: true}` and `:output_text` is `nil`.
   Each message, pending response or usage field that fails conversion is `nil`.
-  Tool outputs carry the optional `:output_name` of the selected branch.
+  Tool outputs and prompted unions carry the optional `:output_name` of the
+  selected branch.
   The optional `citations` array follows `ExAgent.Result.citations/1` for the
   accepted output. Its source data belongs inside the application's trust boundary.
   The original result remains available to the caller.

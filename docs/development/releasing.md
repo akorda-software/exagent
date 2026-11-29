@@ -102,6 +102,10 @@ moduledocs sin alterar el comportamiento publicado. Nunca se usa `--replace`.
    README, getting started y estado para una versión estable. Los paquetes
    compañeros conservan su propia versión y changelog. Su dependencia local
    debe apuntar a este checkout y sus requisitos Hex deben admitir la versión.
+   (Nota 3.1.0: `kino_exagent 0.2.0` usa `ExAgent.preview_request/2..3` y
+   `Result.output_repair`; al subir el núcleo a `@version "3.1.0"`, subir su
+   requisito Hex a `{:exagent, "~> 3.1"}` y no publicar `kino_exagent 0.2.0`
+   antes de que `exagent 3.1.0` esté en Hex.)
    Comprobar con Elixir y Hex ya preparados.
 
    ```bash

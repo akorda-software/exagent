@@ -441,6 +441,54 @@ defmodule DocumentationProbe do
     clean!(diagnostics)
   end
 
+  test "output guide previews the compact schema and repairs the test model's reply" do
+    {%{schema: schema, repairs: repairs}, bindings, diagnostics} =
+      evaluate(
+        block(
+          "docs/guides/tools-and-output.md",
+          "## Compact prompted schemas and lenient output repair"
+        )
+      )
+
+    assert schema =~ "amount: number, // Net amount before tax, >= 0"
+    assert schema =~ "supplier: string, // Issuer name, not the recipient"
+
+    assert %ExAgent.Result{
+             output: %{
+               __struct__: DraftSummary,
+               amount: 120.5,
+               status: :approved,
+               supplier: "Acme Fictional SL"
+             },
+             request_count: 1,
+             output_repair: %{kinds: ^repairs, repair_version: 1}
+           } = Keyword.fetch!(bindings, :result)
+
+    assert repairs == [
+             :markdown_fence,
+             :surrounding_text,
+             :comments,
+             :trailing_comma,
+             :string_to_number,
+             :enum_normalization
+           ]
+
+    clean!(diagnostics)
+  end
+
+  test "output guide selects the named branch of a prompted union" do
+    {{:ok,
+      %ExAgent.Result{
+        output: %{"supplier" => "Acme", "amount" => 42.0},
+        output_name: "draft_summary"
+      }}, _, diagnostics} =
+      evaluate(
+        block("docs/guides/tools-and-output.md", "### Select a typed union in prompted mode")
+      )
+
+    clean!(diagnostics)
+  end
+
   test "model guide resolves configuration without requests and bounds the local run" do
     tool =
       ExAgent.Tool.new(

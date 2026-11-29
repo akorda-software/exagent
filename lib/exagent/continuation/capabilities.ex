@@ -40,6 +40,14 @@ defmodule ExAgent.Continuation.Capabilities do
     {:request_change, "Changes to bound tools or model settings between requests", @agent_frames,
      {:unsupported, :composition_request_change}},
     {:prompted_map, "Prompted JSON map output", @agent_frames, @workflow_projection},
+    {:output_repair, "Lenient structured output repair", @agent_frames,
+     {:unsupported, :continuation_output_repair}},
+    {:compact_output_schema, "Compact prompted output schema format", @agent_frames,
+     {:unsupported, :continuation_compact_output_schema}},
+    {:prompted_union, "Prompted union output", @agent_frames,
+     {:unsupported, :continuation_prompted_union}},
+    {:output_checks, "Non-blocking output checks", @agent_frames,
+     {:unsupported, :continuation_output_checks}},
     {:map_without_tool, "Native JSON map or map output with free text", @agent_frames,
      {:unsupported, :composition_json_output_without_tool}},
     {:steering, "Live steering", [], {:unsupported, :continuation_steering}},
@@ -103,6 +111,38 @@ defmodule ExAgent.Continuation.Capabilities do
 
   def run_frame(%{continuation: nil}), do: :live
   def run_frame(state), do: frame(state.continuation_version, state.parent_run_id)
+
+  def structured_output(%{output_repair: :lenient}, frame), do: check(:output_repair, frame)
+
+  def structured_output(%{output_schema_format: :compact}, frame),
+    do: check(:compact_output_schema, frame)
+
+  def structured_output(%{output_checks: [_ | _]}, frame), do: check(:output_checks, frame)
+
+  def structured_output(%{output_mode: :prompted, output: output} = agent, frame)
+      when is_list(output),
+      do: ExAgent.Run.Output.structural_mode(agent, frame)
+
+  def structured_output(_, _), do: :ok
+
+  def structured_output_tree(agent, frame) do
+    with :ok <- structured_output(agent, frame) do
+      delegate_frame = if frame == :agent, do: :agent_delegate, else: frame
+
+      delegates =
+        for %{delegation: %{delegate: %ExAgent{} = child}} <- agent.tools,
+            do: {child, delegate_frame}
+
+      handoffs = for %{agent: child} <- agent.handoffs, do: {child, frame}
+
+      Enum.reduce_while(delegates ++ handoffs, :ok, fn {child, child_frame}, :ok ->
+        case structured_output_tree(child, child_frame) do
+          :ok -> {:cont, :ok}
+          error -> {:halt, error}
+        end
+      end)
+    end
+  end
 
   def guardrails(rules, frame) do
     Enum.reduce_while(rules, :ok, fn rule, :ok ->

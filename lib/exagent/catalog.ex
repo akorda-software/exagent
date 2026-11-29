@@ -15,7 +15,7 @@ defmodule ExAgent.Catalog do
 
   alias ExAgent.{Continuation, Options, Permissions, Tool}
   alias ExAgent.Catalog.Fingerprint
-  alias ExAgent.Continuation.{HandoffCatalog, HandoffJournal, Record}
+  alias ExAgent.Continuation.{Capabilities, HandoffCatalog, HandoffJournal, Record}
   alias ExAgent.Coordination.{Composition, Flow}
 
   @binding_keys [
@@ -112,7 +112,9 @@ defmodule ExAgent.Catalog do
       "a function of arity 1 or nil"
     )
 
-    opts[:agent] |> ExAgent.Run.Config.definition!() |> Fingerprint.reference(Map.new(opts))
+    agent = ExAgent.Run.Config.definition!(opts[:agent])
+    ExAgent.Run.Config.nested_output_policies!(agent)
+    Fingerprint.reference(agent, Map.new(opts))
   end
 
   @doc candidate_variants: [:workflow_entries]
@@ -303,6 +305,8 @@ defmodule ExAgent.Catalog do
 
     kind = if module == Flow, do: :flow, else: :composition
 
+    Enum.each(workflow.steps, &check_structured_output!(&1.agent, kind))
+
     {ref,
      %{
        kind: kind,
@@ -321,6 +325,7 @@ defmodule ExAgent.Catalog do
     )
 
     ExAgent.Run.Config.definition!(agent)
+    ExAgent.Run.Config.nested_output_policies!(agent)
 
     Options.check!(
       is_list(tools) and Enum.all?(tools, &match?(%Tool{name: name} when is_binary(name), &1)) and
@@ -356,6 +361,16 @@ defmodule ExAgent.Catalog do
   end
 
   defp entry!(_), do: Options.invalid!("Catalog.new", :entries, "a versioned definition entry")
+
+  defp check_structured_output!(agent, frame) do
+    case Capabilities.structured_output_tree(agent, frame) do
+      :ok ->
+        :ok
+
+      {:error, reason} ->
+        Options.invalid!("Catalog.new", :agent, "durable output (#{inspect(reason)})")
+    end
+  end
 
   defp valid_binding?(
          %{definition: ref, policy: policy, model_ref: model_ref, model_codec: codec} = binding,

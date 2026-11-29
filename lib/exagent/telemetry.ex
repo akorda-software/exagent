@@ -153,6 +153,13 @@ defmodule ExAgent.Telemetry do
       `%{count: 1}` and metadata `name, stage, run_id, root_run_id, attempt_id`.
     * `[:exagent, :output, :partial]` counts structured stream previews with
       `%{count: 1}` and metadata `%{mode: :tool | :native | :prompted}`.
+    * `[:exagent, :output, :checks]` (candidate) reports one set of verdict counts
+      for an accepted run with checks. Measurements are `total, passed, failed, error`.
+      Metadata is `agent, run_id, root_run_id, attempt_id, mode`.
+    * `[:exagent, :output, :repaired]` (candidate) counts an output repair
+      that passed schema validation. Measurements are `%{count: 1}`. Metadata
+      includes `:agent`, `:run_id`, `:root_run_id`, `:attempt_id`, `:mode`,
+      `:kinds` and `:repair_version`.
     * `[:exagent, :model, :retry]` — emitted by `ExAgent.Models.Fallback` before a retry or
       fallback; measurements: `%{attempt, delay_ms}`, metadata: `%{model, status, fallback}`
     * `[:exagent, :rate_limiter, :wait | :reject | :cooldown]` — queued attempt,
@@ -311,6 +318,7 @@ defmodule ExAgent.Telemetry do
           Metrics.counter("exagent.conversations.activation.count", tags: [:status]),
           Metrics.counter("exagent.guardrail.tripped.count", tags: [:stage]),
           Metrics.counter("exagent.output.partial.count", tags: [:mode]),
+          Metrics.counter("exagent.output.repaired.count", tags: [:mode]),
           Metrics.sum("exagent.compaction.stop.estimated_tokens_saved", tags: [:status])
         ] ++ rate_limiter()
     end

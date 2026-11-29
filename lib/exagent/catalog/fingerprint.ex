@@ -43,23 +43,27 @@ defmodule ExAgent.Catalog.Fingerprint do
          {:ok, binding} <- Model.continuation_binding(agent.model) do
       rules = Capabilities.guardrails!(agent.capabilities)
 
-      {:ok,
-       %{
-         model: [
-           to_string(agent.model.__struct__),
-           Model.system(agent.model),
-           Model.model_name(agent.model),
-           binding
-         ],
-         tools: Enum.map(agent.tools, &tool(&1, tools[&1.name])),
-         output: output,
-         output_implementation: Enum.map(Output.branches!(agent.output), &branch/1),
-         output_validators: Enum.map(agent.output_validators, &callable/1),
-         instructions: Enum.map(agent.instructions, &instruction/1),
-         guardrails: GuardrailEvidence.destination(rules, policy),
-         guardrail_checks: Enum.map(rules, &callable(Map.get(&1, :check))),
-         capabilities: Enum.map(agent.capabilities, &to_string(Capabilities.impl(&1)))
-       }}
+      definition = %{
+        model: [
+          to_string(agent.model.__struct__),
+          Model.system(agent.model),
+          Model.model_name(agent.model),
+          binding
+        ],
+        tools: Enum.map(agent.tools, &tool(&1, tools[&1.name])),
+        output: output,
+        output_implementation: Enum.map(Output.branches!(agent.output), &branch/1),
+        output_validators: Enum.map(agent.output_validators, &callable/1),
+        instructions: Enum.map(agent.instructions, &instruction/1),
+        guardrails: GuardrailEvidence.destination(rules, policy),
+        guardrail_checks: Enum.map(rules, &callable(Map.get(&1, :check))),
+        capabilities: Enum.map(agent.capabilities, &to_string(Capabilities.impl(&1)))
+      }
+
+      checks =
+        Enum.map(agent.output_checks, fn {name, fun} -> [Atom.to_string(name), callable(fun)] end)
+
+      {:ok, if(checks == [], do: definition, else: Map.put(definition, :output_checks, checks))}
     end
   end
 

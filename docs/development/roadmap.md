@@ -20,6 +20,70 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
   solo-HexDocs. Todo el trabajo nuevo hacia `3.1.0` entra en la rama `3.1.0`
   bajo política aditiva/SemVer (sin rupturas en APIs estables).
 
+- **F7 — Salida estructurada BAML SOTA en Elixir (Bloques A–D, 2026-11-29, implementado en `3.1.0`, candidato).**
+  Spec revisada previamente por Claude Opus 5.5 `high` ([F7](specs/F7-baml-sota-structured-output.md),
+  `.exagent-local/coordination/REVIEW-f7-prereview-opus55.md`, dictámenes B1–B10) e implementada
+  en dos oleadas por Codex `gpt-6.2-sol max` (`.exagent-local/f7-wave1-report.md`,
+  `.exagent-local/f7-wave2-report.md`):
+  - **Bloque A (Frame 3 + SAP consolidado + aliases):** Frame 3 (raíz y delegado) y `ExAgent.Catalog`
+    admiten `:output_repair`, `:compact_output_schema`, `:prompted_union` y `:output_checks`
+    ligando `"policy"` dentro de `output_descriptor` solo cuando no es por defecto (`Store.Format.@latest`
+    permanece en `1`; defaults de 3.0.0 idénticos byte a byte; rollback simulado a 3.0.0 falla
+    cerrado con `:continuation_output_changed` en ETS y PostgreSQL 17.4). `OutputRepair` añade
+    `:unescaped_control_chars`, `:unescaped_quotes` (7 reglas estrictas con validación de puntero
+    JSV), `:string_to_boolean` y `exagent_field_aliases/0` en Ecto/embebidos (incluidos campos
+    opcionales; conflictos o remapeos inválidos caen a la vía estricta preservando monotonía).
+    Composition y Flow (Frame 10/11) mantienen el rechazo.
+  - **Bloque B (uniones `:prompted` + `output_checks`):** uniones de ≥2 esquemas estructurados en
+    `:prompted` con envoltorio explícito `{"<rama>": {...}}` y selección O(1) en `Result.output_name`;
+    checks blandos no bloqueantes `output_checks` ejecutados tras `guard_output` y antes de
+    `Writer.output_resolution`/`finish`, veredictos en vivo en `Result.output_checks` y evento
+    `[:exagent, :output, :checks]` sin contenido.
+  - **Bloque C (`OutputSchema.Builder` + `output_stream`):** constructor puro e inmutable de mapas
+    JSON Schema (`new/0`, `from_schema/1`, `put_field/4`, `drop_field/2`, `put_enum/3`,
+    `add_enum_values/3`, `put_description/3`, `build/1`, `build!/1`) con JSV y techo de 64 KiB;
+    streaming semántico `output_stream: [stream_text_fields: [...], not_null: [...]]` y borradores
+    tolerantes en `:prompted` sin tocar contratos de `Event`/`Server`/`Chat`.
+  - **Bloque D (Kino v2 + E2E + manifiesto + guías LLM):** `KinoExAgent.playground/2` (0.2.0) muestra
+    `output_name`, `output_checks`, uniones `:prompted` y esquemas de `Builder`; recorrido E2E de
+    aprobación+reanudación en ETS y PostgreSQL 17.4; manifiesto `priv/api-stability.exs` 100 %
+    aditivo sobre `v3.0.0`.
+  Verificación (`.exagent-local/f7-verify-report.md`): `EXAGENT_OFFLINE=1 bin/check --partitions 9`
+  **19/19 etapas** (4.523 pruebas + 15 propiedades offline, 4 Dialyzer con 0 avisos sin filtrar,
+  225 HTML / 224 MD con 0 errores, TAR 525 archivos idéntico), suite completa PostgreSQL 17.4
+  **440/440** (436 pruebas + 4 propiedades), `kino_exagent` **12/12**, `bin/check-livebook` y
+  `documentation_probe.exs`. Limitaciones conocidas: sin mediciones contra modelos locales reales
+  ni proveedores de pago; las previews no aplican `exagent_field_aliases/0`; en streaming
+  `:prompted` + `:lenient`, un objeto dentro de `<think>` puede emitirse como borrador provisional
+  antes de que la validación final rechace la respuesta multi-objeto. Revisión final independiente de
+  Claude Opus 5.5 `high` (`.exagent-local/coordination/REVIEW-f7-final-opus55.md`): **APTO CON
+  AJUSTES** (0 P1, 2 P2 y 8 P3); los 2 P2 y los P3-1/P3-2/P3-3/P3-4/P3-5/P3-8 se cerraron tras la
+  revisión con verificación focal, sin segunda revisión independiente conforme a
+  `execution-flow.md`. [Diseño](../architecture/design.md#2026-11-29--salida-estructurada-baml-sota-en-elixir-frame-3-vía-descriptor-sap-consolidado-aliases-uniones-prompted-checks-blandos-builder-y-streaming-semántico-f7-310)
+
+- **F6 — Salida estructurada al estilo BAML (U1–U5, 2026-11-29, implementado en `3.1.0`, candidato).**
+  Spec revisada previamente por Claude Opus 5.5 `high` ([F6](specs/F6-structured-output.md))
+  e implementada por Codex `gpt-6.2-sol max`:
+  - **U1 (`output_repair: :lenient`):** reparación léxica O(n) + conversiones alineadas con esquema
+    solo en `:prompted`/`:native` con `finish_reason: :stop`, `Result.output_repair` y
+    `[:exagent, :output, :repaired]`. Corpus sintético (74 casos): `:prompted` 11→50 aceptadas,
+    `:native` 7→50, 24/24 prohibidos con error estricto idéntico y monotonía verificada con
+    StreamData. Rechazado en Frame 3/10/11 y `Catalog` (ETS y PostgreSQL 17.4).
+  - **U2 (`output_schema_format: :compact`):** renderizador compacto determinista en `:prompted`
+    (`Small` 267→120 B, `InvoiceDraft` 1.174→600 B, `NestedOrder` 1.379→682 B) con rechazo en
+    frontera ante construcciones no representables y rechazo en Frame 3/10/11 y `Catalog`.
+  - **U3 (`exagent_field_descriptions/0`):** descripciones validadas en Ecto y embebidos; 9/9
+    capturas HTTP loopback preservan `"description"` en OpenAI Responses/Chat, Anthropic Messages y
+    Gemini (pendiente cualificación en vivo con proveedores reales).
+  - **U4 (`ExAgent.preview_request/2..3` y `KinoExAgent.playground/2`):** vista previa sin IO
+    compartiendo proyección con `Run.Loop`, widget lado a lado en `kino_exagent 0.2.0` con
+    exportación `Eval.Case` y grabación `Fixture` (pasan 9 tests de Kino y `bin/check-livebook`).
+  - **U5:** nota de diseño en la spec (no priorizada en 3.2).
+  Limitaciones conocidas: sin mediciones contra modelos locales reales ni proveedores de pago;
+  sin soporte duradero en Frame 3 en 3.1. Revisión final independiente de Claude Opus 5.5 `high`
+  (`.exagent-local/coordination/REVIEW-f6-final-opus55.md`): **APTO PARA INTEGRAR** (0 P1; P2-1 y
+  P3-1/P3-4/P3-8 cerrados tras la revisión sin segunda revisión independiente). [Diseño](../architecture/design.md#2026-11-29--salida-estructurada-al-estilo-baml-reparación-tolerante-esquema-compacto-descripciones-y-playground-f6-310)
+
 - **Publicación oficial de `3.0.0` (G4 cerrado, 2026-11-29).** Publicada en
   [GitHub Release v3.0.0](https://github.com/akorda-software/exagent/releases/tag/v3.0.0),
   [Hex.pm](https://hex.pm/packages/exagent/3.0.0) y

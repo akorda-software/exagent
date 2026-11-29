@@ -8,6 +8,96 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 Target: **3.1.0** (additive minor release in development on branch `3.1.0`; `main` stays on the published `3.0.0` baseline for `3.0.x` hotfixes).
 
+### Added
+
+- **Lenient structured output repair and Ecto field aliases (candidate):** opt-in
+  `output_repair: :lenient` on `ExAgent.new/1` for `:prompted` and `:native` runs
+  with `finish_reason: :stop` (default `:none` keeps exact 3.0.0 behavior).
+  Performs deterministic O(n) lexical repair (UTF-8 BOM, unique balanced top-level
+  object extraction across prose and Markdown fences, in-object `//` and `/* */`
+  comments, trailing commas, raw `\n`/`\r`/`\t` control characters inside JSON
+  strings, and strictly bounded single-line interior quotes verified against
+  string-typed schema pointers) plus schema-aligned coercions (canonical JSON
+  numeric strings, ASCII `"true"`/`"false"` boolean strings, single-value-to-array,
+  unambiguous ASCII case/trim enum matching, and optional Ecto
+  `exagent_field_aliases/0` key remapping including on optional fields while
+  falling back to the strict path on canonical+alias conflicts, dual-alias
+  conflicts, or remapped values that fail validation so strict acceptances stay
+  monotonic). Re-runs full JSV, Ecto
+  changeset, `output_validators` and guardrails without ever touching tool
+  arguments or `final_result`. Exposes candidate receipt `Result.output_repair`
+  (`%{kinds: [...], repair_version: 1}` or `nil`), candidate Telemetry event
+  `[:exagent, :output, :repaired]` (content-free, with run lineage), and counter
+  metric `exagent.output.repaired.count` tagged by `:mode` in
+  `ExAgent.Telemetry.metrics/0`. Supported in volatile runs, Frame 3 root/delegate
+  continuations and `ExAgent.Catalog`; rejected in Composition (Frame 10) and
+  Flow (Frame 11).
+- **Compact prompted output schemas and prompted unions (candidate):** opt-in
+  `output_schema_format: :compact` on `ExAgent.new/1` for `output_mode: :prompted`
+  (default `:json_schema` keeps byte-identical 3.0.0 instructions and retry text).
+  Renders a deterministic TypeScript-style schema with required/optional markers,
+  enums, arrays, nested objects, `format`, numeric/length bounds, exclusions,
+  patterns and field descriptions while keeping JSV and Ecto as the validation
+  authority. Non-representable shape keywords (`$ref`, `allOf`, `oneOf`,
+  `if`/`then`/`else`, `dependentSchemas`, `patternProperties`, `prefixItems`,
+  draft-7 tuple `items`/`additionalItems`, `contains`) raise `ArgumentError` at
+  construction. `output_mode: :prompted` now also accepts lists of two or more
+  structured schemas using an explicit single-key branch envelope
+  (`{"<branch>": {...}}`), selecting `Result.output_name` in O(1) without guessing
+  unlabelled objects. Supported in volatile runs, Frame 3 root/delegate
+  continuations and `ExAgent.Catalog`; rejected in Composition (Frame 10) and
+  Flow (Frame 11).
+- **Frame 3 durable output policy binding without bumping Store format:**
+  `ExAgent.Store` remains at format level `1` (no table-wide upgrade lock). When
+  an agent enables non-default candidate output policies (`output_repair: :lenient`,
+  `output_schema_format: :compact`, or lenient Ecto field aliases), Frame 3 binds
+  a `"policy"` block inside the persisted `output_descriptor`. Default `3.0.0`
+  agents produce byte-identical descriptors, fingerprints and catalog locks.
+  Migration / rollback note: rolling back an application to `3.0.0` while a Frame 3
+  run with a non-default output policy is paused fails closed on resume with
+  `{:error, :continuation_output_changed}` without mutating the stored record;
+  deploying `3.1.0` again resumes cleanly.
+- **Non-blocking `output_checks` (candidate):** opt-in
+  `output_checks: [{name_atom, fun/2 | {:pure, fun/1}}]` runs soft checks after
+  `output_validators` and output guardrails, before final commit (preserving
+  deadline and cancellation checks before acceptance). Checks return `:ok` or
+  `{:fail, message}` (other returns, exceptions and `ModelRetry` record
+  `%{status: :error, message: ...}` bounded to 512 UTF-8 bytes). Exposes live-only
+  verdicts in `Result.output_checks` (`nil` when empty or on restored results) and
+  content-free counts in `[:exagent, :output, :checks]`. Supported in volatile
+  runs, Frame 3 root/delegate continuations (re-run on unfinished response cursor
+  recovery) and `ExAgent.Catalog` (folded into the catalog fingerprint when
+  non-empty); rejected in Composition (Frame 10) and Flow (Frame 11).
+- **Dynamic runtime schema builder (candidate):** `ExAgent.OutputSchema.Builder`
+  provides a pure, immutable JSON Schema map builder (`new/0`, `from_schema/1`,
+  `put_field/4`, `drop_field/2`, `put_enum/3`, `add_enum_values/3`,
+  `put_description/3`, `build/1`, `build!/1`) with nested and nullable path edits,
+  JSV preparation and the 64 KiB schema ceiling.
+- **Semantic structured streaming controls and lenient streaming previews (candidate):**
+  opt-in `output_stream: [stream_text_fields: [...], not_null: [...]]` streams
+  plain top-level string fields mid-value (stopping safely before incomplete JSON
+  escapes and UTF-8 boundaries) and withholds `:output_partial` events until listed
+  `not_null` fields are complete and non-null, without changing `Event`, `Server`
+  or `Chat` event shapes. Prompted `:lenient` streaming previews share the prefix
+  scanner with `OutputRepair` and select prompted union branches from the outer
+  envelope key.
+- **Field descriptions on Ecto output schemas (candidate):** optional
+  `exagent_field_descriptions/0` convention on `embedded_schema` modules (and
+  embedded child schemas), validated at construction and reflected as JSON Schema
+  `"description"` across `:tool`, `:native`, `:prompted` and `:compact`.
+  Migration note for durable hosts: adding or changing descriptions alters the
+  derived schema fingerprint (`continuation_output_changed` / `mix exagent.catalog.lock`).
+- **No-IO request preview and Livebook playground (candidate):**
+  `ExAgent.preview_request/2..3` renders projected instructions, system parts,
+  messages, output configuration, `skipped_hooks`, pre-wire `projection_bytes`
+  and `estimated_tokens` (`:bytes_div_4`) using the same pure projection path as
+  the run loop, without calling models or consuming budgets/quotas (distinct from
+  streaming `:output_partial` previews). `kino_exagent` 0.2.0 adds
+  `KinoExAgent.playground/2` for side-by-side `:json_schema` vs `:compact`
+  previews (including prompted unions and `OutputSchema.Builder` schemas),
+  raw-to-repaired inspection with `output_name` and `output_checks`, `Eval.Case`
+  export and optional `ExAgent.Fixture` recording.
+
 ## [3.0.0] - 2026-11-28
 
 ExAgent 3.0.0 expands durable OTP execution with persisted approvals, deferred work

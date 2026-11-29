@@ -6,10 +6,11 @@ defmodule ExAgent.Run.Output do
   alias ExAgent.Tool
   alias ExAgent.Message.Part
   alias ExAgent.ExecutionScope
-  alias ExAgent.Continuation.{GuardrailEvidence, OutputResolution, Writer}
+  alias ExAgent.Continuation.{GuardrailEvidence, OutputResolution, Record, Writer}
   alias ExAgent.Continuation.Capabilities, as: DurableCapabilities
   alias ExAgent.Observability.OpenTelemetry, as: Observability
-  alias ExAgent.{Run, RunError}
+  alias ExAgent.{OutputRepair, Run, RunError}
+  alias ExAgent.OutputSchema.{Adapter, Compact}
   alias ExAgent.Run.ToolExecution
 
   @output_tool_name "final_result"
@@ -17,6 +18,14 @@ defmodule ExAgent.Run.Output do
                           "with no text or Markdown fences before or after it:\n\n"
   @prompted_retry "Respond only with a JSON object that matches the JSON Schema in the " <>
                     "instructions, with no text before or after it."
+  @compact_prompted_instruction "Respond only with a valid JSON object (double-quoted keys and " <>
+                                  "strings) matching this schema, with no text or Markdown fences " <>
+                                  "before or after it:\n\n"
+  @compact_prompted_retry "Respond only with a valid JSON object (double-quoted keys and strings) " <>
+                            "matching the schema in the instructions, with no text before or after it."
+  @union_prompted_instruction "Respond only with one JSON object with double-quoted keys " <>
+                                "and strings. Choose exactly one branch as its sole outer key, " <>
+                                "with its object as the value. Use this schema:\n\n"
 
   # When output is an Ecto schema module, the model is forced to call an output
   # tool whose args are the schema; we validate those args (retry on failure).
@@ -24,16 +33,41 @@ defmodule ExAgent.Run.Output do
   def output_config(%ExAgent{output: :text, output_mode: :tool}),
     do: {:text, [], true, nil}
 
-  # `:native` and `:prompted` carry the schema as the output object; the
-  # continuation's output descriptor records the mode and the schema.
-  def output_config(%ExAgent{output: output, output_mode: mode})
-      when mode in [:native, :prompted] do
-    object = %{
-      json_schema: ExAgent.OutputSchema.json_schema(output),
-      module: if(is_atom(output), do: output)
+  def output_config(%ExAgent{output: output, output_mode: :prompted} = agent)
+      when is_list(output) do
+    branches =
+      for branch <- ExAgent.Output.branches!(output) do
+        object = typed_object(agent, branch.module)
+        {:ok, schema} = Tool.JSON.normalize(object.json_schema)
+
+        schema =
+          if branch.description,
+            do: Map.put(schema, "description", branch.description),
+            else: schema
+
+        Map.merge(object, %{
+          name: branch.name,
+          json_schema: schema,
+          description: branch.description
+        })
+      end
+
+    schema = %{
+      "type" => "object",
+      "properties" => Map.new(branches, &{&1.name, &1.json_schema}),
+      "minProperties" => 1,
+      "maxProperties" => 1,
+      "additionalProperties" => false
     }
 
-    {mode, [], true, object}
+    {:prompted, [], false, %{module: nil, json_schema: schema, branches: branches}}
+  end
+
+  # `:native` and `:prompted` carry the schema as the output object; the
+  # continuation's output descriptor records the mode and the schema.
+  def output_config(%ExAgent{output: output, output_mode: mode} = agent)
+      when mode in [:native, :prompted] do
+    {mode, [], true, typed_object(agent, output)}
   end
 
   def output_config(%ExAgent{output: output, output_mode: :tool}) do
@@ -56,6 +90,57 @@ defmodule ExAgent.Run.Output do
 
   def output_config(_), do: raise(ArgumentError, "unsupported output mode or output type")
 
+  defp typed_object(agent, output) do
+    schema = ExAgent.OutputSchema.json_schema(output)
+    object = %{json_schema: schema, module: if(is_atom(output), do: output)}
+
+    aliases =
+      if agent.output_repair == :lenient, do: Adapter.field_aliases!(output, schema), else: %{}
+
+    if aliases == %{}, do: object, else: Map.put(object, :aliases, aliases)
+  end
+
+  def policy(%{output_repair: :none, output_schema_format: :json_schema}, _object), do: nil
+
+  def policy(agent, object) do
+    policy = %{"version" => 1}
+
+    policy =
+      if agent.output_repair == :lenient do
+        policy =
+          Map.merge(policy, %{
+            "repair" => "lenient",
+            "repair_version" => OutputRepair.repair_version()
+          })
+
+        case object_aliases(object) do
+          aliases when map_size(aliases) == 0 ->
+            policy
+
+          aliases ->
+            {:ok, digest} = Record.digest(aliases)
+            Map.put(policy, "aliases", digest)
+        end
+      else
+        policy
+      end
+
+    if agent.output_schema_format == :compact,
+      do:
+        Map.merge(policy, %{
+          "schema_format" => "compact",
+          "render_version" => Compact.render_version()
+        }),
+      else: policy
+  end
+
+  defp object_aliases(%{branches: branches}) do
+    for %{name: name, aliases: aliases} <- branches, into: %{}, do: {name, aliases}
+  end
+
+  defp object_aliases(%{aliases: aliases}), do: aliases
+  defp object_aliases(_), do: %{}
+
   # The output tools whose accepted value goes through an output function.
   def output_functions(%ExAgent{output: output, output_mode: :tool}) when output != :text,
     do: ExAgent.Output.functions!(output)
@@ -70,6 +155,16 @@ defmodule ExAgent.Run.Output do
 
   # A Frame10/11 map result must be backed by an output-tool resolution.
   # Check the definition before opening a workflow or preparing a loaded child.
+  def structural_mode(%ExAgent{output_mode: :prompted, output: branches}, frame)
+      when is_list(branches) do
+    maps =
+      if Enum.any?(ExAgent.Output.branches!(branches), &is_map(&1.module)),
+        do: DurableCapabilities.check(:prompted_map, frame),
+        else: :ok
+
+    with :ok <- DurableCapabilities.check(:prompted_union, frame), do: maps
+  end
+
   def structural_mode(%ExAgent{output_mode: :prompted, output: schema}, frame)
       when is_non_struct_map(schema),
       do: DurableCapabilities.check(:prompted_map, frame)
@@ -79,6 +174,24 @@ defmodule ExAgent.Run.Output do
   # The typed modes prepare the same JSV validator from the advertised schema,
   # so `:tool`, `:native` and `:prompted` apply one pre-check before the Ecto
   # changeset.
+  def prepare_request_output(%Run{params: %{output_object: %{branches: branches}}} = state) do
+    Enum.reduce_while(branches, {:ok, %{}}, fn branch, {:ok, validators} ->
+      cached = get_in(state.prepared_output || %{}, [branch.name, :validator])
+
+      case prepared_validator(cached, branch.json_schema) do
+        {:ok, validator} ->
+          {:cont, {:ok, Map.put(validators, branch.name, Map.put(branch, :validator, validator))}}
+
+        {:error, _} = error ->
+          {:halt, error}
+      end
+    end)
+    |> case do
+      {:ok, validators} -> {:ok, %{state | prepared_output: validators}}
+      error -> error
+    end
+  end
+
   def prepare_request_output(%Run{params: %{output_mode: mode}} = state)
       when mode in [:native, :prompted] do
     case state.params do
@@ -114,10 +227,15 @@ defmodule ExAgent.Run.Output do
   def prepare_request_output(state), do: {:ok, %{state | prepared_output: nil}}
 
   defp prepare_output_validator(state, schema) do
-    validator = state.prepared_output || Tool.new(name: @output_tool_name)
+    with {:ok, prepared} <- prepared_validator(state.prepared_output, schema),
+         do: {:ok, %{state | prepared_output: prepared}}
+  end
+
+  defp prepared_validator(cached, schema) do
+    validator = cached || Tool.new(name: @output_tool_name)
 
     case Tool.prepare(%{validator | parameters_json_schema: schema}) do
-      {:ok, prepared} -> {:ok, %{state | prepared_output: prepared}}
+      {:ok, prepared} -> {:ok, prepared}
       {:error, {:invalid_tool_schema, _, errors}} -> {:error, {:invalid_output_schema, errors}}
     end
   end
@@ -127,57 +245,156 @@ defmodule ExAgent.Run.Output do
 
   def actionable_hint(%Run{}), do: "Please respond."
 
-  def finalize_native(text, state),
-    do:
-      finalize_object(
-        text,
-        "Return a JSON object matching the output schema, without fences or repair.",
-        state
-      )
+  def finalize_native(text, finish_reason, state),
+    do: finalize_object(text, text, finish_reason, state)
 
-  # Prompted output is plain text: the whole answer, or one Markdown fence
-  # around it, is the JSON object. Text around the object is not repaired.
-  def finalize_prompted(text, state) do
-    text = String.trim(text)
+  def finalize_prompted(raw_text, finish_reason, state) do
+    text = String.trim(raw_text)
 
-    text =
+    strict_text =
       case Regex.run(~r/\A```(?:json)?[ \t]*\r?\n(.*)\r?\n[ \t]*```\z/si, text) do
         [_, inner] -> inner
         nil -> text
       end
 
-    finalize_object(text, @prompted_retry, state)
+    finalize_object(strict_text, raw_text, finish_reason, state)
   end
 
-  defp finalize_object(text, invalid, state) do
-    validation =
-      with {:ok, data} when is_map(data) <- Tool.JSON.decode_unique(text),
-           {:ok, ^data} <- Tool.validate_args(state.prepared_output, data) do
-        cast_validated(state.agent.output, data)
-      else
-        {:error, [_ | _] = errors} -> {:error, errors}
-        _ -> {:error, invalid}
-      end
+  defp finalize_object(strict_text, raw_text, finish_reason, state) do
+    mode = state.params.output_mode
+    invalid = object_retry(mode, state.agent, state.params.output_object)
+    decoded = Tool.JSON.decode_unique(strict_text)
+    select = &select_object(&1, state)
+    selection = decoded_selection(decoded, select, state.params.output_object)
+    strict = validate_object(selection, invalid)
+    lenient? = state.agent.output_repair == :lenient and finish_reason == :stop
+    state = %{state | output_name: selected_name(selection)}
 
-    case validation do
-      {:ok, data} -> accept_output(data, state.params.output_mode, state)
-      {:error, errors} -> retry_or_fail(state, errors)
+    case {strict, lenient? and alias_present?(selection)} do
+      {{:ok, data}, false} ->
+        accept_output(data, {mode, nil}, state)
+
+      _ ->
+        with true <- lenient?,
+             source = repair_source(decoded, raw_text),
+             {:ok, repaired, branch, %{kinds: [_ | _]} = receipt} <-
+               OutputRepair.repair(source, select),
+             {:ok, data} <- validate_object({:ok, repaired, branch}, invalid) do
+          ExAgent.Telemetry.execute([:output, :repaired], %{count: 1}, %{
+            agent: state.agent.name,
+            run_id: state.run_id,
+            root_run_id: state.root_run_id,
+            attempt_id: state.attempt_id,
+            mode: mode,
+            kinds: receipt.kinds,
+            repair_version: receipt.repair_version
+          })
+
+          accept_output(data, {mode, receipt}, %{state | output_name: Map.get(branch, :name)})
+        else
+          _ ->
+            case strict do
+              {:ok, data} -> accept_output(data, {mode, nil}, state)
+              {:error, reason} -> retry_or_fail(state, reason)
+            end
+        end
     end
   end
 
-  # The request-only instruction of `:prompted` output: the schema in
-  # canonical JSON, so the same schema is the same instruction byte for byte.
-  def prompted_instructions(%Run{params: %{output_mode: :prompted, output_object: object}}) do
-    {:ok, schema} = ExAgent.Continuation.Record.canonical(object.json_schema)
-    [%Part.System{content: @prompted_instruction <> schema}]
+  defp decoded_selection({:ok, data}, select, _), do: select.(data)
+  defp decoded_selection({:error, _}, _select, %{branches: _}), do: :error
+  defp decoded_selection(error, _select, _), do: error
+
+  defp selected_name({:ok, _, branch}), do: Map.get(branch, :name)
+  defp selected_name(_), do: nil
+
+  defp select_object(data, %{params: %{output_object: %{branches: _}}, prepared_output: prepared})
+       when is_map(data) and map_size(data) == 1 do
+    case Map.to_list(data) do
+      [{name, value}] when is_map(value) and is_map_key(prepared, name) ->
+        {:ok, value, Map.fetch!(prepared, name)}
+
+      _ ->
+        :error
+    end
+  end
+
+  defp select_object(_, %{params: %{output_object: %{branches: _}}}), do: :error
+
+  defp select_object(data, %{params: %{output_object: object}, prepared_output: validator})
+       when is_map(data),
+       do: {:ok, data, Map.put(object, :validator, validator)}
+
+  defp select_object(_, _), do: :error
+
+  defp alias_present?({:ok, data, %{aliases: aliases}}),
+    do: OutputRepair.alias_present?(data, aliases)
+
+  defp alias_present?(_), do: false
+
+  defp validate_object({:ok, data, branch}, _invalid) do
+    with {:ok, ^data} <- Tool.validate_args(branch.validator, data),
+         do: cast_validated(branch.module || branch.json_schema, data)
+  end
+
+  defp validate_object({:error, [_ | _] = errors}, _invalid), do: {:error, errors}
+  defp validate_object(_, invalid), do: {:error, invalid}
+
+  defp repair_source({:error, %Jason.DecodeError{}}, raw_text), do: {:text, raw_text}
+  defp repair_source(decoded, _), do: decoded
+
+  defp object_retry(:native, _, _),
+    do: "Return a JSON object matching the output schema, without fences or repair."
+
+  defp object_retry(:prompted, _, %{branches: branches}) do
+    names = Enum.map_join(branches, ", ", &Jason.encode!(&1.name))
+
+    "Return one JSON object with exactly one of these outer keys: #{names}. Its value must match that branch's object schema."
+  end
+
+  defp object_retry(:prompted, %{output_schema_format: :compact}, _),
+    do: @compact_prompted_retry
+
+  defp object_retry(:prompted, _, _), do: @prompted_retry
+
+  # The request-only instruction of `:prompted` output.
+  def prompted_instructions(%Run{
+        agent: %{output_schema_format: format},
+        params: %{output_mode: :prompted, output_object: object}
+      }) do
+    prefix =
+      cond do
+        Map.has_key?(object, :branches) -> @union_prompted_instruction
+        format == :compact -> @compact_prompted_instruction
+        true -> @prompted_instruction
+      end
+
+    [%Part.System{content: prefix <> render_schema(object, format)}]
   end
 
   def prompted_instructions(%Run{}), do: []
 
+  def render_schema(%{branches: branches}, :compact), do: Compact.render_union(branches)
+
+  def render_schema(%{json_schema: schema}, :compact) do
+    {text, []} = Compact.render(schema)
+    text
+  end
+
+  def render_schema(%{json_schema: schema}, :json_schema) do
+    {:ok, text} = Record.canonical(schema)
+    text
+  end
+
+  def render_schema(nil, _), do: nil
+
   # Models receive `:prompted` output as a text request: its schema reaches
   # them only through the instruction.
   def model_params(%{output_mode: :prompted} = params),
-    do: %{params | output_mode: :text, output_object: nil}
+    do: %{params | output_mode: :text, output_object: nil, output_policy: nil}
+
+  def model_params(%{output_mode: :native, output_policy: policy} = params) when is_map(policy),
+    do: %{params | output_object: Map.delete(params.output_object, :aliases), output_policy: nil}
 
   def model_params(params), do: params
 
@@ -222,13 +439,14 @@ defmodule ExAgent.Run.Output do
     with {:ok, data} <- validation,
          {:ok, data} <- check_output(data, state),
          {:ok, data} <- output_function(branch, data, state),
-         {:ok, state} <- guard_output(data, state) do
+         {:ok, state} <- guard_output(data, state),
+         {:ok, checks} <- run_output_checks(state.agent.output_checks, data, state) do
       parts = [
         %Part.ToolReturn{tool_name: call.tool_name, content: "ok", tool_call_id: id}
         | Enum.map(siblings, &stub_return/1)
       ]
 
-      case ExAgent.Continuation.Writer.output_resolution(
+      case Writer.output_resolution(
              state.continuation,
              state,
              "succeeded",
@@ -237,7 +455,7 @@ defmodule ExAgent.Run.Output do
            ) do
         :ok ->
           state = Run.append_returns(%{state | output_name: call.tool_name}, parts)
-          Run.succeed(data, :tool, state)
+          Run.succeed(data, {:tool, nil, checks}, state)
 
         {:error, reason} ->
           Run.fail(state, reason)
@@ -401,7 +619,7 @@ defmodule ExAgent.Run.Output do
       status: :not_executed
     }
 
-  def finalize_text(text, %Run{} = state), do: accept_output(text, :text, state)
+  def finalize_text(text, %Run{} = state), do: accept_output(text, {:text, nil}, state)
 
   # Durable compositions (frame 10/11) rebuild a text or native result from the
   # response and persist no output resolution for it, so a retry or replaced
@@ -414,19 +632,17 @@ defmodule ExAgent.Run.Output do
        when v in [10, 11],
        do: Run.fail(state, {:unsupported, :output_validators_without_output_tool})
 
-  defp accept_output(output, mode, state) do
-    case check_output(output, state) do
-      {:ok, output} ->
-        case guard_output(output, state) do
-          {:ok, state} ->
-            Run.succeed(output, mode, state)
-
-          {:guard_failed, reason, state} ->
-            Run.fail_guardrail(state, reason, state.output_guardrail_verdict)
-        end
-
+  defp accept_output(output, {mode, repair}, state) do
+    with {:ok, output} <- check_output(output, state),
+         {:ok, state} <- guard_output(output, state),
+         {:ok, checks} <- run_output_checks(state.agent.output_checks, output, state) do
+      Run.succeed(output, {mode, repair, checks}, state)
+    else
       {:error, message} ->
         retry_or_fail(state, message)
+
+      {:guard_failed, reason, state} ->
+        Run.fail_guardrail(state, reason, state.output_guardrail_verdict)
 
       {failure, reason} when failure in [:fail, :validator_rejected] ->
         Run.fail(state, {:output_validation_failed, reason})
@@ -521,6 +737,50 @@ defmodule ExAgent.Run.Output do
       {__MODULE__, :raised, {:validator_raised, "#{kind}: " <> inspect(reason, limit: 10)}}
   end
 
+  defp run_output_checks([], _output, _state), do: {:ok, nil}
+
+  defp run_output_checks(checks, output, state) do
+    ctx = Run.build_context(state)
+    verdicts = Map.new(checks, fn {name, fun} -> {name, run_output_check(fun, output, ctx)} end)
+
+    case ExecutionScope.check(state.execution_scope) do
+      :ok -> {:ok, verdicts}
+      {:error, reason} -> {:stop, reason}
+    end
+  end
+
+  defp run_output_check(check, output, ctx) do
+    result =
+      case check do
+        {:pure, fun} -> fun.(output)
+        fun -> fun.(output, ctx)
+      end
+
+    case result do
+      :ok -> %{status: :passed, message: nil}
+      {:fail, msg} when is_binary(msg) -> check_verdict(:failed, msg)
+      _ -> check_verdict(:error, "expected :ok or {:fail, message}")
+    end
+  rescue
+    error -> check_verdict(:error, Exception.message(error))
+  catch
+    :throw, :exagent_stream_cancelled -> throw(:exagent_stream_cancelled)
+    kind, reason -> check_verdict(:error, "#{kind}: " <> inspect(reason, limit: 10))
+  end
+
+  defp check_verdict(status, message) do
+    prefix = binary_part(message, 0, min(byte_size(message), 512))
+
+    bounded =
+      case :unicode.characters_to_binary(prefix) do
+        {:incomplete, valid, _} -> valid
+        {:error, _, _} -> String.replace_invalid(prefix, "?")
+        valid -> valid
+      end
+
+    %{status: status, message: ExAgent.Retention.detach_binary(bounded)}
+  end
+
   def retry_or_fail(%Run{} = state, error) do
     retry_or_fail(state, error, %Part.Retry{content: ToolExecution.reason_msg(error)}, [])
   end
@@ -539,7 +799,7 @@ defmodule ExAgent.Run.Output do
      %{
        failure
        | output_failure: %{
-           schema: failure_schema(state.agent.output, retry.tool_name),
+           schema: failure_schema(state.agent, retry.tool_name || state.output_name),
            attempts: used + 1,
            paths: validation_paths(error)
          }
@@ -564,7 +824,12 @@ defmodule ExAgent.Run.Output do
     end
   end
 
-  defp failure_schema(output, name) do
+  defp failure_schema(%{output_mode: :prompted, output: branches}, nil) when is_list(branches) do
+    "prompted output branches " <>
+      Enum.map_join(ExAgent.Output.branches!(branches), ", ", & &1.name)
+  end
+
+  defp failure_schema(%{output: output}, name) do
     branches = ExAgent.Output.branches!(output)
     branch = Enum.find(branches, &(&1.name == name))
 

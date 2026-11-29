@@ -1,8 +1,8 @@
 ---
 name: exagent-tools
 description: >
-  Use this skill when defining ExAgent 3.0 tools, host permissions, argument
-  or result schemas, tool retries, or a validated final answer from JSON
+  Use this skill when defining ExAgent tools, host permissions, argument or
+  result schemas, tool retries, or typed output from static or runtime JSON
   Schema or an Ecto changeset.
 ---
 
@@ -45,6 +45,48 @@ ExAgent.Tool.new(
 - `ExAgent.new/1` accepts `output_mode: :tool`, `:native` or `:prompted` for
   structured output. Default `:tool` uses an output tool such as `final_result`.
   Derive an Ecto output from an `embedded_schema` with `changeset/2`.
+
+## Candidate structured output
+
+- Set `output_schema_format: :compact` (candidate) on a `:prompted` agent to
+  shorten the schema instruction. Local validation still uses the full schema.
+- Set `output_repair: :lenient` (candidate) on `:native` or `:prompted` for
+  bounded repair of a completed `:stop` response. Read accepted repair kinds
+  from `:output_repair` on the result. Duplicate keys, truncation and ambiguous
+  objects fail through the strict error path.
+- A `:prompted` union (candidate) takes at least two structured branches. Use
+  `ExAgent.Output.tool(Schema, name: "invoice")` for a short outer key. Unnamed
+  modules use `final_result_<name>`. The model returns an object with one
+  branch key, such as `{"invoice": {...}}`. Read that key from
+  `result.output_name`. Frame 3 supports prompted unions, repair and compact
+  schemas. Frame 10 Composition and Frame 11 Flow reject these options.
+- Return field atoms and non-blank UTF-8 strings from
+  `exagent_field_descriptions/0` (candidate). Use only fields offered by that
+  Ecto schema. Each embedded module describes its own fields. A description
+  change alters the durable schema fingerprint.
+- Return a map such as `%{vendor: ["vendorName"]}` from
+  `exagent_field_aliases/0` (candidate). Lenient repair matches UTF-8 aliases
+  exactly at each object node. Multiple spellings for one field or a remap
+  that fails validation preserve the strict output or error.
+- Use `output_checks` (candidate) for ordered named advisory checks of the
+  accepted output, after validators and guardrails. Read statuses from
+  `result.output_checks` (candidate) in the live result.
+
+**Candidate API.** Build an object schema for `output:` at runtime.
+
+```elixir
+alias ExAgent.OutputSchema.Builder
+
+schema =
+  Builder.new()
+  |> Builder.put_field(:vendor, :string, required: true)
+  |> Builder.put_field(:summary, :string)
+  |> Builder.build!()
+```
+
+To start from Ecto, pass the map from `OutputSchema.json_schema(MySchema)` to
+`Builder.from_schema/1` (candidate). The built schema returns a JSON map.
+Reconstruct that same map on durable resume.
 
 ## Canonical complete snippet
 

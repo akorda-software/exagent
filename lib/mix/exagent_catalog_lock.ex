@@ -323,6 +323,7 @@ defmodule ExAgent.Mix.CatalogLock do
   defp fingerprint(targets, ref, expected \\ nil) do
     with {:ok, %{kind: :agent, agent: agent, binding: binding}} <- resolve(targets, ref),
          agent = Config.definition!(agent),
+         :ok <- Config.nested_output_policies!(agent),
          {:ok, %{"version" => fingerprint}} when is_nil(expected) or expected == fingerprint <-
            Fingerprint.reference(agent, Map.put(binding, :id, ref["id"])) do
       {:ok, fingerprint}

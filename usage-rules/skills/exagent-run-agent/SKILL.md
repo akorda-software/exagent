@@ -13,6 +13,7 @@ description: >
 | Need | Entry |
 |---|---|
 | One request lifecycle | `ExAgent.run/3` |
+| Inspect the first model request before dispatch | `ExAgent.preview_request/3` (candidate) |
 | Progressive response or cancellation on disconnect | `ExAgent.run_stream/3` |
 | Restore an approved revision | `ExAgent.resume/3` or `ExAgent.resume_stream/3` |
 | Authoritative conversation owner | Load `exagent-server` |
@@ -31,6 +32,18 @@ description: >
   exact authorized reference from the decision, supply or recovery reply.
 - For a one-shot follow-up, thread `%{agent | model: result.model}` and pass
   `message_history: result.messages` after a successful turn.
+- `ExAgent.preview_request/3` (candidate) runs instruction callbacks with
+  `:deps` and projects optional `:message_history`. Check `skipped_hooks` for
+  memory preloads and before-request hooks. For a `:prompted` union, inspect
+  `preview.output.rendered_schema` for the named wrapper.
+- Set `output_stream: [stream_text_fields: [:summary], not_null: [:vendor]]`
+  (candidate) on the agent to let `:output_partial` include open UTF-8 text
+  once `vendor` is complete and non-null. Offer these fields at the top level.
+  Text prefixes preserve complete JSON escapes. Each branch applies its own
+  configured fields.
+- Read `result.output_checks` (candidate) on accepted live runs with named
+  checks. `:failed` and `:error` verdicts are advisory. After a durable
+  terminal is restored, this field is `nil`.
 
 ## Canonical complete snippet
 
@@ -62,6 +75,13 @@ end)
 
 Expected terminal is `{:answer, "It ships today."}`. The error branch is an
 in-process value. Project it before external logging or delivery.
+
+**Candidate API.** Inspect the first request using the agent above.
+
+```elixir
+{:ok, preview} = ExAgent.preview_request(agent, "What is the status of order 94?")
+["Give the verified order status in one sentence."] = preview.instructions
+```
 
 ## Hard invariants & pitfalls
 

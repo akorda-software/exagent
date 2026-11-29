@@ -5,7 +5,7 @@ defmodule ExAgent.Run.Config do
   # ExAgent.Options. RunError is reserved for operational failures and for facts
   # only known while running (model profile, tools selected by hooks).
 
-  alias ExAgent.{ModelSettings, Options, Permissions, Retention, Tool, UsageLimits}
+  alias ExAgent.{ModelSettings, Options, OutputSchema, Permissions, Retention, Tool, UsageLimits}
   alias ExAgent.Message.Part
   alias ExAgent.Observability.OpenTelemetry
 
@@ -95,6 +95,37 @@ defmodule ExAgent.Run.Config do
   defp output_validator?({:pure, fun}), do: is_function(fun, 1)
   defp output_validator?(fun), do: is_function(fun, 2)
 
+  defp output_check?({name, fun}) when is_atom(name) and not is_nil(name),
+    do: output_validator?(fun)
+
+  defp output_check?(_), do: false
+
+  defp output_checks!(checks) do
+    check!(
+      is_list(checks) and not List.improper?(checks) and Enum.all?(checks, &output_check?/1) and
+        length(Enum.uniq_by(checks, &elem(&1, 0))) == length(checks),
+      :output_checks,
+      "a list of distinct atom names paired with two-argument or {:pure, one-argument} functions"
+    )
+  end
+
+  def nested_output_policies!(agent) do
+    delegates =
+      for %{delegation: %{delegate: %ExAgent{} = child}} <- agent.tools, do: child
+
+    Enum.each(delegates ++ Enum.map(agent.handoffs, & &1.agent), fn child ->
+      output_checks!(child.output_checks)
+
+      if child.output_repair == :lenient or not is_nil(child.output_stream) do
+        branches = ExAgent.Output.branches!(child.output)
+        validate_output_aliases!(child, branches)
+        OutputSchema.Streaming.validate!(child.output_stream, branches)
+      end
+
+      nested_output_policies!(child)
+    end)
+  end
+
   @doc false
   def leaf_definition!(agent) do
     tool_concurrency!(agent)
@@ -115,14 +146,90 @@ defmodule ExAgent.Run.Config do
   end
 
   defp output_names!(agent) do
+    output_options!(agent)
+    output_checks!(agent.output_checks)
     output!(agent.output, agent.output_mode)
+    branches = ExAgent.Output.branches!(agent.output)
+    prompted_branches!(agent, branches)
+    validate_output_aliases!(agent, branches)
+    OutputSchema.Streaming.validate!(agent.output_stream, branches)
 
-    Enum.map(ExAgent.Output.branches!(agent.output), fn branch ->
+    Enum.map(branches, fn branch ->
       if is_map(branch.module),
-        do: ExAgent.OutputSchema.Adapter.validate_json_definition!(branch.module)
+        do: OutputSchema.Adapter.validate_json_definition!(branch.module)
+
+      case agent.output_schema_format do
+        :compact ->
+          compact_output!(branch.module)
+
+        :json_schema when is_atom(branch.module) ->
+          OutputSchema.Adapter.validate_field_descriptions!(branch.module)
+
+        :json_schema ->
+          :ok
+      end
 
       branch.name
     end)
+  end
+
+  defp prompted_branches!(%{output_mode: :prompted, output: output}, branches)
+       when is_list(output) do
+    check!(
+      length(branches) >= 2 and :text not in output and Enum.all?(branches, &is_nil(&1.function)),
+      :output,
+      "at least two structured :prompted branches, without :text or output functions"
+    )
+  end
+
+  defp prompted_branches!(_, _), do: :ok
+
+  defp validate_output_aliases!(%{output_repair: :lenient}, branches) do
+    Enum.each(branches, &OutputSchema.Adapter.validate_field_aliases!(&1.module))
+  end
+
+  defp validate_output_aliases!(_, _), do: :ok
+
+  defp output_options!(agent) do
+    check!(
+      agent.output_repair in [:none, :lenient],
+      :output_repair,
+      ":none or :lenient"
+    )
+
+    check!(
+      agent.output_repair == :none or
+        (agent.output_mode in [:native, :prompted] and agent.output != :text),
+      :output_repair,
+      "`:lenient` only with structured :native or :prompted output"
+    )
+
+    check!(
+      agent.output_schema_format in [:json_schema, :compact],
+      :output_schema_format,
+      ":json_schema or :compact"
+    )
+
+    check!(
+      agent.output_schema_format == :json_schema or
+        (agent.output_mode == :prompted and agent.output != :text),
+      :output_schema_format,
+      "`:compact` only with structured :prompted output"
+    )
+  end
+
+  defp compact_output!(output) do
+    case output |> OutputSchema.json_schema() |> OutputSchema.Compact.render() do
+      {_, []} ->
+        :ok
+
+      {_, paths} ->
+        Options.invalid!(
+          @definition,
+          :output_schema_format,
+          "a schema representable as :compact (unsupported at #{Enum.join(paths, ", ")})"
+        )
+    end
   end
 
   @doc false
@@ -275,8 +382,10 @@ defmodule ExAgent.Run.Config do
   defp output!(schema, mode) when mode in [:native, :prompted] and is_non_struct_map(schema),
     do: :ok
 
+  defp output!(branches, :prompted) when is_list(branches), do: :ok
+
   defp output!(output, mode) when mode in [:native, :prompted],
-    do: ExAgent.OutputSchema.Adapter.validate_module!(output)
+    do: OutputSchema.Adapter.validate_module!(output)
 
   defp output!(_output, _mode),
     do: Options.invalid!(@definition, :output_mode, ":tool, :native or :prompted")

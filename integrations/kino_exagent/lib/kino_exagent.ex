@@ -9,6 +9,7 @@ defmodule KinoExAgent do
 
   alias ExAgent.{Event, Result}
   alias ExAgent.Message.Response
+  alias KinoExAgent.PlaygroundSession
 
   @doc """
   Build a Kino view of a terminal result, raw model response or event.
@@ -66,6 +67,33 @@ defmodule KinoExAgent do
 
     Kino.start_child!({KinoExAgent.ChatSession, {server, transcript, activity, form, opts}})
     Kino.Layout.grid([transcript, activity, form])
+  end
+
+  @doc """
+  Mount a candidate structured-output playground in a trusted Livebook.
+
+  Preview displays the projected request and compares JSON Schema and compact
+  instructions for prompted output. Run dispatches the prompt with the selected
+  format and repair policy, then displays the raw answer, validation outcome,
+  selected branch and output checks when present. The result includes a
+  copyable evaluation case. Supply `:deps` for the agent and an optional
+  `:cassette_path` to record the latest execution at that path.
+  """
+  @spec playground(ExAgent.t(), keyword()) :: Kino.Layout.t()
+  def playground(%ExAgent{} = agent, opts \\ []) do
+    opts = Keyword.validate!(opts, [:deps, :cassette_path])
+
+    case opts[:cassette_path] do
+      nil -> :ok
+      path when is_binary(path) and byte_size(path) > 0 -> :ok
+      _ -> raise ArgumentError, "expected :cassette_path to be a non-empty path"
+    end
+
+    preview = Kino.Frame.new(placeholder: false)
+    result = Kino.Frame.new(placeholder: false)
+    form = Kino.Control.form(PlaygroundSession.fields(agent), submit: "Apply")
+    Kino.start_child!({PlaygroundSession, {agent, form, preview, result, opts}})
+    Kino.Layout.grid([form, preview, result])
   end
 
   defp cost(%Result{cost_status: :known, cost_cents: cents}) when is_number(cents),

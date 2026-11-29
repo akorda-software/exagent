@@ -36,7 +36,8 @@ defmodule ExAgent.Run.Loop do
   end
 
   def check_structural_projection(agent, frame) do
-    with :ok <- Tool.CodeMode.check_durable(agent, frame) do
+    with :ok <- DurableCapabilities.structured_output_tree(agent, frame),
+         :ok <- Tool.CodeMode.check_durable(agent, frame) do
       cond do
         agent.context_overflow ->
           DurableCapabilities.check(:context_overflow, frame)
@@ -65,14 +66,17 @@ defmodule ExAgent.Run.Loop do
             DurableCapabilities.workflow(state.continuation_version)
           )
 
-        state.continuation && state.agent.context_overflow ->
-          DurableCapabilities.check(:context_overflow, DurableCapabilities.run_frame(state))
+        state.continuation ->
+          frame = DurableCapabilities.run_frame(state)
 
-        is_nil(state.continuation) ->
-          Capabilities.check_guardrails(state, :input, state.prompt)
+          with :ok <- DurableCapabilities.structured_output(state.agent, frame) do
+            if state.agent.context_overflow,
+              do: DurableCapabilities.check(:context_overflow, frame),
+              else: :ok
+          end
 
         true ->
-          :ok
+          Capabilities.check_guardrails(state, :input, state.prompt)
       end
 
     with :ok <- admission,
@@ -91,7 +95,7 @@ defmodule ExAgent.Run.Loop do
 
   defp prepare_inventory(state) do
     {mode, outputs, allow_text, object} = Output.output_config(state.agent)
-    declared = state.agent.tools ++ ExAgent.Handoff.tools(state.agent.handoffs)
+    declared = declared_tools(state.agent)
 
     case prepare_agent_tools(declared, outputs) do
       {:ok, all} ->
@@ -151,6 +155,20 @@ defmodule ExAgent.Run.Loop do
     end
   end
 
+  def declared_tools(agent), do: agent.tools ++ ExAgent.Handoff.tools(agent.handoffs)
+
+  # Only the first turn adds static instructions to canonical history.
+  def seed_messages(agent, history, %Request{} = request, prepend?) do
+    static = ExAgent.Run.Config.static_instructions(agent.instructions)
+
+    request =
+      if history == [] and prepend?,
+        do: %{request | parts: static ++ request.parts},
+        else: request
+
+    history ++ [request]
+  end
+
   def parameters(agent, tools) do
     {mode, outputs, allow_text, object} = Output.output_config(agent)
     %{parameters(agent, mode, outputs, allow_text, object) | function_tools: tools}
@@ -163,6 +181,7 @@ defmodule ExAgent.Run.Loop do
       json_output_tools: Output.json_output_tools(agent),
       output_mode: mode,
       output_object: object,
+      output_policy: Output.policy(agent, object),
       allow_text_output: allow_text,
       instructions: ExAgent.Run.Config.static_instructions(agent.instructions)
     }
@@ -254,24 +273,31 @@ defmodule ExAgent.Run.Loop do
   defp attempt_context(%Run{attempt_context: nil} = state) do
     ctx = Run.build_context(state)
 
-    with {:ok, own} <- Capabilities.agent_instructions(state.agent.instructions, ctx),
-         {:ok, parts} <- Capabilities.instructions(state.capabilities, ctx),
+    with {:ok, instructions} <- projection_instructions(state, ctx),
          {:ok, data} <- Capabilities.memory_preload(state.capabilities, ctx) do
-      instructions = own ++ parts ++ Output.prompted_instructions(state)
       {:ok, %{state | attempt_context: {instructions, data}}}
     end
   end
 
   defp attempt_context(state), do: {:ok, state}
 
+  def projection_instructions(state, ctx) do
+    with {:ok, own} <- Capabilities.agent_instructions(state.agent.instructions, ctx),
+         {:ok, parts} <- Capabilities.instructions(state.capabilities, ctx) do
+      {:ok, own ++ parts ++ Output.prompted_instructions(state)}
+    end
+  end
+
   # Every request starts from the whole inventory and the run's settings; a
   # hook's selection never carries over to the next request.
   defp model_request(%{attempt_context: {instructions, data}} = state) do
-    messages =
-      state.messages |> Capabilities.project(instructions) |> MemoryCapability.project(data)
+    request = project_request(state, instructions)
+    %{request | messages: MemoryCapability.project(request.messages, data)}
+  end
 
+  def project_request(state, instructions) do
     %ExAgent.ModelRequest{
-      messages: messages,
+      messages: Capabilities.project(state.messages, instructions),
       tools: state.inventory,
       settings: state.base_settings || state.settings,
       model: state.model,
@@ -300,8 +326,10 @@ defmodule ExAgent.Run.Loop do
     }
   end
 
-  defp output(params),
-    do: %{mode: params.output_mode, tools: params.output_tools, object: params.output_object}
+  defp output(params) do
+    object = params.output_object && Map.take(params.output_object, [:json_schema, :module])
+    %{mode: params.output_mode, tools: params.output_tools, object: object}
+  end
 
   defp apply_request(state, request, compacted?) do
     projection = if request.messages === state.messages, do: nil, else: request.messages
@@ -325,15 +353,19 @@ defmodule ExAgent.Run.Loop do
   # the captured projection instead of rebuilding it.
   defp final_step_projection(state) do
     if final_step?(state) do
-      notice = %Request{
-        parts: [%Part.User{content: @final_step_instruction}],
-        timestamp: DateTime.utc_now()
+      %{
+        state
+        | request_messages:
+            append_final_step(state.request_messages || state.messages, DateTime.utc_now())
       }
-
-      %{state | request_messages: (state.request_messages || state.messages) ++ [notice]}
     else
       state
     end
+  end
+
+  def append_final_step(messages, timestamp) do
+    messages ++
+      [%Request{parts: [%Part.User{content: @final_step_instruction}], timestamp: timestamp}]
   end
 
   def final_step?(state),
@@ -504,10 +536,10 @@ defmodule ExAgent.Run.Loop do
         continue_commentary(state)
 
       state.params.output_mode == :native ->
-        Output.finalize_native(text, state)
+        Output.finalize_native(text, response.finish_reason, state)
 
       state.params.output_mode == :prompted ->
-        Output.finalize_prompted(text, state)
+        Output.finalize_prompted(text, response.finish_reason, state)
 
       state.params.allow_text_output and text != "" ->
         Output.finalize_text(text, state)

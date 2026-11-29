@@ -6,7 +6,11 @@ defmodule ExAgent.OutputSchema do
   **Stability — Stable.**
 
   For a map with `type: "object"`, JSV validates the schema and its data.
-  Valid results have string keys throughout, with no coercion or inserted defaults.
+  Valid results have string keys throughout. By default the run requires the
+  model's data to pass schema validation as supplied. The candidate
+  `output_repair: :lenient` option can repair completed native or prompted
+  answers before schema validation. It preserves supplied keys and values
+  except for the schema-aligned conversions.
 
   Declare `{:ecto, "~> 3.14 and >= 3.14.3"}` in the application's dependencies
   to compile Ecto output support.
@@ -30,6 +34,20 @@ defmodule ExAgent.OutputSchema do
   without a changeset cast and require scalar fields and single embeds.
   An embedded list defaults to `[]` when omitted. Its elements use the child
   schema's changeset or, if absent, the same default rules.
+
+  The candidate `exagent_field_descriptions/0` convention adds descriptions
+  to an Ecto module's offered properties. Return a map from field atoms to
+  non-blank UTF-8 strings. Each embedded module can describe its own fields.
+  A description on an optional field belongs to the outer nullable property.
+  Descriptions count toward the 64 KiB schema limit and change the schema
+  fingerprint used by durable runs.
+
+  With the candidate `output_repair: :lenient`, an Ecto module can also
+  implement `exagent_field_aliases/0` and return a map from offered field
+  atoms to non-empty lists of alternate JSON keys. Aliases are matched
+  byte for byte within their object, including embedded schemas. Multiple
+  spellings for one field or a remap that fails validation preserve the
+  strict output or error.
 
   Reflection inspects a changeset built with empty attributes; it cannot fully
   describe arbitrary custom or conditional validations. `validate/2` always
@@ -106,7 +124,7 @@ defmodule ExAgent.OutputSchema do
     end
   end
 
-  def json_schema(mod), do: Adapter.implementation!().json_schema(mod)
+  def json_schema(mod), do: Adapter.ecto_json_schema!(mod)
 
   @doc """
   Validate an object against a JSON Schema or an Ecto schema module.

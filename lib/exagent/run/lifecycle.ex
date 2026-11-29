@@ -70,7 +70,8 @@ defmodule ExAgent.Run.Lifecycle do
   defp durable_definition(state, opts) do
     case opts[:continuation] do
       %{} = config ->
-        with :ok <- ExAgent.Tool.CodeMode.check_durable(state.agent, :agent),
+        with :ok <- Capabilities.structured_output(state.agent, :agent),
+             :ok <- ExAgent.Tool.CodeMode.check_durable(state.agent, :agent),
              :ok <- GuardrailEvidence.support(state.agent, state.guardrails, config),
              do: ExAgent.Continuation.Delegation.check_agent(state.agent, :agent)
 

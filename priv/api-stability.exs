@@ -24,8 +24,12 @@
               {:observability, :optional, :no_validator_default, :candidate},
               {:on_max_steps, :optional, :no_validator_default, :stable},
               {:output, :optional, :no_validator_default, :stable},
+              {:output_checks, :optional, :no_validator_default, :candidate},
               {:output_mode, :optional, :no_validator_default, :stable},
+              {:output_repair, :optional, :no_validator_default, :candidate},
               {:output_retries, :optional, :no_validator_default, :stable},
+              {:output_schema_format, :optional, :no_validator_default, :candidate},
+              {:output_stream, :optional, :no_validator_default, :candidate},
               {:output_validators, :optional, :no_validator_default, :stable},
               {:rate_limiter, :optional, :no_validator_default, :stable},
               {:skills, :optional, :no_validator_default, :stable},
@@ -34,7 +38,18 @@
               {:tools, :optional, :no_validator_default, :stable},
               {:usage_limits, :optional, :no_validator_default, :stable}
             ],
-            candidate_options: [:context_overflow, :handoffs, :observability, :spend_budget]
+            candidate_options: [:context_overflow, :handoffs, :observability, :output_checks,
+             :output_repair, :output_schema_format, :output_stream, :spend_budget]
+          ]},
+         {:function, :preview_request, 3,
+          [
+            stability: :candidate,
+            arities: [2, 3],
+            validated_options: [
+              {:deps, :optional, :no_validator_default, :candidate},
+              {:message_history, :optional, :no_validator_default, :candidate},
+              {:model_settings, :optional, :no_validator_default, :candidate}
+            ]
           ]},
          {:function, :resume, 3,
           [
@@ -249,8 +264,12 @@
          {:observability, nil, :optional, :candidate},
          {:on_max_steps, :error, :optional, :stable},
          {:output, :text, :optional, :stable},
+         {:output_checks, [], :optional, :candidate},
          {:output_mode, :tool, :optional, :stable},
+         {:output_repair, :none, :optional, :candidate},
          {:output_retries, 1, :optional, :stable},
+         {:output_schema_format, :json_schema, :optional, :candidate},
+         {:output_stream, nil, :optional, :candidate},
          {:output_validators, [], :optional, :stable},
          {:rate_limiter, nil, :optional, :stable},
          {:spend_budget, nil, :optional, :candidate},
@@ -1934,8 +1953,10 @@
          {:model_request_id, nil, :optional, :stable},
          {:new_messages, nil, :required, :stable},
          {:output, nil, :required, :stable},
+         {:output_checks, nil, :optional, :candidate},
          {:output_mode, nil, :optional, :stable},
          {:output_name, nil, :optional, :stable},
+         {:output_repair, nil, :optional, :candidate},
          {:parent_run_id, nil, :optional, :stable},
          {:pending_response, nil, :optional, :stable},
          {:plan, nil, :optional, :stable},
@@ -2691,7 +2712,9 @@
          {[:exagent, :model, :request, :start], :stable},
          {[:exagent, :model, :request, :stop], :stable},
          {[:exagent, :model, :retry], :stable},
+         {[:exagent, :output, :checks], :candidate},
          {[:exagent, :output, :partial], :stable},
+         {[:exagent, :output, :repaired], :candidate},
          {[:exagent, :rate_limiter, :cooldown], :stable},
          {[:exagent, :rate_limiter, :reject], :stable},
          {[:exagent, :rate_limiter, :settlement_retry], :stable},

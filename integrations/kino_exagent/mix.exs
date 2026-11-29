@@ -6,7 +6,7 @@ defmodule KinoExAgent.MixProject do
   def project do
     [
       app: :kino_exagent,
-      version: "0.1.0",
+      version: "0.2.0",
       elixir: "~> 1.18",
       description: "Livebook views for ExAgent runs, events, and conversations.",
       package: [
@@ -40,6 +40,8 @@ defmodule KinoExAgent.MixProject do
          File.regular?(Path.join(__DIR__, "test/test_helper.exs")) do
       {:exagent, path: "../.."}
     else
+      # Raise to ~> 3.1 with the root 3.1.0 release-prep bump so the
+      # development TAR consumer can still check both packages together.
       {:exagent, "~> 3.0"}
     end
   end

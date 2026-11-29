@@ -19,14 +19,23 @@ defmodule ExAgent.Continuation.Frame.Inventory do
     with {:ok, descriptor} <- output_descriptor(params), do: Record.digest(descriptor)
   end
 
+  def output_descriptor(params) do
+    with {:ok, descriptor} <- describe_output(params) do
+      case Map.get(params, :output_policy) do
+        nil -> {:ok, descriptor}
+        policy -> {:ok, Map.put(descriptor, "policy", policy)}
+      end
+    end
+  end
+
   # Legacy single-output fingerprints are part of published checkpoints.
   # Unions persist ordered branch identities without persisting Elixir modules.
   # Unions, text and output functions use the named descriptor; an output
   # function's branch is "function", so swapping it for a plain output of the
   # same schema changes the fingerprint.
-  def output_descriptor(
-        %{output_mode: :tool, output_tools: [_ | _] = tools, allow_text_output: text} = params
-      ) do
+  defp describe_output(
+         %{output_mode: :tool, output_tools: [_ | _] = tools, allow_text_output: text} = params
+       ) do
     functions = Map.get(params, :output_functions, [])
     maps = Map.get(params, :json_output_tools, [])
 
@@ -52,12 +61,40 @@ defmodule ExAgent.Continuation.Frame.Inventory do
     end
   end
 
-  def output_descriptor(%{output_object: %{module: nil}} = params) do
+  defp describe_output(%{output_mode: :prompted, output_object: %{branches: branches}}) do
+    Enum.reduce_while(branches, {:ok, []}, fn branch, {:ok, outputs} ->
+      case Record.digest(branch.json_schema) do
+        {:ok, hash} ->
+          kind = if branch.module, do: "ecto", else: "json_schema"
+
+          {:cont,
+           {:ok, [%{"kind" => kind, "name" => branch.name, "fingerprint" => hash} | outputs]}}
+
+        {:error, _} = error ->
+          {:halt, error}
+      end
+    end)
+    |> case do
+      {:ok, outputs} ->
+        {:ok,
+         %{
+           "version" => 2,
+           "mode" => "prompted",
+           "allow_text" => false,
+           "outputs" => Enum.reverse(outputs)
+         }}
+
+      error ->
+        error
+    end
+  end
+
+  defp describe_output(%{output_object: %{module: nil}} = params) do
     with {:ok, descriptor} <- legacy_output_descriptor(params),
          do: {:ok, Map.put(descriptor, "representation", "json_schema")}
   end
 
-  def output_descriptor(params), do: legacy_output_descriptor(params)
+  defp describe_output(params), do: legacy_output_descriptor(params)
 
   defp output_kind(true, true), do: "json_function"
   defp output_kind(true, false), do: "json_tool"
@@ -71,7 +108,7 @@ defmodule ExAgent.Continuation.Frame.Inventory do
         "allow_text" => params.allow_text_output,
         "object" =>
           if(is_map(params.output_object),
-            do: Map.drop(params.output_object, [:module, "module"]),
+            do: Map.drop(params.output_object, [:module, "module", :aliases]),
             else: params.output_object
           ),
         "tools" => Enum.map(params.output_tools, &Tool.definition/1)

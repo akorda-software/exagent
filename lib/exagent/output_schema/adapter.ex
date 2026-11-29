@@ -1,6 +1,6 @@
 defmodule ExAgent.OutputSchema.Adapter do
   @moduledoc false
-  alias ExAgent.OutputSchema.EctoAdapter
+  alias ExAgent.OutputSchema.{EctoAdapter, Size}
   alias ExAgent.Tool.{JSON, Validator}
 
   @doc false
@@ -23,7 +23,7 @@ defmodule ExAgent.OutputSchema.Adapter do
   end
 
   def normalize_json_schema(schema) do
-    with :ok <- ExAgent.OutputSchema.Size.check(schema),
+    with :ok <- Size.check(schema),
          {:ok, %{"type" => "object"} = normal} <- JSON.normalize(schema) do
       {:ok, normal}
     else
@@ -32,6 +32,41 @@ defmodule ExAgent.OutputSchema.Adapter do
 
       _ ->
         JSON.error("", "schema", "Expected a JSON Schema with type object")
+    end
+  end
+
+  def ecto_json_schema!(mod) do
+    adapter = implementation!()
+    schema = adapter.json_schema(mod)
+    if adapter.field_descriptions?(mod), do: described_size!(schema)
+    schema
+  end
+
+  # Described definitions need reflection at admission, even in output-tool
+  # mode. Legacy definitions derive their schema when building the request.
+  def validate_field_descriptions!(mod) do
+    adapter = implementation!()
+    if adapter.field_descriptions?(mod), do: described_size!(adapter.json_schema(mod))
+    :ok
+  end
+
+  def validate_field_aliases!(mod) when is_atom(mod) do
+    adapter = implementation!()
+    if adapter.field_aliases?(mod), do: field_aliases!(mod, ecto_json_schema!(mod))
+    :ok
+  end
+
+  def validate_field_aliases!(_schema), do: :ok
+
+  def field_aliases!(mod, %{properties: properties}) when is_atom(mod),
+    do: implementation!().field_aliases!(mod, properties)
+
+  def field_aliases!(_schema, _json), do: %{}
+
+  defp described_size!(schema) do
+    case Size.check(schema) do
+      :ok -> :ok
+      {:error, [%{message: message}]} -> raise ArgumentError, message
     end
   end
 

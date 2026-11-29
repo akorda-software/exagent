@@ -194,11 +194,11 @@ identifican la extensión con **Candidate API.** encima del bloque.
 
 | Superficie | Estable | Candidata |
 |---|---|---|
-| Núcleo | `ExAgent`, `Result`, `RunContext`, `RunError`, `RunPaused`, `RequestError`, `ModelRetry`, `UsageLimits`, `CostGuard` | `Result.citations/1` |
+| Núcleo | `ExAgent`, `Result`, `RunContext`, `RunError`, `RunPaused`, `RequestError`, `ModelRetry`, `UsageLimits`, `CostGuard` | `ExAgent.preview_request/3`, `Result.citations/1` |
 | Mensajes | `Message`, `Message.Request`, `Message.Response`, `Message.Usage`, `Message.Part`, `Message.Part.JobNotice`, `Message.Part.Retry`, `Message.Part.System`, `Message.Part.Text`, `Message.Part.Thinking`, `Message.Part.ToolCall`, `Message.Part.ToolReturn`, `Message.Part.User`. El historial y su códec JSON son portables y versionados. | `Message.Citation`, `Message.Citation.Range`, `Message.Part.User.file_reference/4`, `Message.Response.citations/1`, `Message.Usage.with_estimated_cost/2`, `Message.Usage.service_tier/1` |
 | Modelos y cuotas | `Model`, `ModelProfile`, `ModelSettings`, `ModelRequestParameters`, `Models.ReqLLM`, `Models.Fallback`, `Models.Test`, `RateLimiter`, `RateLimiter.Adapter`, `RateLimiter.Postgres`. Los perfiles ReqLLM tienen la cobertura indicada en la [guía de modelos](../guides/models-and-limits.md). | Opciones `:service_tier`, TTL de OpenAI y `:reasoning_summary` de Responses |
 | Presupuesto compartido | `UsageLimits.Budget`, `UsageLimits.Budget.Adapter`, `UsageLimits.Budget.ETS`, `UsageLimits.Budget.Postgres` | `UsageLimits.WrapUp` |
-| Tools y extensiones | `Tool`, `Tools` (incluido `Tools.deftool/3`), `Toolset`, `Schema`, `Output`, `OutputSchema`, `Permissions`, `Capability`, `ModelRequest`, `Guardrail` | `Judge`, `Judge.Approval`, `Permissions.decide/3`, `Permissions.match_rule/3`, `Tool.Advisor`, `Tool.CodeMode`, `Tool.Content`, `Tool.OutputLimit`, `Tool.RepeatGuard`, `Tool.Search`, `Tool.ResultStore`, `Tool.ResultStore.ETS`, `Tool.ResultStore.Postgres` |
+| Tools y extensiones | `Tool`, `Tools` (incluido `Tools.deftool/3`), `Toolset`, `Schema`, `Output`, `OutputSchema`, `Permissions`, `Capability`, `ModelRequest`, `Guardrail` | `Judge`, `Judge.Approval`, `OutputSchema.Builder`, `Permissions.decide/3`, `Permissions.match_rule/3`, `Tool.Advisor`, `Tool.CodeMode`, `Tool.Content`, `Tool.OutputLimit`, `Tool.RepeatGuard`, `Tool.Search`, `Tool.ResultStore`, `Tool.ResultStore.ETS`, `Tool.ResultStore.Postgres` |
 | Clasificación | — | `Verdict`, `Classifier`, `Classifier.Error`, `Classifier.NxServing`, `Classifier.ReqLLM`, `Classifier.Result` |
 | Media | — | `Media`, `Media.Error`, `Media.Images`, `Media.OCR`, `Media.Speech`, `Media.Transcription` |
 | Embeddings y rerank | — | `Embeddings`, `Embeddings.Embedding`, `Embeddings.Reranking`, `Embeddings.Error` |
@@ -262,6 +262,7 @@ Variantes candidatas dentro de contratos estables:
 | Evolución del Store | Los diagnósticos de nivel de escritura y de lector, y las filas `store.migration` y `store.format` de Doctor. |
 
 | Otras extensiones | `RunError.confirmed_program_steps`, guards de Classifier en `Capability`, `:on_steering`, el desafío HTTP `:authorization_required`, `MCP.Server.Plug` con `:protected_resource` y `MCP.Client` con `:tasks`. Incluye los chequeos nuevos de catálogo, ciclo de modelo y recuperación de Doctor, y los metadatos GenAI de intento de modelo en Telemetry. |
+| Salida estructurada (F6–F7) | Opciones candidatas de agente `output_repair: :none \| :lenient`, `output_schema_format: :json_schema \| :compact`, `output_checks` y `output_stream: nil \| [stream_text_fields: [...], not_null: [...]]`; uniones estructuradas en `output_mode: :prompted` (envoltorio explícito `{"<rama>": {...}}`); campos candidatos `Result.output_repair` y `Result.output_checks`; convenciones opcionales `exagent_field_descriptions/0` y `exagent_field_aliases/0` en esquemas Ecto y embebidos; eventos `[:exagent, :output, :repaired]` (métrica `exagent.output.repaired.count`) y `[:exagent, :output, :checks]`; `ExAgent.preview_request/2..3`, `ExAgent.OutputSchema.Builder` y `KinoExAgent.playground/2`. |
 
 Son internos, entre otros, `ExAgent.Run` y `ExAgent.Run.*`,
 `ExecutionScope`, `RunEvent`, `Options`, `SnapshotData`, el transporte
@@ -4359,6 +4360,184 @@ Reabrir uno exige una entrada en el registro de decisiones.
   [Roadmap](../development/roadmap.md)
 
 ## 12. Registro de decisiones
+
+### 2026-11-29 — Salida estructurada BAML SOTA en Elixir: Frame 3 vía descriptor, SAP consolidado, aliases, uniones prompted, checks blandos, Builder y streaming semántico (F7, 3.1.0)
+
+- **Problema:** tras cerrar F6 quedaban cinco brechas respecto al estado del arte tipo BAML sin
+  romper el núcleo estable 3.0.0: (1) `output_repair: :lenient` y `output_schema_format: :compact`
+  no eran utilizables en agentes duraderos Frame 3 ni en `ExAgent.Catalog`; (2) faltaban reparaciones
+  frecuentes y seguras en modelos locales (caracteres de control crudos dentro de cadenas, comillas
+  interiores sin escapar, booleanos como cadena y aliases de claves en Ecto); (3) las uniones
+  tipadas requerían `output_mode: :tool`; (4) no existían verificaciones blandas no bloqueantes
+  (`output_checks`) separadas de `output_validators`; y (5) faltaban un constructor dinámico de
+  esquemas en runtime (`OutputSchema.Builder`) y controles semánticos de streaming (`output_stream`)
+  junto con vista previa tolerante en `:prompted`.
+- **Decisión:** ampliar el ciclo candidato `3.1.0` de forma 100 % aditiva sobre la especificación
+  [F7](../development/specs/F7-baml-sota-structured-output.md) (revisada previamente por Claude
+  Opus 5.5 `high` en `.exagent-local/coordination/REVIEW-f7-prereview-opus55.md`, incorporando
+  B1–B10):
+  1. **Enmienda a F6 punto 5 — Durabilidad en Frame 3 sin nivel 2 de Store (B1):**
+     `Store.Format.@latest` permanece en **`1`** para evitar un bloqueo irreversible de toda la
+     tabla PostgreSQL frente a lectores `3.0.x`. En su lugar, `Frame.Inventory.output_descriptor/1`
+     incluye una clave `"policy"` (`repair`, `repair_version`, `schema_format`, `render_version` y,
+     cuando aplica `:lenient` con aliases, `aliases`) **únicamente cuando la configuración es no por
+     defecto**; con valores por defecto de 3.0 los descriptores, las huellas (`HandoffCatalog`,
+     `Catalog`, `Fixture.Dispatch`) y los bytes permanecen idénticos a `v3.0.0`. En un rollback a
+     `3.0.0`, cualquier intento de reanudar un registro con `"policy"` falla cerrado con
+     `{:error, :continuation_output_changed}` sin mutar la revisión almacenada. `Capabilities`
+     habilita `:output_repair`, `:compact_output_schema`, `:prompted_union` y `:output_checks` en
+     Frame 3 raíz y delegado (`@agent_frames`) y los mantiene rechazados en Composition (Frame 10) y
+     Flow (Frame 11). `ModelRequestParameters` añade el campo interno `output_policy: nil`.
+  2. **SAP consolidado en `repair_version: 1` y aliases Ecto (B2–B4):**
+     `OutputRepair` suma `:unescaped_control_chars` (escapa `\n`, `\r`, `\t` crudos dentro de
+     cadenas JSON), `:unescaped_quotes` bajo las 7 reglas estrictas de B1/D1 (solo valores cadena
+     de miembros de objeto, misma línea física, conteo par ≥2 de comillas interiores, límites
+     estructurales válidos y JSON Pointer verificado contra `type: "string"`/`string | null`; una
+     coma omitida o un conteo impar se rechazan al error estricto) y `:string_to_boolean`
+     (`"true"`/`"false"` tras `trim` + `downcase(:ascii)`). Los esquemas Ecto y sus embebidos
+     admiten la convención opcional `exagent_field_aliases/0` (validada en construcción y catálogo;
+     ignorada bajo `:none`; bajo `:lenient` remapea claves incluso cuando la fase 0 pasa en campos
+     opcionales, y ante colisión canónica+alias, doble alias o remapeo inválido cae a la vía
+     estricta preservando la monotonía A6). `repair_version` y `render_version` se mantienen en `1`
+     al no haberse publicado `3.1.0`.
+  3. **Uniones estructuradas en `:prompted` (B5):**
+     `output_mode: :prompted` admite listas de ≥2 esquemas estructurados mediante un envoltorio
+     explícito de clave única `{"<rama>": {...}}` (`minProperties: 1, maxProperties: 1,
+     additionalProperties: false` en `:json_schema`; `{ rama_a: {...} } | { rama_b: {...} }` en
+     `:compact`). Selección O(1) que fija `Result.output_name`; `:lenient` nunca adivina ramas en
+     objetos sin envoltorio. `:text` en unión `:prompted`, `Output.function/4` en `:prompted` y
+     uniones en `:native` lanzan `ArgumentError`. Frame 10/11 mantienen rechazo de `:prompted_union`.
+  4. **Checks blandos no bloqueantes `output_checks` (B6):**
+     opción candidata `output_checks: [{name_atom, fun/2 | {:pure, fun/1}}]` ejecutada después de
+     `guard_output` y **antes** de `Writer.output_resolution`/`Writer.finish` (de modo que
+     `ExecutionScope.check/1` por deadline o cancelación prevalece antes de confirmar la salida).
+     Vocabulario estricto `:ok | {:fail, binary}` (cualquier otro retorno, excepción o `ModelRetry`
+     se registra como `%{status: :error, message: ...}` acotado a 512 bytes UTF-8;
+     `:exagent_stream_cancelled` se relanza). Expone `Result.output_checks` en vivo (`nil` si no hay
+     checks o en resultados restaurados) y `[:exagent, :output, :checks]` sin contenido (conteos
+     `total/passed/failed/error` + linaje). Entra en `Catalog.Fingerprint` raíz solo cuando no está
+     vacío y queda fuera de `output_descriptor` y de `HandoffCatalog` (coherente con ser solo en
+     vivo); una recuperación desde cursor `"response"` vuelve a ejecutar los checks antes de
+     finalizar.
+  5. **`ExAgent.OutputSchema.Builder` (B8):**
+     constructor puro e inmutable solo de mapas JSON Schema (`new/0`, `from_schema/1`,
+     `put_field/4`, `drop_field/2`, `put_enum/3`, `add_enum_values/3`, `put_description/3`,
+     `build/1`, `build!/1`), con soporte de rutas anidadas y anulables, validación JSV y techo de
+     64 KiB. Sin `from_ecto/1` para evitar confusiones con la pérdida silenciosa de cambiosets.
+  6. **Streaming semántico acotado `output_stream` y vista previa tolerante (B7) + Kino v2 (D.2):**
+     opción candidata `output_stream: nil | [stream_text_fields: [...], not_null: [...]]` sin
+     cambios en `Event`, `Event.Export`, `RunEvent`, `Server.EventStream` ni `Chat.*`.
+     `stream_text_fields` se restringe en construcción a campos de primer nivel `string`/`string |
+     null` sin `enum`/`const`/`pattern`/`format`/`minLength` (corte seguro en escapes JSON y límites
+     UTF-8); `not_null` retiene `:output_partial` hasta que los campos indicados estén completos y
+     no nulos. En `:prompted` + `:lenient`, los borradores de streaming comparten el escáner de
+     prefijo con `OutputRepair` y seleccionan rama en uniones desde la clave exterior.
+     `KinoExAgent.playground/2` (0.2.0) muestra además `result.output_name` y `result.output_checks`
+     junto con uniones `:prompted` y esquemas de `Builder`.
+- **Alternativas:** subir `Store.Format.@latest` a `2` (descartado por Opus 5.5 D3 al romper el
+  rollback de toda la tabla PostgreSQL hacia `3.0.x`); añadir `from_ecto/1` en `Builder` (descartado
+  porque induce a creer que se conserva el changeset); añadir `complete_fields` o `include_state` en
+  `output_stream` (descartado porque `:json` ya emite campos completos y `include_state` duplicaría
+  contratos de `Event`/`Chat`); admitir claves sin comillas, comillas simples o tipográficas en SAP
+  (descartado por riesgo de corrupción semántica sin evidencia de corpus real).
+- **Impacto y migración:** 100 % aditivo respecto a `3.0.0`. `priv/api-stability.exs` solo añade
+  superficies candidatas. Los agentes sin opciones F6/F7 producen exactamente los mismos bytes,
+  descriptores y huellas que `3.0.0`. Activar `output_repair: :lenient`,
+  `output_schema_format: :compact`, `exagent_field_aliases/0` (bajo `:lenient`), uniones `:prompted`
+  o `output_checks` en agentes duraderos modifica la huella del catálogo (`mix exagent.catalog.lock`)
+  y el `output_descriptor` de Frame 3; en un rollback a `3.0.0` esas pausas fallan cerrado con
+  `:continuation_output_changed`. Con `OutputSchema.Builder` en agentes duraderos, el host debe
+  reconstruir exactamente el mismo esquema al reanudar.
+- **Evidencia:** Oleadas 1 y 2 implementadas por Codex `gpt-6.2-sol max`
+  (`.exagent-local/f7-wave1-report.md`, `.exagent-local/f7-wave2-report.md`) y verificación integral
+  en verde (`.exagent-local/f7-verify-report.md`): `EXAGENT_OFFLINE=1 bin/check --partitions 9`
+  **19/19 etapas** (4.523 pruebas y 15 propiedades offline, 4 proyectos Dialyzer con 0 avisos sin
+  filtrar y 0 filtros obsoletos, 225 páginas HTML / 224 Markdown / 223 EPUB con 0 errores, TAR de
+  525 archivos idéntico byte a byte), suite completa de PostgreSQL 17.4 privado **440/440** (436
+  pruebas y 4 propiedades, incluyendo E2E F7, rollback simulado a 3.0.0 y cursor `"response"`),
+  **12/12** tests en `kino_exagent`, `bin/check-livebook` y `documentation_probe.exs`. Revisión
+  final independiente en solo lectura de Claude Opus 5.5 `high`
+  (`.exagent-local/coordination/REVIEW-f7-final-opus55.md`): **APTO CON AJUSTES** (0 P1, 2 P2 y 8
+  P3); los 2 P2 (monotonía de aliases en conflicto/remapeo inválido y ejemplo de uniones `:prompted`
+  en la guía con sonda documental) y los P3-1/P3-2/P3-3/P3-4/P3-5/P3-8 se corrigieron tras la
+  revisión con verificación focal + Dialyzer + ExDoc, sin segunda revisión independiente conforme a
+  `docs/development/execution-flow.md`.
+
+### 2026-11-29 — Salida estructurada al estilo BAML: reparación tolerante, esquema compacto, descripciones y playground (F6, 3.1.0)
+
+- **Problema:** en modelos locales o baratos en `:prompted` (y `:native`), las respuestas que
+  envuelven JSON válido con prosa, vallas múltiples, comentarios, comas sobrantes, BOM o
+  desajustes menores de tipo (números como cadena, valor único en campo `array`, caja de enum)
+  fuerzan reintentos completos; JSON Schema canónico infla el prefijo de `:prompted`;
+  `OutputSchema` carecía de descripciones por campo; y faltaba una vista previa de petición sin IO
+  ni un playground en Livebook. En la medición de partida sobre el corpus sintético de 74 casos,
+  `v3.0.0` estricto aceptaba en primer intento 11/74 en `:prompted` y 7/74 en `:native`.
+- **Decisión:** incorporar cuatro unidades aditivas **candidatas** sin romper ningún contrato
+  estable de 3.0 (especificación revisada previamente por Claude Opus 5.5 `high`):
+  1. **U1 (`output_repair: :none | :lenient`, `repair_version: 1`):** entrada única desde
+     `ExAgent.Run.Output.finalize_object/4`, solo en `:prompted`/`:native` y **solo con
+     `finish_reason == :stop`**. Respeta la regla «no private wire parser» porque actúa sobre el
+     texto ya decodificado por ReqLLM stock en la misma capa de aplicación donde `finalize_prompted/2`
+     ya retiraba una valla en 3.0; no toca el framing ni R1.2 ni `final_result` (`:tool`), ni
+     retira etiquetas de proveedor (`<think>`, `<|channel|>`, `[TOOL_CALLS]`), ni opera sobre
+     deltas parciales de streaming. Disparador léxico solo ante `%Jason.DecodeError{}`; escáner
+     lineal O(n) (BOM → extracción de único objeto balanceado fuera de arrays de nivel 0 →
+     comentarios/comas dentro del objeto → `Tool.JSON.decode_unique/1`), rechazando claves sin
+     comillas, comillas simples y tipográficas en v1; conversiones por recorrido de esquema+dato
+     (`:string_to_integer`, `:string_to_number` vía `decode_unique`/`checked_float!`,
+     `:single_to_array` —desviación registrada sobre el brief al incluir objetos sueltos para
+     `embeds_many`— y `:enum_normalization` ASCII determinista sin ambigüedad). Si la reparación no
+     valida por JSV+Ecto, cae al error estricto de fase 0 (propiedad de monotonía; única excepción:
+     veto posterior de `output_validators` o `output_guard`). Expone `Result.output_repair`
+     (`nil | %{kinds, repair_version}`) y `[:exagent, :output, :repaired]` con linaje y sin
+     contenido (más contador `exagent.output.repaired.count`).
+  2. **U2 (`output_schema_format: :json_schema | :compact`, `render_version: 1`):** solo en
+     `:prompted`. Renderizador puro y total estilo TypeScript con claves ordenadas, literales y
+     claves no identificador JSON-codificados, opcionales `?`/`| null`, comentarios inline de
+     descripciones/formatos/límites/exclusiones/`pattern` e instrucción que exige claves y cadenas
+     con comillas dobles. La frontera de configuración lanza `ArgumentError` ante construcciones
+     de forma no representables (`$ref`, `allOf`, `oneOf`, `if`/`then`/`else`, `dependentSchemas`,
+     `patternProperties`, `prefixItems`, `contains`). Ningún estado nuevo entra en `output_object`
+     ni en descriptores/huellas de 3.0.
+  3. **U3 (`exagent_field_descriptions/0`):** convención opcional en esquemas Ecto y sus embebidos,
+     validada en construcción (`ExAgent.new/1`, `Config.definition!/1`) y en `OutputSchema.json_schema/1`
+     (mapa no-struct, claves átomo de propiedades ofrecidas, binarios UTF-8 no blancos). Se
+     refleja como `"description"` (sobre el `anyOf` externo en anulables) en los tres modos y
+     cuenta contra el límite de 64 KiB.
+  4. **U4 (`ExAgent.preview_request/2..3` + `KinoExAgent.playground/2`):** comparte una función
+     pura extraída de `Run.Loop` para proyectar instrucciones y mensajes sin llamar al modelo ni
+     tocar cuotas/presupuestos; omite `memory_preload` y `before_model_request` informándolos en
+     `skipped_hooks`. `kino_exagent` 0.2.0 añade el playground lado a lado con exportación de
+     `Eval.Case` y grabación opcional vía `ExAgent.Fixture` (sin `Eval.Capture`, que exige C7).
+  5. **Marcos duraderos y `Catalog`:** `output_repair: :lenient` y `output_schema_format: :compact`
+     se rechazan en Frame 3 (raíz, delegado, handoff), Frame 10, Frame 11, `ExAgent.Catalog` y
+     `mix exagent.catalog.lock` (`Capabilities` con `frames: []`) para no introducir un formato de
+     journal nuevo en 3.1 ni romper rollbacks a 3.0. U5 (plantillas comprobadas al compilar) queda
+     solo como nota de diseño en `docs/development/specs/F6-structured-output.md` (no priorizada
+     en 3.2 porque el pattern matching sobre structs de Elixir ya cubre el caso principal).
+- **Alternativas:** admitir claves sin comillas en v1 (descartado sin evidencia real en corpus;
+  cortado en origen exigiendo comillas dobles en `:compact`); devolver errores JSV del objeto
+  reparado léxicamente (descartado por romper monotonía y emitir rutas inexistentes en la salida del
+  modelo; su coste de reintentos extra queda documentado); usar solo Telemetry sin campo en `Result`
+  (descartado por concurrencia global de handlers en Livebook); usar `Eval.Capture` en Kino
+  (inviable por exigir C7).
+- **Impacto y migración:** 100 % aditivo; sin opciones nuevas los bytes, huellas, eventos, errores,
+  cassettes y goldens de 3.0.0 permanecen idénticos. El diff de `priv/api-stability.exs` solo
+  contiene altas candidatas. En hosts con ejecuciones duraderas, añadir o editar
+  `exagent_field_descriptions/0` modifica el JSON Schema y por tanto la huella duradera y
+  `mix exagent.catalog.lock` (también en modo `:tool`). `kino_exagent` 0.2.0 deberá publicarse
+  después de `exagent` 3.1.0 con requisito `~> 3.1`.
+- **Evidencia:** corpus sintético de 74 casos (`:prompted` 11→50 aceptadas, `:native` 7→50,
+  24/24 prohibidos con error estricto idéntico); reducción `:compact` en 3 esquemas benchmark
+  (`Small` 267→120 B, `InvoiceDraft` 1.174→600 B, `NestedOrder` 1.379→682 B); 9/9 capturas HTTP
+  loopback con `"description"` preservada en OpenAI Responses/Chat, Anthropic Messages y Gemini;
+  propiedades StreamData de monotonía, round-trip, no invención, idempotencia y totalidad; pruebas
+  de admisión duradera en ETS y PostgreSQL 17.4 privado (437/437); 9/9 tests de `kino_exagent` y
+  `bin/check-livebook`; `EXAGENT_OFFLINE=1 bin/check --partitions 9` (19/19 etapas, 4.500
+  pruebas/propiedades offline, 0 avisos Dialyzer sin filtrar); y revisión final independiente de
+  Claude Opus 5.5 `high` (`.exagent-local/coordination/REVIEW-f6-final-opus55.md`: **APTO PARA
+  INTEGRAR**, 0 P1, 2 P2 y 8 P3; P2-1 y los P3-1/P3-4/P3-8 se cerraron tras la revisión sin
+  segunda ronda independiente).
 
 ### 2026-11-28 — Primer recorrido y diagnóstico de modelos (ola 45)
 

@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.2.0 (unreleased)
+
+- Add candidate `KinoExAgent.playground/2` for comparing request projections,
+  inspecting raw and validated outputs, and exporting evaluation cases with an
+  optional cassette recording.
+- Compare JSON Schema and compact previews for prompted unions and schemas
+  built with `ExAgent.OutputSchema.Builder`. Show the selected output branch
+  and the status and message of each output check.
+- The Hex release requires `exagent ~> 3.1`.
+
 ## 0.1.0
 
 - Render results, model responses and content-free events with Kino.

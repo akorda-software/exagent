@@ -1,12 +1,18 @@
 defmodule ExAgent.Result do
   @moduledoc stability: :stable
+  @moduledoc candidate_fields: [:output_checks, :output_repair]
   @moduledoc """
   Terminal result of an agent run. On success, `output_mode` records how the
   result was finalized. The modes are `:text`, `:tool`, `:native` and
-  `:prompted`. A tool output identifies its selected branch in `output_name`.
+  `:prompted`. A tool output or prompted union identifies its selected branch
+  in `output_name`.
   With `ExAgent.Plan`, `plan` contains the current run's checklist. The live
   model can contain credentials. A handoff sets `handoff_target` to the last
   destination ID and keeps the originating model in `model` for the next turn.
+  The candidate `output_repair` field records the repair kinds and version
+  when the accepted output required repair.
+  The candidate `output_checks` field holds named verdicts for the live
+  accepted output. It is `nil` without checks and in restored results.
 
   `usage_status` describes the available usage measurements. `:complete`
   covers the full input and output token counts with no partial dimensions.
@@ -37,6 +43,8 @@ defmodule ExAgent.Result do
                 :historical_uncertainty,
                 :cost_cents,
                 :retention,
+                output_checks: nil,
+                output_repair: nil,
                 run_step: 0,
                 request_count: 0,
                 tool_calls: 0,
@@ -52,6 +60,12 @@ defmodule ExAgent.Result do
           output: term(),
           output_mode: output_mode() | nil,
           output_name: String.t() | nil,
+          output_checks:
+            %{
+              optional(atom()) => %{status: :passed | :failed | :error, message: String.t() | nil}
+            }
+            | nil,
+          output_repair: %{kinds: [atom()], repair_version: pos_integer()} | nil,
           plan: [map()] | nil,
           handoff_target: String.t() | nil,
           messages: [ExAgent.Message.t()],

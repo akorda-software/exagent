@@ -4,6 +4,7 @@ defmodule ExAgent.ModelRequestParameters do
                :attempt_observation,
                :dispatch_scope,
                :fixture,
+               :output_policy,
                :rate_admission,
                :stream_guard
              ]
@@ -29,6 +30,7 @@ defmodule ExAgent.ModelRequestParameters do
             output_mode: :text,
             allow_text_output: true,
             output_object: nil,
+            output_policy: nil,
             idempotency_key: nil,
             instructions: [],
             fixture: nil,

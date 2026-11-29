@@ -8,7 +8,7 @@ defmodule ExAgent.Run do
   alias ExAgent.Message.{Part, Request, Response}
   alias ExAgent.Retention
   alias __MODULE__
-  alias ExAgent.Run.{Result, ToolExecution}
+  alias ExAgent.Run.{Loop, Result, ToolExecution}
   alias ExAgent.Tool.Identity
 
   defstruct agent: nil,
@@ -111,28 +111,13 @@ defmodule ExAgent.Run do
   def init_state(agent, prompt, opts) do
     history = Keyword.get(opts, :message_history, [])
 
-    settings =
-      ModelSettings.merge(
-        ModelSettings.new(agent.model_settings),
-        ModelSettings.new(Keyword.get(opts, :model_settings, []))
-      )
-
-    # On the first turn of a conversation we prepend the agent's system
-    # instructions into the canonical history (so they survive serialization and
-    # are seen by every subsequent run). When *continuing* an existing
-    # conversation (non-empty history that already carries the instructions),
-    # we only append the new user prompt — no duplicated system messages.
-    prepend_instructions? = history == [] and Keyword.get(opts, :prepend_instructions, true)
+    settings = request_settings(agent, opts)
 
     input = opts[:job_notice] || %Part.User{content: prompt, timestamp: DateTime.utc_now()}
-
-    static = ExAgent.Run.Config.static_instructions(agent.instructions)
-    first_parts = if prepend_instructions?, do: static ++ [input], else: [input]
-
     run_id = Keyword.get(opts, :run_id) || new_id("run")
 
     first_request = %Request{
-      parts: first_parts,
+      parts: [input],
       run_id: run_id,
       timestamp: DateTime.utc_now()
     }
@@ -140,7 +125,13 @@ defmodule ExAgent.Run do
     %Run{
       agent: agent,
       model: agent.model,
-      messages: history ++ [first_request],
+      messages:
+        Loop.seed_messages(
+          agent,
+          history,
+          first_request,
+          Keyword.get(opts, :prepend_instructions, true)
+        ),
       first_new_message_index: length(history),
       deps: Keyword.get(opts, :deps),
       settings: settings,
@@ -171,6 +162,13 @@ defmodule ExAgent.Run do
       tool_call_deltas: Keyword.get(opts, :tool_call_deltas, false),
       child_events: Keyword.get(opts, :child_events, :none)
     }
+  end
+
+  def request_settings(agent, opts) do
+    ModelSettings.merge(
+      ModelSettings.new(agent.model_settings),
+      ModelSettings.new(Keyword.get(opts, :model_settings, []))
+    )
   end
 
   def retention_input(state) do
@@ -506,26 +504,48 @@ defmodule ExAgent.Run do
     end
   end
 
-  def succeed(output, mode, state) do
+  def succeed(output, completion, state) do
     case Retention.check(output, state.max_payload_bytes, :output) do
       {:error, reason} -> fail(state, reason)
-      :ok -> retained_success(output, mode, state)
+      :ok -> retained_success(output, completion, state)
     end
   end
 
-  defp retained_success(output, mode, state) do
+  defp retained_success(output, completion, state) do
     state = Result.refresh_scope(state)
 
     case ExAgent.Continuation.Writer.finish(state.continuation, state, output) do
-      :ok -> confirmed_success(output, mode, state)
+      :ok -> confirmed_success(output, completion, state)
       {:error, reason} -> fail(state, reason)
     end
   end
 
-  defp confirmed_success(output, mode, state) do
-    result = %{Result.result(output, state, :succeeded) | output_mode: mode}
+  defp confirmed_success(output, {mode, repair, checks}, state) do
+    result = %{
+      Result.result(output, state, :succeeded)
+      | output_mode: mode,
+        output_repair: repair,
+        output_checks: checks
+    }
+
+    report_output_checks(state, mode, checks)
     Result.notify_progress(state, result)
     {:ok, result}
+  end
+
+  defp report_output_checks(_state, _mode, nil), do: :ok
+
+  defp report_output_checks(state, mode, checks) do
+    counts = Enum.frequencies_by(checks, fn {_name, verdict} -> verdict.status end)
+    measures = Map.merge(%{total: map_size(checks), passed: 0, failed: 0, error: 0}, counts)
+
+    ExAgent.Telemetry.execute([:output, :checks], measures, %{
+      agent: state.agent.name,
+      run_id: state.run_id,
+      root_run_id: state.root_run_id,
+      attempt_id: state.attempt_id,
+      mode: mode
+    })
   end
 
   def new_id(prefix),

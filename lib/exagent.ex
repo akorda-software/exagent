@@ -2,7 +2,16 @@ defmodule ExAgent do
   @external_resource "README.md"
 
   @moduledoc stability: :stable
-  @moduledoc candidate_fields: [:context_overflow, :handoffs, :observability, :spend_budget]
+  @moduledoc candidate_fields: [
+               :context_overflow,
+               :handoffs,
+               :observability,
+               :output_checks,
+               :output_repair,
+               :output_schema_format,
+               :output_stream,
+               :spend_budget
+             ]
   @moduledoc "README.md"
              |> File.read!()
              |> String.split("<!-- MDOC -->")
@@ -13,12 +22,15 @@ defmodule ExAgent do
   alias ExAgent.Message.Part
   alias ExAgent.ExecutionScope
   alias ExAgent.Observability.OpenTelemetry, as: Observability
-  alias ExAgent.Run.{Composition, Config, Lifecycle, Restore}
+  alias ExAgent.Run.{Composition, Config, Lifecycle, RequestPreview, Restore}
 
   defstruct model: nil,
             instructions: [],
             output: :text,
             output_mode: :tool,
+            output_repair: :none,
+            output_schema_format: :json_schema,
+            output_stream: nil,
             tools: [],
             handoffs: [],
             model_settings: %ModelSettings{},
@@ -35,6 +47,7 @@ defmodule ExAgent do
             context_overflow: nil,
             capabilities: [],
             output_validators: [],
+            output_checks: [],
             name: nil,
             observability: nil
 
@@ -54,6 +67,9 @@ defmodule ExAgent do
           instructions: [Part.System.t() | instruction()],
           output: output_type(),
           output_mode: :tool | :native | :prompted,
+          output_repair: :none | :lenient,
+          output_schema_format: :json_schema | :compact,
+          output_stream: keyword() | nil,
           tools: [Tool.t()],
           handoffs: [ExAgent.Handoff.t()],
           model_settings: ModelSettings.t(),
@@ -70,20 +86,35 @@ defmodule ExAgent do
           context_overflow: {module(), keyword()} | nil,
           capabilities: [module() | struct()],
           output_validators: [output_validator()],
+          output_checks: [
+            {atom(),
+             (term(), RunContext.t() -> :ok | {:fail, String.t()})
+             | {:pure, (term() -> :ok | {:fail, String.t()})}}
+          ],
           name: String.t() | nil,
           observability: Observability.t() | nil
         }
 
   @type result :: ExAgent.Result.t()
 
-  @agent_options ~w(model instructions output output_mode tools model_settings
+  @agent_options ~w(model instructions output output_mode output_repair output_schema_format output_stream tools model_settings
                     output_retries tool_timeout max_concurrent_tools max_steps on_max_steps max_payload_bytes
-                    max_history_bytes usage_limits capabilities output_validators name
+                    max_history_bytes usage_limits capabilities output_validators output_checks name
                     observability skills rate_limiter spend_budget context_overflow handoffs)a
   @agent_required [:model]
   @resume_required [:continuation]
-  @agent_candidate_options [:context_overflow, :handoffs, :observability, :spend_budget]
+  @agent_candidate_options [
+    :context_overflow,
+    :handoffs,
+    :observability,
+    :output_checks,
+    :output_repair,
+    :output_schema_format,
+    :output_stream,
+    :spend_budget
+  ]
   @run_candidate_options [:observability, :on_input, :on_steering, :usage_limits]
+  @preview_options [:deps, :message_history, :model_settings]
   # -------------------------------------------------------------------------
   # Construction
   # -------------------------------------------------------------------------
@@ -104,11 +135,25 @@ defmodule ExAgent do
   Ecto modules require the optional Ecto dependency when compiling ExAgent.
   Structured output defaults to `output_mode: :tool`. Explicit `:native` sends a
   separate JSON Schema to a model declaring native support. Explicit `:prompted`
-  includes the schema in a request instruction. The model answers in text, and
-  that text (or one Markdown fence around it) must contain just the JSON object.
-  Both modes apply JSV locally and Ecto modules also apply their changeset. The instruction
-  enters only the request, never the history. `:native` and `:prompted` take a
-  single object JSON Schema or Ecto schema module.
+  includes the schema in a request instruction. By default the answer must
+  contain just the JSON object. Prompted output also accepts one enclosing
+  Markdown fence. With the candidate `output_repair: :lenient` option, either
+  mode can repair a completed answer before applying JSV and the Ecto changeset.
+  Prompted output also accepts the candidate `output_schema_format: :compact`
+  option to render a compact schema in the instruction, which is sent with
+  the request only. Prompted output can also offer a list of two or more
+  structured branches. The model selects one with a single outer key named
+  after the branch. These options are available in volatile and Frame 3 runs.
+  Native output takes a single object JSON Schema or Ecto schema module.
+
+  The candidate `:output_stream` option configures structured output previews.
+  `:stream_text_fields` lists top-level string or nullable string fields to
+  publish while their values arrive. These fields must lack `enum`, `const`,
+  `pattern`, `format` and `minLength`. `:not_null` holds previews until its
+  fields have complete, non-null values. Each name must be offered in at least
+  one branch, and the options apply to the fields offered by the selected
+  branch. With `:lenient` prompted output, previews also recognize JSON after
+  leading prose or a Markdown fence and skip comments inside the object.
 
   Valid tool schemas are prepared once on the reusable definition. Invalid
   schemas still fail as operational `RunError`s when running the agent; each
@@ -192,6 +237,15 @@ defmodule ExAgent do
   `{:error, reason}` certifies a veto of the confirmed output-tool response.
   Version the validator chain with the branch's `:output_ref`.
 
+  The candidate `:output_checks` option takes a list of named checks, each
+  `{name, fn output, ctx -> ... end}` or `{name, {:pure, fn output -> ... end}}`,
+  with distinct atom names. Checks see the final output after guardrails and
+  any output function. Return `:ok` or `{:fail, message}`. Other returns and
+  exceptions are recorded as errors. These verdicts are available on the live
+  result and do not change output acceptance. A deadline or cancellation
+  during a check still stops the run. Frame 3 can run checks again when
+  resuming an unfinished output.
+
   `:on_max_steps` chooses what the last allowed step does. `:error` (default)
   allows ordinary tool calls on the last step. `:final` asks for an answer in
   step `max_steps`: function tools stay declared but cannot be called, and a
@@ -219,6 +273,10 @@ defmodule ExAgent do
       instructions: Config.instructions(Keyword.get(opts, :instructions)),
       output: Keyword.get(opts, :output, defaults.output),
       output_mode: Keyword.get(opts, :output_mode, defaults.output_mode),
+      output_repair: Keyword.get(opts, :output_repair, defaults.output_repair),
+      output_schema_format:
+        Keyword.get(opts, :output_schema_format, defaults.output_schema_format),
+      output_stream: Keyword.get(opts, :output_stream, defaults.output_stream),
       tools: ExAgent.Run.Capabilities.inventory!(Keyword.get(opts, :tools, []), capabilities),
       handoffs: Keyword.get(opts, :handoffs, []),
       model_settings:
@@ -239,6 +297,7 @@ defmodule ExAgent do
       context_overflow: opts[:context_overflow],
       capabilities: capabilities,
       output_validators: Keyword.get(opts, :output_validators, []),
+      output_checks: Keyword.get(opts, :output_checks, defaults.output_checks),
       name: Keyword.get(opts, :name),
       observability: Keyword.get(opts, :observability)
     }
@@ -390,6 +449,36 @@ defmodule ExAgent do
   def run(agent, prompt, opts \\ []) do
     opts = opts |> run_options!() |> ExAgent.Fixture.inherit()
     Lifecycle.run(Config.definition!(agent), prompt, opts)
+  end
+
+  @doc stability: :candidate, validated_options: {@preview_options, []}
+  @doc """
+  Build the first model request's ExAgent projection without dispatching a run.
+
+  The preview includes the effective System parts, messages and structured
+  output declaration. The `tools` field lists the visible function tool
+  definitions from `ExAgent.Tool.definition/1`. Structured output tools appear
+  in `output.tools`. `projection_bytes` counts the JSON projection of messages,
+  advertised tools and any native schema. `estimated_tokens` uses ExAgent's
+  byte-based estimator. Both describe the ExAgent projection before provider
+  encoding.
+
+  Pass `:deps` for dynamic instructions, `:message_history` for prior
+  messages, and `:model_settings` for per-request settings overrides.
+  Agent instruction functions and capability `instructions/2` callbacks are
+  host code and are assumed pure. `skipped_hooks` lists capability modules
+  whose memory preload or `before_model_request/3` is skipped. The preview
+  has no run IDs or timestamps on the new request. Request previews describe
+  the input to the model. The stream's `:output_partial` describes drafts
+  derived from the model's answer.
+
+  Invalid configuration raises `ArgumentError`. Instruction failures return
+  the same `{:capability_failed, module, :instructions, reason}` as a run.
+  """
+  @spec preview_request(t(), prompt(), keyword()) :: {:ok, map()} | {:error, term()}
+  def preview_request(agent, prompt, opts \\ []) do
+    opts = ExAgent.Options.validate!(opts, "ExAgent.preview_request", @preview_options, [])
+    RequestPreview.build(Config.definition!(agent), prompt, opts)
   end
 
   @doc false
