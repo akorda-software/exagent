@@ -20,7 +20,7 @@ defmodule ExAgent.DurableJobsRecoveryTest do
 
       peer = start_peer()
       assert :ok = call(peer, :code, :add_paths, [:code.get_path()])
-      assert :ok = call(peer, Cluster, :start_owner, [TestRepo.config()[:port]])
+      assert :ok = call(peer, Cluster, :start_owner, [TestRepo.config()])
 
       wave = Base.url_encode64(:crypto.strong_rand_bytes(12))
 

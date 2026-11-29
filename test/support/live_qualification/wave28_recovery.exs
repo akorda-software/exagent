@@ -35,7 +35,7 @@ defmodule G3.Wave28.Recovery do
 
     peer = start_peer()
     assert :ok = :peer.call(peer, :code, :add_paths, [:code.get_path()])
-    assert :ok = :peer.call(peer, Cluster, :start_owner, [TestRepo.config()[:port]])
+    assert :ok = :peer.call(peer, Cluster, :start_owner, [TestRepo.config()])
 
     for file <- ~w(source.exs wave28.exs wave28_recovery.exs) do
       :peer.call(peer, Code, :require_file, [Path.join(__DIR__, file)])

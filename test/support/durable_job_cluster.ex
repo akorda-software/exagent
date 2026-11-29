@@ -55,7 +55,7 @@ defmodule ExAgent.Test.DurableJobCluster do
     ]
   end
 
-  def start_owner(port) do
+  def start_owner(repo_config) do
     :persistent_term.put({__MODULE__, :role}, :owner)
     Application.put_env(:req_llm, :load_dotenv, false)
     {:ok, _} = Application.ensure_all_started(:exagent)
@@ -63,13 +63,7 @@ defmodule ExAgent.Test.DurableJobCluster do
     {:ok, _} = Application.ensure_all_started(:postgrex)
     {:ok, _} = Application.ensure_all_started(:oban)
 
-    Application.put_env(:exagent, TestRepo,
-      hostname: "127.0.0.1",
-      port: port,
-      database: "exagent_test",
-      username: "postgres",
-      pool_size: 10
-    )
+    Application.put_env(:exagent, TestRepo, repo_config)
 
     {:ok, repo} = TestRepo.start_link()
     Process.unlink(repo)
