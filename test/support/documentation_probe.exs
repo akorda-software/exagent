@@ -288,6 +288,138 @@ defmodule DocumentationProbe do
     assert tool.call.(args) == "A-17"
   end
 
+  test "all 11 coding-agent skills execute their canonical complete snippets offline" do
+    skills =
+      @root
+      |> Path.join("usage-rules/skills/*/SKILL.md")
+      |> Path.wildcard()
+      |> Enum.sort()
+
+    assert length(skills) == 11
+
+    for file <- skills do
+      rel = Path.relative_to(file, @root)
+      snippet = block(rel, "## Canonical complete snippet")
+      {_value, _bindings, diagnostics} = evaluate(snippet)
+      clean!(diagnostics)
+    end
+  end
+
+  test "mental model guide Stage 1 and Stage 3 approval resume execute cleanly" do
+    defs = block("docs/guides/mental-model.md", "### Define your tools and typed output once")
+    {_, _, diagnostics} = evaluate(defs)
+    clean!(diagnostics)
+
+    alias ExAgent.Store
+
+    {:ok, _} = Store.ETS.start_link(name: MentalModelProbeStore)
+
+    on_exit(fn ->
+      if pid = Process.whereis(MentalModelProbeStore), do: GenServer.stop(pid)
+    end)
+
+    store = Store.scoped({Store.ETS, MentalModelProbeStore}, "mental-model-probe")
+
+    codec = %{
+      dump: fn %TestModel{index: idx} -> {:ok, %{"index" => idx}} end,
+      load: fn %TestModel{} = model, %{"index" => idx} -> {:ok, %{model | index: idx}} end
+    }
+
+    continuation_config = %{
+      store: store,
+      id: "order-1042",
+      durability: :ephemeral,
+      expires_at: nil,
+      lease_ms: 30_000,
+      definition: %{"id" => "refund", "version" => "1"},
+      policy: %{"id" => "refund", "version" => "1"},
+      model_ref: %{"id" => "test", "version" => "1"},
+      model_codec: codec
+    }
+
+    stage1_model = %TestModel{
+      script: [
+        {:tool_calls, [call("lookup_order", %{"order_id" => "1042"})]},
+        {:tool_calls,
+         [
+           call("final_result", %{
+             "order_id" => "1042",
+             "action" => "escalated",
+             "summary" => "Checked"
+           })
+         ]}
+      ]
+    }
+
+    billing_tools = Module.concat(MyApp, BillingTools)
+    refund_summary = Module.concat(MyApp, RefundSummary)
+
+    refund_agent =
+      ExAgent.new(
+        name: "refund_assistant",
+        model: stage1_model,
+        instructions: "Verify before refunding.",
+        tools: apply(billing_tools, :tools, []),
+        output: refund_summary,
+        usage_limits: %ExAgent.UsageLimits{request_limit: 5, tool_calls_limit: 4}
+      )
+
+    stage1 =
+      block(
+        "docs/guides/mental-model.md",
+        "### Stage 1: Stateless one-shot run (scripts & Oban workers)"
+      )
+
+    {_, stage1_bindings, diagnostics} = evaluate(stage1, refund_agent: refund_agent)
+    assert Keyword.fetch!(stage1_bindings, :action) == "escalated"
+    clean!(diagnostics)
+
+    stage3_model = %TestModel{
+      script: [
+        {:tool_calls, [call("issue_refund", %{"order_id" => "1042", "amount_cents" => 4_500})]},
+        {:tool_calls,
+         [
+           call("final_result", %{
+             "order_id" => "1042",
+             "action" => "refunded",
+             "summary" => "Refunded"
+           })
+         ]}
+      ]
+    }
+
+    stage3 =
+      block(
+        "docs/guides/mental-model.md",
+        "### Stage 3: Crash-safe human approval (PostgreSQL durability)"
+      )
+      |> replace!("&MyApp.Approvals.authorize/3", "fn actor, _op, _target -> {:ok, actor} end")
+
+    {{:ok, %{status: :succeeded, output: output}}, _, diagnostics} =
+      evaluate(stage3,
+        refund_agent: %{refund_agent | model: stage3_model},
+        continuation_config: continuation_config,
+        store: store,
+        current_manager: "manager-1"
+      )
+
+    assert output.action == "refunded"
+    clean!(diagnostics)
+  end
+
+  test "coordination Flow manifest example and testing streaming-failure example run cleanly" do
+    {["doc-17", "doc-03"], _, diagnostics} =
+      evaluate(block("docs/guides/coordination.md", "### Run a Flow over a manifest"))
+
+    if pid = Process.whereis(DocumentReviewStore), do: GenServer.stop(pid)
+    clean!(diagnostics)
+
+    {%{output: nil, usage_status: :unknown}, _, diagnostics} =
+      evaluate(block("docs/guides/testing.md", "## Script a streaming failure"))
+
+    clean!(diagnostics)
+  end
+
   test "task-guide tool and output examples execute the actual derived schemas" do
     {[_tool], _, diagnostics} =
       evaluate(block("docs/guides/tools-and-output.md", "## Define a tool"))

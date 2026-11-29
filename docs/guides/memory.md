@@ -186,9 +186,9 @@ nothing is silently overwritten.
 
 ## Give a run a plan and a workspace
 
-For multi-step tasks, combine `ExAgent.Plan.capability/1` (a structured
-`write_todos` checklist projected into `result.plan`) with
-`ExAgent.Workspace.capability/1` (mounted virtual or real text files):
+For multi-step tasks, combine the candidate `ExAgent.Plan.capability/1` (a
+structured `write_todos` checklist projected into `result.plan`) with the
+candidate `ExAgent.Workspace.capability/1` (mounted virtual or real text files):
 
 ```elixir
 alias ExAgent.{Plan, Workspace}

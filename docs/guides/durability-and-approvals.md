@@ -10,10 +10,12 @@ duplicate charges if the system blindly retries.
 
 - **Crash-safe checkpoints (`store:`):** Persist `ExAgent.Server` history and
   atomic continuation journals in ETS (dev/tests) or PostgreSQL (production).
-- **Pause before side effects (`ExAgent.Continuation`):** Any tool marked
-  `requires_approval: true`, matched by `:ask` in `ExAgent.Permissions`, or
-  returning `{:defer, payload}` pauses cleanly *before* executing and writes an
-  atomic compare-and-swap (CAS) checkpoint.
+- **Pause for approvals and external deferrals (`ExAgent.Continuation`):**
+  Approvals (`requires_approval: true` or `:ask` in `ExAgent.Permissions`)
+  pause cleanly *before* the tool runs and write an atomic compare-and-swap
+  (CAS) checkpoint. Deferred tools (`requires_deferral: true`) hand work off to
+  an external queue and return `{:defer, meta}`, pausing until the external
+  result is supplied (volatile runs reject them before any effect intent).
 - **Zero blind replays:** If a process dies while an external effect is
   in-flight, ExAgent marks the outcome `:uncertain` and waits for explicit host
   reconciliation rather than guessing or repeating an unconfirmed mutation.
@@ -70,15 +72,15 @@ for %{agent_id: id} <- Enum.take(headers, 1), do: Store.load_agent_snapshot(stor
 When a tool declares `requires_approval: true` (or matches an `:ask` rule in
 [Permissions](tools-and-output.md#match-permissions-against-tool-arguments)),
 passing a `:continuation` map pauses the run atomically before the tool runs.
-Hours or days later — even after node restarts — an authorized reviewer decides
-and your app resumes execution:
+The example below uses ETS (`durability: :ephemeral`) so you can run it locally
+across process restarts inside one VM; for deploys and node restarts, swap in
+`{ExAgent.Store.Postgres, MyApp.Repo}` with `durability: :durable` after
+applying [unified migration 1](migration.md#upgrade-postgresql-and-roll-out-a-store-format-level):
 
 ```elixir
 alias ExAgent.{Continuation, Store}
 
-config = %{
-  store: Store.scoped({Store.ETS, :approvals}, "workspace-a"),
-  id: "order-42",
+binding = %{
   durability: :ephemeral,
   expires_at: nil,
   lease_ms: 30_000,
@@ -88,6 +90,12 @@ config = %{
   model_codec: codec
 }
 
+config =
+  Map.merge(binding, %{
+    store: Store.scoped({Store.ETS, :approvals}, "workspace-a"),
+    id: "order-42"
+  })
+
 # Pauses *before* the tool executes and records a confirmed checkpoint.
 {:ok, %{status: :paused}} = ExAgent.run(agent, "Refund order 42", continuation: config)
 {:ok, [request]} = Continuation.pending(config.store, "order-42")
@@ -95,29 +103,47 @@ config = %{
 # Return {:ok, actor_id} to authorize; any other value or raise returns :unauthorized.
 authorize = fn actor, _operation, _target -> {:ok, actor} end
 
-{:ok, %{status: :approved, continuation: ref}} =
+{:ok, %{status: :approved, continuation: ready_ref}} =
   Continuation.decide(config.store, request, :approve,
     actor: "reviewer-1",
     authorize: authorize
   )
 
 {:ok, %{status: :succeeded, output: output}} =
-  ExAgent.resume(agent, ref, continuation: config)
+  ExAgent.resume(agent, ready_ref, continuation: config)
 ```
 
-Reviewers can `:approve`, `{:approve, args: edited_args}` (when editing is
-permitted and validated against the tool schema), `:deny` or `{:deny, reason}`.
-The run resumes using your *live* agent, tools and credentials — secrets are
-never stored in the database.
+Reviewers can supply `:approve`, `{:approve, args: map}` (when editing is
+permitted, passing `tool:` or `catalog:` so arguments re-validate against the
+schema and permissions), `:deny`, `{:deny, message: text}`, or `:cancel`.
+`ready_ref` is `nil` while other approvals on the same run remain open — always
+resume with the new non-nil reference returned once the run becomes ready,
+never the replaced pause reference. The run resumes using your *live* agent,
+tools and credentials — secrets are never stored in the database.
 
 ### Configure an agent continuation
 
-In production, set `durability: :durable` with a scoped PostgreSQL Store
-(`Store.scoped({Store.Postgres, MyApp.Repo}, namespace)`), a realistic
+In production, set `durability: :durable` with a PostgreSQL Store, a realistic
 `lease_ms:` (e.g., `30_000`–`120_000`), and explicit versioned `definition:`,
 `policy:` and `model_ref:` maps so resume verifies the saved run still matches
-your deployed code. Attach the same `:continuation` config to `ExAgent.Server`
-for persistent multi-turn approval chats.
+your deployed code.
+
+When wiring continuations into `ExAgent.Server`, pass `store:`, `namespace:`
+and `agent_id:` as **top-level Server options** (Server reserves `:store` and
+`:id` and rejects them inside `:continuation`), passing only the shared
+`binding` map under `continuation:`:
+
+```elixir
+{ExAgent.Server,
+ agent: agent,
+ store: {ExAgent.Store.Postgres, MyApp.Repo},
+ namespace: "workspace-a",
+ agent_id: "order-42",
+ continuation: Map.put(binding, :durability, :durable)}
+```
+
+See [Framework integrations](recipes/framework-integrations.md) for a full
+Phoenix + Oban + PostgreSQL setup.
 
 ### Automate a persisted approval
 
@@ -139,9 +165,10 @@ end
 
 ### Defer a tool call
 
-When a tool triggers external asynchronous work (`requires_deferral: true`
-returning `{:defer, payload}`), the continuation pauses until your webhook or
-Oban worker supplies the confirmed result:
+When a tool hands work off to an external asynchronous system (declaring
+`requires_deferral: true` and returning `{:defer, meta}` after submission), the
+continuation pauses until your webhook or Oban worker supplies the confirmed
+result:
 
 ```elixir
 ExAgent.Continuation.supply_result(store, call, {:succeeded, %{"url" => url}},

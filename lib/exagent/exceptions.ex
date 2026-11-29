@@ -99,8 +99,11 @@ defmodule ExAgent.RunPaused do
 
   A pause is not a failure: `ExAgent.run/3` returns it as
   `{:ok, %{status: :paused}}`. `run!/3` promises the output and there is none
-  yet, so it raises this exception. `result` is that paused result; resume it
-  with `ExAgent.resume/3` and `result.continuation`.
+  yet, so it raises this exception. `result` is that paused result carrying
+  `result.continuation`. Record each pending approval or deferred result with
+  `ExAgent.Continuation.decide/4` or `ExAgent.Continuation.supply_result/4`,
+  then resume with `ExAgent.resume/3` using the **new** ready reference
+  returned in that reply (not the replaced pause reference).
   """
   @enforce_keys [:result]
   defexception [:result]

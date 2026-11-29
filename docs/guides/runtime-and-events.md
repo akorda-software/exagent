@@ -180,6 +180,78 @@ for display-ready items (including active assistant drafts, tool progress,
 with `ExAgent.Chat` (`SSE`, `AISDK`, `AGUI`) for standard HTTP/frontend
 streaming protocols.
 
+### Wire a Phoenix LiveView by hand
+
+Prefer wiring an existing Phoenix LiveView directly instead of using
+`mix exagent.gen.live`? Here is the complete demand-paced LiveView loop using
+`ExAgent.Conversations`, `ExAgent.Chat`, `ExAgent.Chat.Reader`, and durable
+PostgreSQL approvals — note that `Chat.Reader.notice/3` reads and reduces the
+batch while your LiveView explicitly acknowledges `chat.cursor` with
+`Server.ack_events/4`:
+
+```elixir
+defmodule MyAppWeb.SupportChatLive do
+  use MyAppWeb, :live_view
+  alias ExAgent.{Chat, Chat.Reader, Conversations, Server}
+
+  @impl true
+  def mount(%{"id" => conversation_id}, _session, socket) do
+    namespace = "user/#{socket.assigns.current_user.id}"
+    chat = Chat.new(namespace, conversation_id)
+
+    if connected?(socket) do
+      {:ok, server} = Conversations.ensure(MyApp.Chats, {namespace, conversation_id})
+      Process.monitor(server)
+      :ok = Server.attach(server, self(), delivery: :demand)
+      {:ok, chat, _rows} = Reader.history(server, chat, :latest)
+      {:ok, pending} = Server.pending(server)
+      {:ok, assign(socket, server: server, chat: chat, pending: pending)}
+    else
+      {:ok, assign(socket, server: nil, chat: chat, pending: [])}
+    end
+  end
+
+  @impl true
+  def handle_event("send", %{"prompt" => prompt}, %{assigns: %{server: server}} = socket) do
+    key = Server.new_admission_key()
+    {:ok, _receipt} = Server.send_message(server, prompt, idempotency_key: key, stream_text: true)
+    {:noreply, socket}
+  end
+
+  @impl true
+  def handle_event("approve", %{"call_id" => call_id}, socket) do
+    request = Enum.find(socket.assigns.pending, &(&1.call_id == call_id))
+
+    with {:ok, %{continuation: ready_ref}} <-
+           Server.decide(socket.assigns.server, request, :approve,
+             actor: socket.assigns.current_user,
+             authorize: &MyApp.Approvals.authorize/3
+           ),
+         false <- is_nil(ready_ref) do
+      # Resume in a supervised task or Oban worker using the NEW ready_ref:
+      Task.Supervisor.start_child(MyApp.TaskSup, fn ->
+        Server.resume(socket.assigns.server, ready_ref, stream_text: true)
+      end)
+    end
+
+    {:noreply, socket}
+  end
+
+  @impl true
+  def handle_info({:exagent_events_ready, server, notice}, %{assigns: %{server: server}} = socket) do
+    case Reader.notice(server, socket.assigns.chat, notice) do
+      {:ok, chat, _rows_or_nil, _events} ->
+        :ok = Server.ack_events(server, notice, chat.cursor)
+        {:ok, pending} = Server.pending(server)
+        {:noreply, assign(socket, chat: chat, pending: pending)}
+
+      {:error, _reason} ->
+        {:noreply, socket}
+    end
+  end
+end
+```
+
 ## Stream a one-shot run
 
 Need streaming tokens without a persistent conversation process (for a CLI tool
@@ -236,20 +308,38 @@ For `CodeMode` chains, see [Follow the step receipts](tools-and-output.md#follow
 
 ## Correct a live run
 
-Users often realize mid-generation that they forgot a constraint ("Wait — only
-check orders from this week!"). Call `ExAgent.Server.steer/3` to inject a
-correction into an active run between steps — or use the `:on_steering`
-candidate callback on `ExAgent.run/3` — without losing work already completed.
+ExAgent distinguishes between **correcting an active run mid-flight** and
+**queuing a priority follow-up turn**:
+
+- **`ExAgent.Server.steer_run/3`** *(candidate, volatile runs only)* injects a
+  correction into the currently executing run at its next step boundary without
+  starting a second turn (`{:unsupported, :continuation_steering}` on persisted
+  C7 runs). For direct one-shot runs, use `:on_steering` *(candidate)* with
+  `ExAgent.Steering.correct/2`.
+- **`ExAgent.Server.steer/3`** queues a *separate, high-priority turn* at the
+  front of the Server queue (returning its own admission receipt).
 
 ## Fork and regenerate conversations
 
-Let users explore alternate branches or retry a turn cleanly:
+Let users explore alternate branches or retry a turn cleanly without mutating
+confirmed source history:
 
-- `ExAgent.Conversations.fork/3` branches a conversation at a chosen turn into
-  a new `agent_id` while preserving history lineage (and cooperating with
+- **`ExAgent.Conversations.fork/3`** branches a conversation at a chosen
+  settled `root_run_id` into a new `agent_id` while preserving history lineage
+  (and cooperating with
   [subject erasure](durability-and-approvals.md#erase-a-conversation-and-its-branches)).
-- `ExAgent.Server.regenerate/2` replays the latest turn from its saved prompt
-  after clearing the previous attempt.
+- **`ExAgent.Server.regenerate/2`** forks before the selected settled turn into
+  a mandatory `destination: {manager, new_id}` and submits the original (or
+  edited) prompt there with `queue: false`, leaving the source conversation
+  intact:
+
+```elixir
+ExAgent.Server.regenerate(server,
+  destination: {MyApp.Chats, "ticket-1042-retry"},
+  at: run_id,
+  run_options: [stream_text: true]
+)
+```
 
 ## Cancel and checkpoint
 

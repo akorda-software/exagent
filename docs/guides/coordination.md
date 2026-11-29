@@ -256,26 +256,30 @@ an LLM to plan every step, use:
   parallel fan-out/fan-in (with ordered results and `:fail_fast` or `:collect`
   error modes).
 
-See [Coordination recipes](recipes/coordination-recipes.md) for complete
-end-to-end sequences and routers.
+See [Coordination recipes](recipes/coordination-recipes.md) (and the runnable
+`examples/coordination_workflows.exs` in the repository) for sequential
+`Composition` and host-router examples.
 
 ### Budget durable tool batches
 
-Durable workflow leaves share the root's `UsageLimits`, `SpendBudget` and tool
-quotas — size your step limits and parallel concurrency so a wide fan-out never
-starves sibling branches.
+Durable workflow leaves share the root's `UsageLimits`,
+`ExAgent.UsageLimits.Budget` (`spend_budget:` *(candidate)*) and tool quotas —
+size your step limits and parallel concurrency so a wide fan-out never starves
+sibling branches.
 
 ### Run a Flow over a manifest
 
-Use `ExAgent.Coordination.Flow` to run one agent template over a bounded
-manifest of items in parallel with deterministic ordered results and full
-continuation durability:
+Use `kind: :map` *(candidate)* when every item follows the same versioned
+branch template (`max_items` defaults to `32`, error policy defaults to
+`:collect`, empty manifest runs zero branches, and duplicate item IDs fail
+before creating the record):
 
 ```elixir
 alias ExAgent.{Models.Test, Store}
 alias ExAgent.Coordination.Flow
 
 ref = fn id -> %{"id" => id, "version" => "1"} end
+
 {:ok, _} = Store.ETS.start_link(name: DocumentReviewStore)
 
 continuation = %{
@@ -292,9 +296,38 @@ template = %{
   agent: ExAgent.new(model: %Test{label: "reviewed"}),
   definition: ref.("review-agent"),
   policy: ref.("review-policy"),
-  model_ref: ref.("review-model")
+  model_ref: ref.("review-model"),
+  output_ref: ref.("review-output"),
+  model_codec: %{
+    dump: fn _ -> {:ok, %{}} end,
+    load: fn model, %{} -> {:ok, model} end
+  }
 }
+
+flow =
+  Flow.new(
+    id: "review-documents",
+    version: "1",
+    kind: :map,
+    template: template,
+    max_items: 12,
+    max_concurrency: 2
+  )
+
+manifest = [
+  %{id: "doc-17", input: %{title: "Meeting notes", text: "Reserve the room."}},
+  %{id: "doc-03", input: %{title: "Agenda", text: "Review the draft."}}
+]
+
+{:ok, result} = Flow.run(flow, manifest, continuation: continuation)
+["doc-17", "doc-03"] = Enum.map(result.steps, & &1.id)
 ```
+
+For heterogeneous parallel specialists (each with its own versioned agent),
+use `kind: :parallel` with `steps: [legal_step, finance_step]`,
+`max_concurrency: 2` and `on_error: :fail_fast` (or `:collect`), reading
+ordered branch outputs from `result.steps`. Key any shared `:step_options` by
+step/template ID.
 
 ### Recover a workflow after an owner crash
 

@@ -18,9 +18,15 @@ description: >
 
 ## Exact APIs
 
-- `MCP.Client.start_link/1` accepts host-owned stdio `command:` and `args:`, or
-  authorized HTTP configuration. `MCP.Client.tools/1` returns `{:ok, tools}`
-  or `{:error, reason}`. Close with `MCP.Client.close/1`.
+| Client constructor (`MCP.Client.start_link/1`) | Required options | Revision pin location |
+|---|---|---|
+| Stdio | `command:` (plus optional `args:`, `env:`, `cd:`) | Inside `continuation_binding: %{..., protocol_version: "2025-06-18"}` (no top-level `:protocol_version`). |
+| Streamable HTTP (Finch) | `transport: :streamable_http`, `url:`, `finch:` (HTTP/1.1-only pool) | Top-level `protocol_version:` (default probes `2026-07-28`, falls back to legacy). |
+| Streamable HTTP (dynamic auth) | `transport: :streamable_http`, `url:`, `headers_provider:` (Mint; omit `:finch` and `:headers`) | Top-level `protocol_version:`. |
+
+- `MCP.Client.tools/1` returns `{:ok, tools}` or `{:error, reason}`. Close with
+  `MCP.Client.close/1`. Invalid options raise `ArgumentError`; startup
+  failures return `{:error, reason}`.
 - `MCP.Client.call_tool/3` returns `{:ok, text}`, `{:content, parts}`,
   `{:tool_error, message}` or `{:error, reason}`. Imported tools can instead
   yield a validated map when the declared output schema is an object.

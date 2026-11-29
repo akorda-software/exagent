@@ -43,7 +43,7 @@ Before supplying live credentials, you can inspect any model profile and see
 which optional integrations are installed with `mix exagent.doctor`:
 
 ```sh
-mix exagent.doctor --model openai:gpt-4o
+mix exagent.doctor --model openai:gpt-5.5
 mix exagent.doctor --model test --json
 ```
 
@@ -147,8 +147,7 @@ string:
 agent =
   ExAgent.new(
     model: "anthropic:claude-sonnet-5-5",
-    instructions: "Be concise.",
-    tools: tools
+    instructions: "Be concise."
   )
 ```
 

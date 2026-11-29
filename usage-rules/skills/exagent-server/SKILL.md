@@ -25,6 +25,7 @@ description: >
 | `Server.pending/1` | `{:ok, items}` from one revision or `{:error, reason}`. |
 | `Server.decide/4` | `{:ok, reply}` with the new actionable `:continuation` or nil, or `{:error, reason}`. |
 | `Server.resume/3` | `{:ok, result}` or `{:error, reason}`. Use the decision's exact reference. |
+| `ExAgent.Chat.Reader.notice/3` + `Server.ack_events/4` | `Reader.notice/3` reads and reduces into `{:ok, chat, rows_or_nil, events_or_replay}` while leaving the notice pending; always call `Server.ack_events(server, notice, chat.cursor)` after applying. |
 
 ## Canonical complete snippet
 

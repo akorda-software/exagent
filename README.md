@@ -16,9 +16,10 @@ call — every OTP, persistence and coordination layer is opt-in.
 
 - **Zero hand-written JSON Schemas:** `deftool` derives tool schemas from Elixir
   type annotations and validates arguments before your function ever runs.
-- **Typed, self-correcting outputs:** Pass any `Ecto.Schema` module as `output:`;
-  changeset errors feed back to the model automatically until a valid struct is
-  returned.
+- **Typed, self-correcting outputs:** Pass an `Ecto.Schema` `embedded_schema`
+  module (with optional `changeset/2`) as `output:`; JSON Schema and changeset
+  errors feed back to the model automatically (up to `output_retries`) until a
+  valid struct is returned.
 - **One loop for buffered, streamed & local models:** Powered by stock
   [ReqLLM](https://hex.pm/packages/req_llm) across OpenAI, Anthropic, Google
   Gemini, OpenRouter and local Ollama / vLLM / llama.cpp endpoints (including

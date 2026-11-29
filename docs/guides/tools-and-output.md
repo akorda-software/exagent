@@ -10,9 +10,10 @@ LLM calls into strongly typed building blocks your application can trust.
   Schemas directly from Elixir type annotations and `@doc` strings.
 - **Validation before execution:** Bad model arguments are caught and returned
   to the model for self-correction before your function ever runs.
-- **Changeset-backed outputs:** Pass any `Ecto.Schema` module as `output:`;
-  ExAgent generates the schema, runs `changeset/2`, retries invalid answers, and
-  hands you a real struct.
+- **Changeset-backed outputs:** Pass any `Ecto.Schema` `embedded_schema` module
+  (with an optional `changeset/2`) as `output:`; ExAgent generates the JSON
+  Schema, checks JSON shape first, runs `changeset/2`, retries invalid answers
+  up to `output_retries`, and hands you a real struct.
 - **Defense in depth:** Layer argument-aware permissions, guardrails, output
   limits, tool search and Docker sandboxes onto the same tool list without
   rewriting a single tool.
@@ -116,8 +117,13 @@ result.output.metres
 # => 3000
 ```
 
-Your `changeset/2` is the final authority across all three output modes
-(`:tool`, `:native`, and `:prompted`).
+Your `changeset/2` is the final authority across all three output modes:
+
+| Mode | When to use |
+|---|---|
+| `output_mode: :tool` *(default)* | Works across all tool-capable models (cloud and local `:chat_tools_v1`); supports unions (`[SchemaA, SchemaB, :text]`) and `Output.function/4`. |
+| `output_mode: :native` | Single schema with provider-side constrained decoding on models declaring native JSON Schema support (OpenAI, Anthropic — not Gemini or local `:chat_tools_v1`). |
+| `output_mode: :prompted` | Single schema on text-only models or lightweight endpoints; injects schema instructions into the request and parses JSON from the reply. |
 
 ## Declare a tool's effect
 
@@ -146,7 +152,7 @@ loop always does the right thing:
 |---|---|---|
 | `{:ok, value}` (or bare JSON value) | Model | Records `:succeeded` tool return and continues the loop. |
 | `{:tool_error, message}` | Model | Records a recoverable failure text so the model can adjust without spending tool retries. |
-| `%ExAgent.ModelRetry{message: msg}` | Model | Asks the model to fix its arguments, spending the tool's `:max_retries` budget. |
+| `{:retry, message}` (or `raise ExAgent.ModelRetry, message: msg`) | Model | Asks the model to fix its arguments before any effect, spending the tool's `:max_retries` budget. (Never *return* `%ModelRetry{}` as a value — raise it or return `{:retry, message}`.) |
 | `{:error, reason}` | Host only | Fails the run with `{:tool_execution_failed, ...}`; history only tells the model `"The tool failed."` so secrets and internals stay private. |
 | `{:unknown, reason}` | Host only | Marks an unconfirmed side effect so durable continuations wait for explicit reconciliation instead of replaying it. |
 
@@ -284,9 +290,10 @@ Chat endpoints).
 ## Compose tool lists
 
 When your app grows beyond a handful of tools, `ExAgent.Toolset` lets you
-compose, prefix, filter and deduplicate tool groups cleanly before passing them
-to `ExAgent.new(tools: ...)` — avoiding accidental name collisions across
-modules or MCP servers.
+prefix (`Toolset.prefix/2`), rename (`Toolset.rename/2`), filter
+(`Toolset.filter/2`) and require approval (`Toolset.require_approval/2`) across
+tool groups before passing them to `ExAgent.new(tools: ...)` — raising
+`ArgumentError` eagerly if two tools collide on the same final name.
 
 ## Reuse a LangChain text tool
 

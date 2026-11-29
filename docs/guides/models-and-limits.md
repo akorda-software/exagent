@@ -87,8 +87,9 @@ key is never stored on the `%ExAgent{}` struct or persisted in snapshots.
 
 ### Local models
 
-Point ExAgent directly at **Ollama**, **vLLM**, **LM Studio** or **llama.cpp**
-using `"ollama:..."`, `"vllm:..."` or `"lmstudio:..."`:
+Point ExAgent directly at **Ollama**, **vLLM** or **LM Studio** using the
+`"ollama:..."`, `"vllm:..."` or `"lmstudio:..."` prefixes (for **llama.cpp**
+OpenAI-compatible servers, use `"vllm:<model_id>"` with `base_url:`):
 
 ```elixir
 agent = ExAgent.new(model: "ollama:llama3.3", tools: tools)
@@ -97,13 +98,35 @@ agent = ExAgent.new(model: "ollama:llama3.3", tools: tools)
 - **Zero warning noise on custom local IDs:** ExAgent retains catalogue metadata
   for known IDs and builds an inline stock model spec for unlisted local model
   names automatically.
-- **Custom host or port:** Use `ExAgent.Models.ReqLLM.new(model: "vllm:my-model", base_url: "http://127.0.0.1:8035/v1", api_key: key)`.
-- **Local thinking models:** `:chat_tools_v1` preserves plain unsigned thinking
-  blocks (`reasoning_content` / `<think>`) and streams `:thinking_delta` events
-  while keeping multi-turn tool calls working cleanly.
+- **Custom host or port (`vllm:` / `llama.cpp`):**
+  `ExAgent.Models.ReqLLM.new(model: "vllm:my-model", base_url: "http://127.0.0.1:8035/v1", api_key: key)`.
+- **Local thinking models & structured output:** `:chat_tools_v1` preserves
+  plain unsigned thinking blocks (`reasoning_content` / `<think>`) and streams
+  `:thinking_delta` events while omitting plain thinking on replay. For Ecto or
+  JSON Schema output on local routes, use `output_mode: :tool` (default) or
+  `output_mode: :prompted` (`:native` is rejected on `:chat_tools_v1`):
+
+```elixir
+local_model =
+  ExAgent.Models.ReqLLM.new(
+    model: "vllm:my-local-model",
+    base_url: "http://127.0.0.1:8035/v1",
+    api_key: System.fetch_env!("OPENAI_API_KEY")
+  )
+
+agent =
+  ExAgent.new(
+    model: local_model,
+    tools: MyApp.BillingTools.tools(),
+    output: MyApp.RefundSummary,
+    output_mode: :tool,
+    output_retries: 2
+  )
+```
+
 - **Verify your local server:** Run `mix exagent.doctor --model ollama:llama3.3`
-  and `mix exagent.qualify --model ollama:llama3.3` to check your server's tool
-  parser before relying on it in production.
+  and `mix exagent.qualify --model ollama:llama3.3` to verify your server's
+  tool parser before relying on it in production.
 
 ## Resolve a model with instance credentials
 
@@ -178,18 +201,21 @@ stream. Inspect any model's resolved profile with `ExAgent.Model.profile/1` or
 
 ### Tool argument envelope
 
-Every ExAgent tool call validates that the model returned a complete, well-formed
-JSON argument envelope (`{"arguments": {...}}`) *before* any tool executes.
+At the stock ReqLLM wire boundary, every ExAgent tool call validates that the
+model returned a complete, well-formed JSON argument envelope
+(`{"arguments": {...}}`) *before* any tool executes.
 
 - **What happens if a model flattens or mis-shapes a complete JSON object?**
-  Rather than running half a batch or crashing immediately, ExAgent invalidates
-  the entire batch (zero side effects), appends a clear correction notice, and
-  asks the model to try again — spending the tool's `:max_retries` (or
-  `:output_retries` for final output tools).
+  In live runs and persisted single-agent (Frame 3) continuations, ExAgent
+  invalidates the entire batch (zero side effects), appends a clear correction
+  notice, and asks the model to try again — spending each distinct function
+  tool's `:max_retries` (or `:output_retries` once if the batch includes an
+  output tool).
 - **What stays immediately fatal (`:invalid_tool_arguments`)?** Truncated or
-  unparseable JSON, non-object payloads, duplicate keys, zero retry budget, or
-  exhausted retries — guaranteeing a cut-off stream never executes a half-parsed
-  tool call.
+  unparseable JSON, non-object payloads, observable duplicate keys, stock
+  argument errors, zero or exhausted retry budget, or malformed envelopes in
+  durable workflow steps (Frame 10/11) — guaranteeing a cut-off stream never
+  executes a half-parsed tool call.
 
 ## Choose the reasoning mode
 
@@ -219,8 +245,10 @@ explicitly opt into `foreign_history: :portable`.
 ## Model terminals
 
 ExAgent normalizes provider finish reasons (`:stop`, `:tool_calls`, `:length`,
-`:content_filter`, `:error`, etc.) so your application handles truncated
-outputs (`:length`) and refusals consistently across every provider.
+`:content_filter`, `:error`, etc.). Any non-`:stop` / non-`:tool_calls`
+terminal fails the run cleanly with `{:incomplete_response, finish_reason}` in
+`%ExAgent.RunError{}` so truncated outputs (`:length`) and refusals are never
+mistaken for a complete answer.
 
 ## Route OpenRouter Chat tools explicitly
 
@@ -663,7 +691,7 @@ dashboards, quota alerts or approval review cards.
 
 ## Track spend by tenant
 
-Pass per-turn `usage_limits:` (with `accounting: :estimated` and
+Pass per-turn `usage_limits:` *(candidate)* (with `accounting: :estimated` and
 `max_budget_cents:`) and an `estimate_cost:` function to
 `ExAgent.Server.send_message/3` to cap individual user turns inside a tenant's
 overall budget.

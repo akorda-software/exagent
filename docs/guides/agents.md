@@ -4,11 +4,12 @@
 
 | Access | Entry |
 |---|---|
-| One fetch | [Complete ExAgent 3.0.0 LLM reference](https://hexdocs.pm/exagent/3.0.0/llms-full.txt) |
-| Select pages | [Markdown index](https://hexdocs.pm/exagent/3.0.0/llms.txt) |
-| Fetch a single page | Use the published page's `.md` sibling, for example [Getting started Markdown](https://hexdocs.pm/exagent/3.0.0/getting-started.md). |
+| Lowest context (recommended) | Start here (`agents.md`), then load `usage-rules.md` and only the matching skill/contract sheet below. |
+| Select pages & module index | [Markdown index](https://hexdocs.pm/exagent/3.0.0/llms.txt) |
+| Fetch one module or guide | Use the page's `.md` sibling, e.g. `ExAgent.Server.md` or [Getting started Markdown](https://hexdocs.pm/exagent/3.0.0/getting-started.md). |
+| Optional single-fetch bundle | [ExAgent 3.0.0 LLM reference bundle](https://hexdocs.pm/exagent/3.0.0/llms-full.txt) (manual + rules + 11 skills + detailed contracts + support/limits; fetch `<Module>.md` for per-function specs and guides for full tutorials). |
 | Installed dependency | Run `mix run --no-start -e 'IO.puts(Path.expand(Map.fetch!(Mix.Project.deps_paths(), :exagent)))'`. Load `usage-rules.md` and `usage-rules/skills/<skill>/SKILL.md` there. Sync a configured host with `mix usage_rules.sync`. |
-| API tier and backend support | Use `priv/api-stability.exs` locally and check [Supported features and limits](support.md). |
+| API tier and backend support | `priv/api-stability.exs` lists Stable modules and their member/option tiers; check module docs for Candidate modules (such as `ExAgent.Coordination.Flow`) and [Supported features and limits](support.md). |
 | Limits of the contract | [Known limits](known-limits.md) |
 
 **Stable** means strict SemVer. Public **Candidate** modules, functions, options
@@ -36,7 +37,7 @@ Contract keys **Tools** and **Runtime** identify the two detailed contract pages
 | Delegate, transfer or orchestrate multiple steps | `Coordination.delegation_tool/2`, `ExAgent.run_child/4` | `Handoff`, `Coordination.Composition`, `Coordination.Flow` | `exagent-coordination` | Runtime · [Coordination](coordination.md) |
 | Drive participants with shared state | `Session.take_turn/4`, `Session.chat/4`, `Session.SharedState`, `Session.StateCodec` | Model-directed `Handoff` for a supported Session | `exagent-session` | Runtime · [Coordination](coordination.md) |
 | Test model/tool behavior and replay cases | `Models.Test`, `Fixture`, `Eval.run/3`, `mix exagent.eval` | `Eval.Suite.capture/1`, `mix exagent.eval.capture` | `exagent-test` | Runtime · [Testing](testing.md) |
-| Import, serve or rebind MCP tools | `MCP.Client.tools/1`, `MCP.Client.call_tool/3`, `MCP.Server.handle/4` | `pinned:`, `tasks:`, input forms, protected resources | `exagent-mcp` | Tools · [MCP](mcp.md) |
+| Import, serve or rebind MCP tools | `MCP.Client.tools/1`, `MCP.Client.call_tool/3`, `MCP.Server.handle/4` | `pinned:`, `on_drift:`, `connect_on_start:`, `tasks:`, input forms, protected resources | `exagent-mcp` | Tools · [MCP](mcp.md) |
 | Diagnose, trace, bound export and grade terminals | `Telemetry`, `Observability.OpenTelemetry`, `Observability.BoundedProcessor`, `Eval.Online`, `mix exagent.doctor` | `Observability.ReqLLM`, `:metrics`, `Eval.Online.Durable` | `exagent-observability` | Runtime · [Observability](observability.md) |
 | Read memory or integrate retrieval | `Memory.tool/2`, `Memory.preload/3` with a host store, or a host `Tool` | Additional per-call accounting and retrieval adapters | `exagent-tools`, `exagent-store` | Tools · [Memory](memory.md) · [External retrieval](recipes/external-retrieval.md) |
 

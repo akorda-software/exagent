@@ -238,16 +238,18 @@ defmodule ExAgent.MCP.Client do
       Headers, credentials, Finch names, PIDs and session IDs are never in this
       binding. Missing binding leaves ordinary IO usable but durable execution
       fails before model/tool IO; invalid explicit binding rejects startup.
-      Stdio may add `protocol_version:` with one of the accepted revisions
-      (default `"2025-06-18"`). Records persisted by 2.x bound `"2024-11-05"`:
-      restore them with a client that passes that value. For HTTP set the
-      revision on the client itself, alongside `:continuation_binding`, to
+      Stdio may add `protocol_version:` inside `:continuation_binding` with one
+      of the accepted revisions (default `"2025-06-18"`). Records persisted by
+      2.x bound `"2024-11-05"`: restore them with a client that pins that value
+      inside `:continuation_binding`. For HTTP set the revision as the
+      top-level `:protocol_version` option alongside `:continuation_binding` to
       restore with the revision already stored by C7.
 
   Options are checked per transport before anything starts: an unknown option,
   an option of the other transport (for example `:url` with stdio or `:env`
   with `:streamable_http`), a duplicate, or a missing `:command` (stdio) or
-  `:url`/`:finch` (HTTP) raises `ArgumentError` naming the keys. An invalid
+  `:url` plus `:finch` or `:headers_provider` (HTTP) raises `ArgumentError`
+  naming the keys. An invalid
   option value, including `:continuation_binding`, also raises `ArgumentError`
   in the caller naming the key, for both transports. `start_link/1` returns
   `{:error, reason}` only for runtime failures: `{:stdio_spawn_failed, reason}`,

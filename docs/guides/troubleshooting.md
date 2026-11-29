@@ -70,9 +70,17 @@ Before trusting a new cloud gateway, fine-tune or local Ollama/vLLM server in
 production, run the candidate `mix exagent.qualify` probe:
 
 ```sh
+# Local Ollama server on loopback (no API key sent):
+mix exagent.qualify --model ollama:llama3.3
+
+# Cloud provider (reads OPENAI_API_KEY and asks for interactive confirmation):
 mix exagent.qualify --model openai:gpt-4o-mini
-mix exagent.qualify --model openai:gpt-4o-mini --base-url http://localhost:8080/v1 --json --yes
 ```
+
+Passing `--base-url` sends that provider's configured credentials to the custom
+URL (use HTTPS outside loopback), and `--yes` suppresses the interactive
+confirmation prompt — only pass `--base-url` with credentials meant for that
+exact destination.
 
 After interactive confirmation (or `--yes`), Qualify runs up to 10 synthetic
 model requests with local marker tools and checks:
@@ -87,8 +95,9 @@ model requests with local marker tools and checks:
 
 Qualify runs with zero tool/output retries so endpoint envelope issues surface
 immediately (`invalid_tool_arguments` or `parallel_calls_collapsed`). Pass
-`--json` for a machine-readable report including HTTP attempt count and cost
-ceiling. Use `mix exagent.qualify` for **wire protocol compliance** and
+`--json` for a machine-readable report including observed HTTP attempt count
+and estimated cost ceiling (unknown for custom `--base-url` endpoints). Use
+`mix exagent.qualify` for **wire protocol compliance** and
 [Testing and evaluations](testing.md) for **application answer quality**.
 
 ## Common symptoms

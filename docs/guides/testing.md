@@ -121,11 +121,12 @@ agent = ExAgent.new(model: %Test{script: [item]})
 events = Enum.to_list(ExAgent.run_stream(agent, "Start"))
 {:error, %RunError{partial: partial}} = List.last(events)
 "half" = Response.text(partial.pending_response)
-%{output: nil, usage_status: :partial, usage: %{output_tokens: nil}} = partial
+%{output: nil, usage_status: :unknown, usage: %{output_tokens: nil}} = partial
 ```
 
 Notice `partial.pending_response` retains the provisional text while
-`partial.output` stays `nil` and usage stays explicitly `:partial`.
+`partial.output` stays `nil` and `usage_status` stays `:unknown` because no
+final usage was confirmed.
 
 ## Declare a model profile
 
@@ -172,7 +173,8 @@ agent = ExAgent.new(model: model, rate_limiter: limiter, model_settings: [max_to
 
 `ExAgent.Fixture` records real buffered or streamed model interactions into
 JSON cassettes and replays them verbatim offline — letting you verify your
-full request/response pipeline in CI without touching live APIs:
+full request/response pipeline in CI without touching live APIs. In an ExUnit
+test tagged `@tag :tmp_dir`, bind `path = Path.join(tmp_dir, "stream.json")`:
 
 ```elixir
 alias ExAgent.{Fixture, Message, Models.Test}
@@ -197,18 +199,28 @@ end
 
 ## Replay with tool substitutes
 
-Pass `tool_stubs:` when replaying cassettes so side-effecting tools (payments,
+Pass `tool_stubs:` when opening a cassette so side-effecting tools (payments,
 emails, external APIs) run safe local substitutes instead of live handlers:
 
 ```elixir
 stubs = %{"write" => fn ctx, _args -> {:ok, "saved " <> ctx.tool_call_id} end}
+{:ok, fixture} = ExAgent.Fixture.open(path, mode: :replay, tool_stubs: stubs)
+
+try do
+  ExAgent.run(agent, "Save the record.", fixture: fixture)
+after
+  {:ok, _} = ExAgent.Fixture.close(fixture)
+end
 ```
 
 ## Match concurrent cassette requests
 
 When a parallel `Flow` or multi-agent test dispatches requests concurrently,
 v1 cassettes match each interaction by exact request content rather than
-fragile call order — keeping parallel replay deterministic across schedulers.
+fragile call order. If two independent roots sharing the same cassette file
+produce identical request fingerprints, replay fails with
+`{:fixture_ambiguous, ...}` — pass `ExAgent.Fixture.with_label/2` on each root
+to disambiguate them cleanly.
 
 ## Turn a production failure into a CI case
 
@@ -274,8 +286,9 @@ end
 ### Capture a persisted turn for CI
 
 For bugs observed inside a durable continuation, fetch the authorized details
-with `ExAgent.Continuation.get(scope, record_id, diagnostics: true)` and pass
-them to `Eval.Case.from_run/2` with your redactor and expected answer.
+by logical execution `id` with `ExAgent.Continuation.get(scope, id, diagnostics: true)`
+(where `record_id` is the separate lifetime CAS identity on the returned record)
+and pass them to `Eval.Case.from_run/2` with your redactor and expected answer.
 
 ## Measure quality with evals
 
@@ -339,6 +352,10 @@ end
 ```
 
 ```sh
+# 1. Record cassettes & save a baseline locally in dev:
+mix exagent.eval --suite support --record --save evals/baseline.json
+
+# 2. Replay deterministically offline in CI against the baseline:
 mix exagent.eval --baseline evals/baseline.json --min-pass-rate 0.9 --format junit \
   --output eval-junit.xml 2> eval-gate.log
 ```

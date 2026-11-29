@@ -6,10 +6,15 @@ defmodule ExAgent.Docs.Markdown do
   @entry_points """
   ## Recommended LLM Entry Points
 
-  - [Complete LLM reference](llms-full.txt)
-  - [Coding agent manual](agents.md)
+  Start with the surgical low-context path (`agents.md` + `usage-rules.md` + one matching skill or contract sheet). Use `llms-full.txt` only when you want a single-fetch bundle of the rules, skills, contracts and support limits (for exact per-function module docs, fetch `<Module>.md` from the Modules section below).
+
+  - [Coding-agent manual](agents.md)
+  - [Usage rules (LLM)](usage-rules.md)
+  - [Tools and models contracts (LLM)](tools-and-models-contracts.md)
+  - [Runtime and operations contracts (LLM)](runtime-and-ops-contracts.md)
   - [Supported features and API tiers](status.md)
   - [Known limits](known-limits.md)
+  - [Single-fetch LLM reference bundle](llms-full.txt)
   """
 
   # ExDoc's public custom-formatter callback. Keep stock generation, then rebase
@@ -48,7 +53,7 @@ defmodule ExAgent.Docs.Markdown do
     %{result | build: result.build ++ ["llms-full.txt"]}
   end
 
-  defp write_full_reference(config, modules, extras) do
+  defp write_full_reference(config, _modules, extras) do
     read_page = &File.read!(Path.join(config.output, &1 <> ".md"))
     read_source = &File.read!(Path.join(@root, &1))
 
@@ -57,29 +62,35 @@ defmodule ExAgent.Docs.Markdown do
       |> Path.join("usage-rules/skills/*/SKILL.md")
       |> Path.wildcard()
       |> Enum.sort()
-      |> Enum.map(&File.read!/1)
+      |> Enum.map(&format_skill(File.read!(&1)))
 
     contracts =
       extras
       |> Enum.filter(&(Path.dirname(Path.expand(&1.source_path)) == @llm_guides_dir))
       |> Enum.sort_by(& &1.source_path)
-      |> Enum.map(&read_page.(&1.id))
+      |> Enum.map(&demote_headings(read_page.(&1.id), 2))
+
+    status_summary =
+      read_page.("status")
+      |> drop_markdown_section("Select the capability you need")
+      |> demote_headings(2)
 
     sections =
       [
-        {"Coding agent manual", [read_page.("agents")]},
-        {"Usage rules", [read_source.("usage-rules.md")]},
+        {"Coding agent manual", [demote_headings(read_page.("agents"), 2)]},
+        {"Usage rules", [demote_headings(read_source.("usage-rules.md"), 2)]},
         {"Skills", skills},
         {"Detailed contracts", contracts},
-        {"Support and limits", [read_page.("status"), read_page.("known-limits")]},
-        {"Public modules", [module_index(modules)]}
+        {"Support and limits", [status_summary, demote_headings(read_page.("known-limits"), 2)]}
       ]
       |> Enum.reject(fn {_title, documents} -> documents == [] end)
 
     header = """
-    # ExAgent #{config.version} — Complete LLM Reference
+    # ExAgent #{config.version} — LLM Reference Bundle
 
     Stable APIs follow the published compatibility contract. Candidate APIs and options can change in minor releases. Check the member and option tier as well as the module tier.
+
+    This single-fetch bundle includes the coding-agent manual, usage rules, all 11 skills, both detailed contract sheets, and the support/limits contract sections. It does not inline per-function module documentation or full human tutorials — use [llms.txt](llms.txt) to locate and fetch individual `<Module>.md` or guide `.md` pages.
 
     ## Contents
     """
@@ -105,29 +116,68 @@ defmodule ExAgent.Docs.Markdown do
     ])
   end
 
-  defp module_index(modules) do
-    rows =
-      for %{metadata: %{stability: tier}, source_format: "text/markdown"} = module <-
-            Enum.sort_by(modules, & &1.id),
-          tier in [:stable, :candidate] do
-        label = tier |> Atom.to_string() |> String.capitalize()
-        summary = first_doc_line(module.source_doc)
-        "| [#{module.id}](#{module.id}.md) | #{label} | #{summary} |"
-      end
+  defp format_skill(markdown) do
+    case Regex.run(~r/\A---\n(.*?)\n---\n(.*)\z/s, markdown) do
+      [_, frontmatter, body] ->
+        name =
+          case Regex.run(~r/^name:\s*(.+)$/m, frontmatter) do
+            [_, value] -> String.trim(value)
+            _ -> "skill"
+          end
 
-    Enum.join(["| Module | Tier | Summary |", "|---|---|---|" | rows], "\n")
+        description =
+          frontmatter
+          |> String.replace(~r/^name:.*\n?/m, "")
+          |> String.replace(~r/^description:\s*>?\s*\n?/m, "")
+          |> String.split("\n")
+          |> Enum.map(&String.trim/1)
+          |> Enum.reject(&(&1 == ""))
+          |> Enum.join(" ")
+
+        "### Skill: `#{name}`\n\n> #{description}\n\n" <> demote_headings(String.trim(body), 3)
+
+      _ ->
+        demote_headings(String.trim(markdown), 2)
+    end
   end
 
-  defp first_doc_line(%{"en" => doc}) when is_binary(doc) do
-    doc
-    |> String.trim_leading()
-    |> String.split("\n", parts: 2)
-    |> hd()
-    |> String.trim()
-    |> String.replace("|", "\\|")
+  defp drop_markdown_section(markdown, heading) do
+    pattern = ~r/\n## #{Regex.escape(heading)}\n.*?(?=\n## |\z)/s
+    Regex.replace(pattern, markdown, "\n")
   end
 
-  defp first_doc_line(_), do: ""
+  defp demote_headings(markdown, offset) do
+    {lines, _fence} =
+      markdown
+      |> String.split("\n")
+      |> Enum.map_reduce(nil, fn line, fence ->
+        marker = Regex.run(~r/^\s{0,3}(`{3,}|~{3,})/, line)
+
+        cond do
+          marker && is_nil(fence) ->
+            [_, opening] = marker
+            {line, opening}
+
+          marker && fence && closes?(line, fence) ->
+            {line, nil}
+
+          fence ->
+            {line, fence}
+
+          true ->
+            case Regex.run(~r/^(#+)\s+(.*)$/, line) do
+              [_, hashes, rest] ->
+                level = min(String.length(hashes) + offset, 6)
+                {String.duplicate("#", level) <> " " <> rest, nil}
+
+              _ ->
+                {line, nil}
+            end
+        end
+      end)
+
+    Enum.join(lines, "\n")
+  end
 
   defp add_entry_points(output) do
     path = Path.join(output, "llms.txt")

@@ -181,9 +181,12 @@ For cross-service MCP spans, see [MCP tracing setup](mcp.md#trace-mcp-requests).
 
 ### Link paused and resumed attempts
 
-When a durable continuation pauses for human approval and resumes hours later
-on another node, ExAgent links the resumed trace to the paused attempt's span
-context so you can follow the full end-to-end approval story in one view.
+Opt into `ExAgent.Observability.OpenTelemetry.new(link_continuations: true)` on
+**both** the paused and resumed attempts (the option defaults to `false`). When
+enabled on both sides, ExAgent stores a fixed-width trace/span pair at the
+confirmed pause and attaches an OpenTelemetry span link on resume so you can
+follow long-lived approval timelines across deploys without persisting payloads
+or actor data.
 
 ### Model attempts and logical requests
 
@@ -193,14 +196,17 @@ Distinguish logical admitted requests (`result.request_count` /
 
 ### Continuation lease renewals
 
-Monitor `[:exagent, :continuation, :lease, :*]` telemetry to detect slow tools
-or overloaded PostgreSQL pools before leases expire and trigger recovery.
+Lease expiry does not emit a dedicated `:telemetry` event — watch for
+`RunError.reason == :continuation_lease_expired` and run periodic
+`ExAgent.Continuation.census/2` checks to spot slow tools or overloaded
+PostgreSQL pools before leases expire.
 
 ### Tracking maintenance
 
-Monitor `[:exagent, :store, :*]` and ReqLLM/maintenance telemetry events to
-verify background cleanups, expired-lease sweeps and catalog checks stay
-healthy in production.
+Subscribe to `[:exagent, :store, :postgres, :maintenance_failed]` *(candidate)*
+for PostgreSQL Store maintenance errors and read
+`ExAgent.Observability.ReqLLM.Maintenance.stats/0` *(candidate)* to monitor
+background stale-span pruning.
 
 ## Connect Langfuse and Opik
 
@@ -250,46 +256,58 @@ end
 
 ## Performance and load envelopes
 
-ExAgent measures its own runtime overhead offline across synthetic workloads;
-treat these as local baselines rather than production SLAs, and see
-[Runtime & ops contracts](llm/runtime-and-ops-contracts.md) for the exact
-recorded numbers.
+ExAgent ships reproducible offline load probes so you can measure runtime
+overhead on your own hardware (point measurements are local baselines, never
+production SLAs):
+
+```sh
+EXAGENT_OFFLINE=1 MIX_ENV=test ERL_FLAGS="+S 4:4" mix run test/support/load_probe.exs
+EXAGENT_OFFLINE=1 MIX_ENV=test mix run test/support/postgres_load_probe.exs --segments
+```
+
+Reference figures below were measured offline on a 4-scheduler OTP 29 / Elixir
+1.20 fixture (`TestModel` + PostgreSQL 17.4):
 
 ### Offline load measurements
 
-In-memory runs, streaming loops and ETS queues stay sub-millisecond in framework
-overhead so provider network latency remains the dominant factor.
+Warmed `TestModel` runs measured ~117 µs (plain text) and ~379 µs (two-call,
+4 KiB tool loop), leaving provider network latency as the dominant cost.
 
 ### PostgreSQL load measurements
 
 PostgreSQL snapshot and continuation CAS timings scale with payload size and
-pool headroom; keep connection pools dedicated or well-sized under heavy writes.
+pool headroom; keep connection pools sized for concurrent writers and verify
+with `test/support/postgres_load_probe.exs`.
 
 ### Optional segmented store
 
 Enabling `segments: true` on `ExAgent.Store.Postgres` reuses unchanged history
-and attachment fragments across revisions, cutting per-CAS write size
-dramatically on long conversations.
+and attachment fragments across revisions: in a 42,000-change offline PG 17.4
+probe (67.7 MB logical JSON), segmented storage used 303 MB vs. 1,344 MB inline
+(WAL 598 MB vs. 1,516 MB).
 
 ### Model attempt and stream load
 
-Streaming event dispatch and demand-batch pagination keep subscriber memory
-bounded even during high-token bursts.
+Demand delivery drained 4,096 phased streaming deltas in ~51 ms with a reader
+mailbox depth of 0 at stall.
 
 ### Reviewed stream load
 
-`Guardrail.stream/3` inspects bounded byte/time windows with minimal latency
-overhead while guaranteeing unreviewed tokens are never released early.
+`Guardrail.stream/3` buffers bounded byte/time windows (`max_bytes:` /
+`max_ms:`) before releasing deltas, adding minimal local latency while ensuring
+unreviewed text is never emitted early.
 
 ### Continuation transition load
 
-Atomic continuation CAS transitions amortize across durable turns, approvals
-and multi-branch Flow leaves without holding database locks during model IO.
+Atomic continuation CAS transitions commit intents and outcomes without holding
+database locks during model IO; lease renewals write one ~196 B row per renewal
+in offline 500-writer batches.
 
 ### Online evaluation under load
 
-`ExAgent.Eval.Online` rejects offers on a full queue directly via an ETS slot
-index in microseconds so backpressure never blocks caller processes.
+`ExAgent.Eval.Online` checks an ETS free-slot index on the caller process:
+offline full-queue rejections measured ~2 µs median p95 at capacities 16, 64
+and 256 so backpressure never stalls user responses.
 
 API: `ExAgent.Telemetry`, `ExAgent.Observability.OpenTelemetry`,
 `ExAgent.Observability.BoundedProcessor`, `ExAgent.Observability.ReqLLM`.

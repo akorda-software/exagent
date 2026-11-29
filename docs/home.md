@@ -43,8 +43,8 @@ harnesses. ExAgent turns each of those into an opt-in layer:
 
 <dl class="exagent-layers">
 <div><dt>1. Run</dt><dd><strong>What it gives you:</strong> Stateless tool loops and Ecto-validated typed outputs.<br><strong>What it simplifies:</strong> No hand-written JSON Schemas, manual retry loops or raw HTTP parsing. Start here for extraction, classification and Oban jobs.</dd></div>
-<div><dt>2. Server</dt><dd><strong>What it gives you:</strong> Supervised conversations with history, bounded queues, streaming deltas and LiveView/SSE adapters.<br><strong>What it simplifies:</strong> No custom GenServer state machines for cancellation, backpressure or reconnection.</dd></div>
-<div><dt>3. Store &amp; Approvals</dt><dd><strong>What it gives you:</strong> Confirmed PostgreSQL/ETS checkpoints and explicit pause/resume boundaries.<br><strong>What it simplifies:</strong> Survive crashes and deploys without ever replaying an unconfirmed payment, email or mutation.</dd></div>
+<div><dt>2. Server</dt><dd><strong>What it gives you:</strong> Supervised conversations with history, bounded queues, streaming deltas, Phoenix LiveView scaffolding and SSE / AI SDK / AG-UI adapters.<br><strong>What it simplifies:</strong> No custom GenServer state machines for cancellation, backpressure or reconnection.</dd></div>
+<div><dt>3. Store &amp; Approvals</dt><dd><strong>What it gives you:</strong> Confirmed checkpoints (ETS for in-VM dev/tests, PostgreSQL for production) and explicit pause/resume boundaries.<br><strong>What it simplifies:</strong> Survive crashes and deploys with PostgreSQL without ever replaying an unconfirmed payment, email or mutation.</dd></div>
 <div><dt>4. Coordination</dt><dd><strong>What it gives you:</strong> Scoped delegation, handoffs, shared-state sessions and durable multi-step workflows.<br><strong>What it simplifies:</strong> Compose specialists with inherited budgets, permissions and cancellation instead of ad-hoc message passing.</dd></div>
 </dl>
 

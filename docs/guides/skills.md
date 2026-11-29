@@ -68,7 +68,15 @@ ExAgent adds a `load_skill` tool whose description lists the available catalog.
 When the model loads a skill, the instructions enter the conversation as a
 normal tool return — so they persist across `ExAgent.Server` turns, snapshots
 and continuations. Inspect loaded skills at any time with
-`ExAgent.Skills.loaded/1` (pass `result.messages` or `Server.history/1`).
+`ExAgent.Skills.loaded/1` (for a live Server, call
+`{:ok, messages} = ExAgent.Server.history(server)` and pass `messages`).
+
+> #### Runtime Agent Skills vs. ExAgent coding-agent skills {: .info}
+>
+> This guide covers **runtime skills** loaded by *your* agents from directories
+> like `priv/skills/`. For the 11 **coding-agent skills** bundled inside the
+> ExAgent package itself (`usage-rules/skills/`, synced into your repo via
+> `mix usage_rules.sync`), see [Coding-agent manual](agents.md).
 
 `SKILL.md` is re-read on each load (edits apply immediately without restarting),
 and you can also define inline skills in Elixir:

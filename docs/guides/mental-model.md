@@ -59,7 +59,7 @@ off your plate:
 | Models returning malformed JSON or violating constraints | Automatic local validation and self-correction retries (`output_retries`, tool argument retries, and malformed-envelope batch recovery) before your code ever sees the value. |
 | GenServers for streaming chat, cancellation and UI reconnects | `ExAgent.Server` + `ExAgent.Conversations` give you bounded queues, idempotency keys, live cancellation, demand-paced event cursors (`events_since/3` + `ack_events/4`), and SSE / AI SDK / AG-UI adapters. |
 | Pausing for human approval without double-charging on crash | `ExAgent.Continuation` records an atomic checkpoint *before* executing effects and never guesses or replays an uncertain external call after a crash. |
-| Runaway token bills or sub-agents blowing past budgets | Unified `UsageLimits`, `RateLimiter`, and `SpendBudget` enforced across parent runs and every delegated child. |
+| Runaway token bills or sub-agents blowing past budgets | Unified `UsageLimits`, `RateLimiter`, and `ExAgent.UsageLimits.Budget` (`spend_budget:` *(candidate)*) enforced across parent runs and every delegated child. |
 | Flaky, expensive tests that hit live LLM APIs | `ExAgent.Models.Test` scripted models, cassette recording/replay, and `ExAgent.Eval` CI quality gates run 100% offline. |
 
 ## Choosing the right pattern
@@ -161,36 +161,45 @@ approval-gated in an interactive dashboard.
 ### Stage 2: Supervised multi-turn conversation (Phoenix LiveView)
 
 When a support rep wants a live multi-turn chat with streaming deltas and
-history kept in memory:
+history persisted across idle eviction, supervise an `ExAgent.Conversations`
+manager backed by a Store (ETS in dev, PostgreSQL in production):
 
 ```elixir
-{:ok, server} =
-  ExAgent.AgentSupervisor.start_agent(
-    agent: refund_agent,
-    namespace: "tenant-acme",
-    agent_id: "ticket-1042",
-    pubsub: :local
-  )
+# In your application supervision tree:
+{ExAgent.Conversations,
+ name: MyApp.Chats,
+ server: fn {namespace, id} ->
+   [agent: refund_agent, namespace: namespace, agent_id: id, store: store]
+ end}
 
+# Inside your LiveView mount/3:
+{:ok, server} = ExAgent.Conversations.ensure(MyApp.Chats, {"tenant-acme", "ticket-1042"})
 :ok = ExAgent.Server.attach(server, self(), delivery: :demand)
+{:ok, page} = ExAgent.Server.history_page(server, projection: :chat, include_draft: true)
 {:ok, _receipt} = ExAgent.Server.send_message(server, "Look up order #1042", stream_text: true)
 ```
 
-Your LiveView receives versioned `%ExAgent.Event{}` structs (`:text_delta`,
-`:tool_call_started`, `:run_finished`) without managing task monitors, partial
-buffers or message history yourself. When the conversation goes idle,
-`ExAgent.Conversations` hibernates and evicts it automatically and restores it
-lazily on the next message.
+In `:demand` mode, your LiveView receives a single lightweight
+`{:exagent_events_ready, server, notice}` signal per burst, reads a bounded
+page of `%ExAgent.Event{}` structs with `ExAgent.Server.events_since/3` (or
+`ExAgent.Chat.Reader.notice/3`), applies the update, and acknowledges the new
+cursor with `ExAgent.Server.ack_events/4` (PubSub is the separate channel that
+delivers `{:exagent_event, event}` directly). See
+[Read conversation events on demand](runtime-and-events.md#read-conversation-events-on-demand).
+When no viewers are attached and the conversation goes idle, `Conversations`
+hibernates and evicts the process automatically and restores it lazily from
+`store` on the next message.
 
 ### Stage 3: Crash-safe human approval (PostgreSQL durability)
 
 Now ask for approval on `issue_refund` via `ExAgent.Permissions` (or
-`ExAgent.Toolset.require_approval/2`) and add a PostgreSQL `store:` and
-`continuation:` config:
+`ExAgent.Toolset.require_approval/2`) and add a scoped `store` and
+`continuation_config` (see
+[Configure an agent continuation](durability-and-approvals.md#configure-an-agent-continuation)):
 
 ```elixir
 # 1. Run pauses *before* issue_refund executes and writes a confirmed checkpoint.
-{:ok, %{status: :paused, continuation: ref}} =
+{:ok, %{status: :paused, continuation: paused_ref}} =
   ExAgent.run(refund_agent, "Refund order #1042 in full.",
     continuation: continuation_config,
     permissions:
@@ -200,18 +209,20 @@ Now ask for approval on `issue_refund` via `ExAgent.Permissions` (or
       )
   )
 
-# 2. Hours later (even after a deploy), an authorized manager approves it:
-{:ok, [request]} = ExAgent.Continuation.pending(store, ref.id)
+# 2. Hours later (even after a deploy), an authorized manager approves it.
+#    Capture the NEW continuation reference returned by decide/4 (it stays nil
+#    until every pending approval on the run is resolved):
+{:ok, [request]} = ExAgent.Continuation.pending(store, paused_ref.id)
 
-{:ok, _receipt} =
+{:ok, %{status: :approved, continuation: approved_ref}} =
   ExAgent.Continuation.decide(store, request, :approve,
     actor: current_manager,
     authorize: &MyApp.Approvals.authorize/3
   )
 
-# 3. Resume runs the approved tool once and finishes the agent loop:
+# 3. Resume with approved_ref (never the old paused_ref) to run the tool once:
 {:ok, %{status: :succeeded, output: %MyApp.RefundSummary{action: "refunded"}}} =
-  ExAgent.resume(refund_agent, ref, continuation: continuation_config)
+  ExAgent.resume(refund_agent, approved_ref, continuation: continuation_config)
 ```
 
 Your tools, Ecto schema and instructions did not change across any of the three

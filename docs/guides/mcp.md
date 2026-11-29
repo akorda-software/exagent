@@ -412,8 +412,14 @@ HTTP nodes.
 ### Publish OAuth protected resource metadata
 
 Pass `protected_resource:` to `ExAgent.MCP.Server.Plug` (with `:resource`,
-`:authorization_servers` and `:scopes_supported`) to serve standard
-`/.well-known/oauth-protected-resource` discovery alongside your MCP route.
+`:authorization_servers` and `:scopes_supported`) and mount both
+`/.well-known/oauth-protected-resource` and
+`/.well-known/oauth-protected-resource/mcp` alongside your `/mcp` route so
+OAuth clients can discover authorization servers automatically.
+
+Note that direct `ExAgent.MCP.Client.call_tool/3` calls return raw text or
+projected content, whereas discovered `ExAgent.MCP.Client.tools/1` callbacks
+enforce each tool's declared object `outputSchema` before returning `{:ok, map}`.
 
 API: `ExAgent.MCP.Client`, `ExAgent.MCP.Client.Tasks`, `ExAgent.MCP.Server`,
 `ExAgent.MCP.Server.Plug`.

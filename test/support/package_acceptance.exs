@@ -265,12 +265,18 @@ defmodule PackageAcceptance.Runner do
       mix.exs README.md LICENSE lib/exagent.ex usage-rules.md
       usage-rules/skills/exagent-run-agent/SKILL.md
       usage-rules/skills/exagent-tools/SKILL.md
+      usage-rules/skills/exagent-models/SKILL.md
       usage-rules/skills/exagent-server/SKILL.md
       usage-rules/skills/exagent-jobs/SKILL.md
+      usage-rules/skills/exagent-coordination/SKILL.md
+      usage-rules/skills/exagent-observability/SKILL.md
       usage-rules/skills/exagent-test/SKILL.md
       usage-rules/skills/exagent-mcp/SKILL.md
       usage-rules/skills/exagent-store/SKILL.md
       usage-rules/skills/exagent-session/SKILL.md
+      docs/guides/mental-model.md
+      docs/guides/llm/tools-and-models-contracts.md
+      docs/guides/llm/runtime-and-ops-contracts.md
       docs/README.md docs/changelog.md docs/guides/migration.md docs/guides/observability.md
       priv/templates/exagent.gen.live/chat_test.eex
       lib/mix/exagent_igniter_bootstrap.ex

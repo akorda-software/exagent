@@ -23,7 +23,7 @@ every layer has a single clear owner and persistence boundary.
 
 ```text
 Agent definition (%ExAgent{})
-  └─ run / stream_text / run_stream / resume
+  └─ run / run_stream / resume / resume_stream
        ├─ Model       → Stock ReqLLM (cloud or local Ollama/vLLM) or custom adapter
        ├─ Tool        → JSON Schema + permissions + execution + JSON result
        └─ run_child   → inherited scope, permissions, deadlines and budgets
