@@ -256,6 +256,25 @@ defmodule ExAgent.Tool do
   def valid_execution_binding?(data), do: ExAgent.MCP.Binding.valid?(data)
 
   @doc false
+  def managed?(%__MODULE__{prepared_validator: {:managed, _}}), do: true
+  def managed?(%__MODULE__{}), do: false
+
+  @doc false
+  # Provenance travels with the private validator cache. Tool and wire
+  # definitions, callable identity and durable fingerprints keep their shape.
+  def mark_managed(%__MODULE__{prepared_validator: {:managed, _}} = tool), do: tool
+
+  def mark_managed(%__MODULE__{} = tool),
+    do: %{tool | prepared_validator: {:managed, tool.prepared_validator}}
+
+  @doc false
+  def identity(%__MODULE__{} = tool),
+    do: %{tool | prepared_validator: nil, prepared_result_validator: nil}
+
+  @doc false
+  def same_tool?(%__MODULE__{} = a, %__MODULE__{} = b), do: identity(a) == identity(b)
+
+  @doc false
   # Reuse a prepared validator only for its exact schema. The private build
   # projection handles dialects and local references in Tool.Validator.
   @spec prepare(t()) ::
@@ -275,12 +294,19 @@ defmodule ExAgent.Tool do
   defp prepare_result_validator(%__MODULE__{} = tool),
     do: prepare_validator(tool.result_schema, tool.prepared_result_validator)
 
+  defp prepare_validator(schema, {:managed, cached}) do
+    with {:ok, prepared} <- prepare_validator(schema, cached), do: {:ok, {:managed, prepared}}
+  end
+
   defp prepare_validator(schema, {schema, _} = prepared), do: {:ok, prepared}
 
   defp prepare_validator(schema, _) do
     with {:ok, validator} <- ExAgent.Tool.Validator.prepare(schema),
          do: {:ok, {schema, validator}}
   end
+
+  defp validator({:managed, prepared}), do: validator(prepared)
+  defp validator({_, validator}), do: validator
 
   @doc """
   Validate arguments without invoking the callable or changing the original map.
@@ -293,8 +319,8 @@ defmodule ExAgent.Tool do
   def validate_args(%__MODULE__{} = tool, args) when is_map(args) and not is_struct(args) do
     with {:ok, prepared} <- prepare(tool),
          {:ok, normal} <- ExAgent.Tool.JSON.normalize(args),
-         {_, validator} = prepared.prepared_validator,
-         {:ok, _} <- ExAgent.Tool.Validator.validate(normal, validator) do
+         {:ok, _} <-
+           ExAgent.Tool.Validator.validate(normal, validator(prepared.prepared_validator)) do
       {:ok, args}
     else
       {:error, {:invalid_tool_schema, _name, errors}} -> {:error, errors}

@@ -1,9 +1,10 @@
 ---
 name: exagent-run-agent
 description: >
-  Use this skill when building or debugging an ExAgent 3.0 one-shot agent,
+  Use this skill when building or debugging an ExAgent one-shot agent,
   validating the result or consuming a lazy stream in an Elixir application.
-  Covers model state, prompt admission, output, pauses and operational errors.
+  Covers model state, prompt admission, per-run output overrides, child runs,
+  pauses and operational errors.
 ---
 
 # Run an ExAgent agent
@@ -37,6 +38,18 @@ description: >
   memory preloads and before-request hooks. For a `:prompted` union, inspect
   `preview.output.rendered_schema` for the named wrapper.
   For `output_strict: true` (candidate), inspect `preview.output.wire_schema`.
+  With agent-level `strict_tools: true`, the preview also reports `strict_tools`.
+- The candidate per-run options are `:output`, `:output_mode`, `:output_repair`,
+  `:output_schema_format`, `:output_strict`, `:output_stream` and `:output_checks`.
+  Pass them to `run/3`, `run!/3`, `run_stream/3` or `preview_request/3`. A new
+  `output:` resets the other six policies to their defaults before applying
+  explicit options. Omitting it inherits absent policies from the agent.
+  Use these overrides for volatile runs and preview. For a volatile Server
+  turn, `chat/3` and `send_message/3` take the same keys and `regenerate/2`
+  takes them via `run_options:`. A queued turn is checked again at dispatch.
+- Use `ExAgent.run_child/4` with a trusted parent context for a scoped child.
+  `max_depth: 1` (candidate) allows the immediate child and rejects further
+  delegation. Ancestor limits still apply. Use this option in volatile runs.
 - Set `output_stream: [stream_text_fields: [:summary], not_null: [:vendor]]`
   (candidate) on the agent to let `:output_partial` include open UTF-8 text
   once `vendor` is complete and non-null. Offer these fields at the top level.

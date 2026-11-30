@@ -11,6 +11,7 @@ defmodule ExAgent do
                :output_schema_format,
                :output_stream,
                :output_strict,
+               :strict_tools,
                :spend_budget
              ]
   @moduledoc "README.md"
@@ -33,6 +34,7 @@ defmodule ExAgent do
             output_schema_format: :json_schema,
             output_stream: nil,
             output_strict: false,
+            strict_tools: false,
             tools: [],
             handoffs: [],
             model_settings: %ModelSettings{},
@@ -73,6 +75,7 @@ defmodule ExAgent do
           output_schema_format: :json_schema | :compact,
           output_stream: keyword() | nil,
           output_strict: boolean(),
+          strict_tools: boolean(),
           tools: [Tool.t()],
           handoffs: [ExAgent.Handoff.t()],
           model_settings: ModelSettings.t(),
@@ -100,7 +103,7 @@ defmodule ExAgent do
 
   @type result :: ExAgent.Result.t()
 
-  @agent_options ~w(model instructions output output_mode output_repair output_schema_format output_stream output_strict tools model_settings
+  @agent_options ~w(model instructions output output_mode output_repair output_schema_format output_stream output_strict strict_tools tools model_settings
                     output_retries tool_timeout max_concurrent_tools max_steps on_max_steps max_payload_bytes
                     max_history_bytes usage_limits capabilities output_validators output_checks name
                     observability skills rate_limiter spend_budget context_overflow handoffs)a
@@ -115,10 +118,14 @@ defmodule ExAgent do
     :output_schema_format,
     :output_stream,
     :output_strict,
-    :spend_budget
+    :spend_budget,
+    :strict_tools
   ]
-  @run_candidate_options [:observability, :on_input, :on_steering, :usage_limits]
-  @preview_options [:deps, :message_history, :model_settings]
+  @shared_run_candidate_options [:observability, :on_input, :on_steering, :usage_limits]
+  @child_only_options Config.child_only_options()
+  @output_override_options Config.output_override_options()
+  @run_candidate_options @shared_run_candidate_options ++ @output_override_options
+  @preview_options [:deps, :message_history, :model_settings] ++ @output_override_options
   # -------------------------------------------------------------------------
   # Construction
   # -------------------------------------------------------------------------
@@ -157,6 +164,12 @@ defmodule ExAgent do
   constrain structured `:native` or `:tool` output. The backend gets a
   projection of the schema. JSV and any Ecto changeset still validate its
   answer against the local definition. The default is `false`.
+
+  The candidate `strict_tools: true` option requires a strict schema for every
+  function tool. The model profile must support it, including every Fallback
+  leaf. An optional argument must already accept null in the declared schema.
+  The adapter projects the wire schema and local validation uses the declared
+  schema. The default `false` keeps the adapter's opportunistic policy.
 
   The candidate `:output_stream` option configures structured output previews.
   `:stream_text_fields` lists top-level string or nullable string fields to
@@ -290,6 +303,7 @@ defmodule ExAgent do
         Keyword.get(opts, :output_schema_format, defaults.output_schema_format),
       output_stream: Keyword.get(opts, :output_stream, defaults.output_stream),
       output_strict: Keyword.get(opts, :output_strict, defaults.output_strict),
+      strict_tools: Keyword.get(opts, :strict_tools, defaults.strict_tools),
       tools: ExAgent.Run.Capabilities.inventory!(Keyword.get(opts, :tools, []), capabilities),
       handoffs: Keyword.get(opts, :handoffs, []),
       model_settings:
@@ -321,7 +335,8 @@ defmodule ExAgent do
   end
 
   # What a ReqLLM profile can never do fails here, before any run.
-  defp check_model_profile!(%{model: %ExAgent.Models.ReqLLM{} = model} = agent) do
+  @doc false
+  def check_model_profile!(%{model: %ExAgent.Models.ReqLLM{} = model} = agent) do
     native = if agent.output, do: agent.output_mode
 
     ExAgent.Models.ReqLLM.check_definition!(
@@ -332,15 +347,15 @@ defmodule ExAgent do
     )
   end
 
-  defp check_model_profile!(
-         %{model: %ExAgent.Models.Fallback{models: models}, output_mode: :native, output: schema} =
-           agent
-       )
-       when is_non_struct_map(schema) do
+  def check_model_profile!(
+        %{model: %ExAgent.Models.Fallback{models: models}, output_mode: :native, output: schema} =
+          agent
+      )
+      when is_non_struct_map(schema) do
     Enum.each(models, &check_model_profile!(%{agent | model: &1}))
   end
 
-  defp check_model_profile!(_agent), do: :ok
+  def check_model_profile!(_agent), do: :ok
 
   # Valid schemas are prepared once; an invalid one stays a run error.
   defp prepare_tool(tool) do
@@ -371,7 +386,8 @@ defmodule ExAgent do
   # -------------------------------------------------------------------------
   # Running
   # -------------------------------------------------------------------------
-  @doc validated_options: {Config, []}, candidate_options: @run_candidate_options
+  @doc validated_options: {{@output_override_options, Config}, []},
+       candidate_options: @run_candidate_options
   @doc """
   Run the agent against `prompt`, returning `{:ok, result}` or `{:error, _}`.
 
@@ -398,6 +414,12 @@ defmodule ExAgent do
       definition's postdecode retention bounds. Results expose `:retention`
       measurements of history and public data, excluding live model/configuration.
     * `:model_settings`    — per-run settings overrides.
+    * `:output`, `:output_mode`, `:output_repair`, `:output_schema_format`,
+      `:output_strict`, `:output_stream`, `:output_checks` — candidate output
+      overrides for this run. Passing `:output` resets the other six settings
+      to agent defaults before applying the supplied overrides. Otherwise
+      omitted settings come from the agent. Output overrides require a run
+      without `:continuation`.
     * `:fixture`           — an open `ExAgent.Fixture` shared with descendants.
       Configure `:tool_stubs` on the fixture to require test substitutes.
       Without this option, a run started synchronously from an `:approve`
@@ -460,11 +482,13 @@ defmodule ExAgent do
   """
   @spec run(t(), prompt(), keyword()) :: {:ok, result()} | {:error, ExAgent.RunError.t()}
   def run(agent, prompt, opts \\ []) do
-    opts = opts |> run_options!() |> ExAgent.Fixture.inherit()
-    Lifecycle.run(Config.definition!(agent), prompt, opts)
+    {agent, opts} = run_request!(agent, opts, "ExAgent.run")
+    Lifecycle.run(agent, prompt, opts)
   end
 
-  @doc stability: :candidate, validated_options: {@preview_options, []}
+  @doc stability: :candidate,
+       validated_options: {@preview_options, []},
+       candidate_options: @output_override_options
   @doc """
   Build the first model request's ExAgent projection without dispatching a run.
 
@@ -473,13 +497,16 @@ defmodule ExAgent do
   definitions from `ExAgent.Tool.definition/1`. Structured output tools appear
   in `output.tools`. `output.strict` reports the requested policy and
   `output.wire_schema` shows the strict projection for supported built-ins.
+  The preview includes `strict_tools: true` when the agent requires strict
+  function tools.
   `projection_bytes` counts the JSON projection of messages,
   advertised tools and any native schema. `estimated_tokens` uses ExAgent's
   byte-based estimator. Both describe the ExAgent projection before provider
   encoding.
 
   Pass `:deps` for dynamic instructions, `:message_history` for prior
-  messages, and `:model_settings` for per-request settings overrides.
+  messages, and `:model_settings` for per-request settings overrides. The output
+  settings in `run/3` use the same override rules here.
   Agent instruction functions and capability `instructions/2` callbacks are
   host code and are assumed pure. `skipped_hooks` lists capability modules
   whose memory preload or `before_model_request/3` is skipped. The preview
@@ -492,8 +519,10 @@ defmodule ExAgent do
   """
   @spec preview_request(t(), prompt(), keyword()) :: {:ok, map()} | {:error, term()}
   def preview_request(agent, prompt, opts \\ []) do
-    opts = ExAgent.Options.validate!(opts, "ExAgent.preview_request", @preview_options, [])
-    RequestPreview.build(Config.definition!(agent), prompt, opts)
+    label = "ExAgent.preview_request"
+    opts = ExAgent.Options.validate!(opts, label, @preview_options)
+    {agent, opts} = Config.output_override!(agent, opts, label)
+    RequestPreview.build(agent, prompt, opts)
   end
 
   @doc false
@@ -527,7 +556,8 @@ defmodule ExAgent do
     ExAgent.RunStream.resume(Config.definition!(agent), reference, opts)
   end
 
-  @doc validated_options: {Config, @resume_required}, candidate_options: @run_candidate_options
+  @doc validated_options: {Config, @resume_required},
+       candidate_options: @shared_run_candidate_options
   @doc """
   Resume a persisted approval from an explicitly supplied trusted agent and configuration.
   The catalogue variant takes an `ExAgent.Catalog` and a runtime `:continuation`
@@ -535,7 +565,7 @@ defmodule ExAgent do
   definition, policy and model references select the agent and model codec.
   An absent version gives `{:definition_unavailable, ref}`.
   A mismatch gives `{:definition_incompatible, field}`.
-  Uses the options of `run/3` and requires `:continuation`. The saved limits,
+  Uses the durable options of `run/3` and requires `:continuation`. The saved limits,
   the agent's limits and the candidate `:usage_limits` override all constrain the
   resumed run. Invalid options raise `ArgumentError` before accessing the
   record, including at stream construction for `resume_stream/3`.
@@ -559,15 +589,22 @@ defmodule ExAgent do
   @doc false
   defdelegate validate_model_reconciliation(agent, record, config), to: Restore
 
-  @doc validated_options: {Config, []}, candidate_options: @run_candidate_options
+  @doc validated_options: {{@child_only_options, Config}, []},
+       candidate_options: @shared_run_candidate_options ++ @child_only_options
   @doc """
   Run an auxiliary/delegated agent under an existing run's execution scope.
 
-  Accepts a `RunContext` or the state passed to a model capability. Options are
-  those of `run/3`, checked the same way. The helper inherits dependencies and
-  fixes ancestry, tracing and observability after caller options; a builder
-  cannot replace the inherited scope. Child limits/policies add restrictions to
-  all ancestors. Child progress is not forwarded as parent conversation history.
+  Accepts a `RunContext` or the state passed to a model capability and the
+  shared run options. The child's agent definition supplies its output policy.
+  The helper inherits dependencies and fixes ancestry, tracing and observability
+  after caller options; a builder cannot replace the inherited scope. Child
+  limits/policies add restrictions to all ancestors. Child progress is not
+  forwarded as parent conversation history.
+
+  Set the candidate option `:max_depth` to a positive integer to limit the
+  levels in this child's subtree, counting this child. With `max_depth: 1`
+  the child can run and all of its descendant calls are refused. A tighter
+  ancestor limit still applies. This option is available on volatile runs.
 
   In a tool, get the inherited cassette with `ExAgent.RunContext.fixture/1`.
   Pass `fixture: Fixture.with_label(fixture, label)` to append a stable
@@ -584,17 +621,12 @@ defmodule ExAgent do
   @spec run_child(map(), t(), prompt(), keyword()) ::
           {:ok, result()} | {:error, ExAgent.RunError.t()}
   def run_child(%{execution_scope: %ExecutionScope{} = scope} = parent, agent, prompt, opts \\ []) do
-    opts = run_options!(opts)
+    opts = Config.child_run_options!(opts)
 
     # The scope, not the caller's context, knows whether a Writer journals the tree.
-    if Map.get(parent, :continuation) || ExecutionScope.durable?(scope) do
-      Lifecycle.reject(
-        Config.definition!(agent),
-        prompt,
-        opts,
-        :continuation_child_descriptor_required
-      )
-    else
+    durable? = Map.get(parent, :continuation) || ExecutionScope.durable?(scope)
+
+    with :ok <- check_child_continuation(durable?, opts) do
       opts =
         opts
         |> Keyword.put_new(:deps, Map.get(parent, :deps))
@@ -618,6 +650,21 @@ defmodule ExAgent do
           )
         end
       )
+    else
+      {:error, reason} -> Lifecycle.reject(Config.definition!(agent), prompt, opts, reason)
+    end
+  end
+
+  defp check_child_continuation(durable?, opts) do
+    cond do
+      (durable? || opts[:continuation]) && Keyword.has_key?(opts, :max_depth) ->
+        ExAgent.Continuation.Capabilities.reject(:max_depth)
+
+      durable? ->
+        {:error, :continuation_child_descriptor_required}
+
+      true ->
+        :ok
     end
   end
 
@@ -660,7 +707,8 @@ defmodule ExAgent do
   @doc false
   defdelegate run_composition_step(writer, definition, step_id, opts \\ []), to: Composition
 
-  @doc validated_options: {Config, []}, candidate_options: @run_candidate_options
+  @doc validated_options: {{@output_override_options, Config}, []},
+       candidate_options: @run_candidate_options
   @doc """
   Run synchronously and return the output value directly.
 
@@ -671,14 +719,17 @@ defmodule ExAgent do
   """
   @spec run!(t(), prompt(), keyword()) :: term()
   def run!(agent, prompt, opts \\ []) do
-    case run(agent, prompt, opts) do
+    {agent, opts} = run_request!(agent, opts, "ExAgent.run!")
+
+    case Lifecycle.run(agent, prompt, opts) do
       {:ok, %{status: :paused} = result} -> raise ExAgent.RunPaused, result: result
       {:ok, %{output: out}} -> out
       {:error, %ExAgent.RunError{} = error} -> raise error
     end
   end
 
-  @doc validated_options: {Config, []}, candidate_options: @run_candidate_options
+  @doc validated_options: {{@output_override_options, Config}, []},
+       candidate_options: @run_candidate_options
   @doc ~S"""
   Run the agent, returning a **lazy stream** of typed `{type, data}` elements.
 
@@ -730,11 +781,22 @@ defmodule ExAgent do
   """
   @spec run_stream(t(), prompt(), keyword()) :: Enumerable.t()
   def run_stream(agent, prompt, opts \\ []) do
-    opts = opts |> run_options!() |> ExAgent.Fixture.inherit()
-    ExAgent.RunStream.new(Config.definition!(agent), prompt, opts)
+    {agent, opts} = run_request!(agent, opts, "ExAgent.run_stream")
+    ExAgent.RunStream.new(agent, prompt, opts)
   end
 
-  @doc validated_options: {Config, @resume_required}, candidate_options: @run_candidate_options
+  defp run_request!(agent, opts, label) do
+    if Keyword.keyword?(opts) and Config.output_override?(opts) do
+      {agent, opts} = Config.output_override!(agent, opts, label)
+      {agent, opts |> Config.run_options!(label) |> ExAgent.Fixture.inherit()}
+    else
+      opts = opts |> run_options!() |> ExAgent.Fixture.inherit()
+      {Config.definition!(agent), opts}
+    end
+  end
+
+  @doc validated_options: {Config, @resume_required},
+       candidate_options: @shared_run_candidate_options
   @doc """
   Open a new lazy stream for a persisted continuation. The earlier paused
   stream stays terminal. Accepts the options of `resume/3`, including

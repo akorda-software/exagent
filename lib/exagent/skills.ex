@@ -165,7 +165,7 @@ defmodule ExAgent.Skills do
              other -> {:error, {:not_a_skill, other}}
            end),
          [] <- duplicates(Enum.map(skills, & &1.name)) do
-      names = skills |> Enum.flat_map(& &1.tools) |> Enum.uniq() |> Enum.map(& &1.name)
+      names = Enum.map(gated_tools(skills), & &1.name)
       duplicated = duplicates(names)
 
       cond do
@@ -209,9 +209,11 @@ defmodule ExAgent.Skills do
     read =
       if with_files == [], do: [], else: [read_tool(with_files, max_bytes)]
 
-    gated = skills |> Enum.flat_map(& &1.tools) |> Enum.uniq()
-    [load_tool(skills, max_bytes) | read] ++ gated
+    Enum.map([load_tool(skills, max_bytes) | read] ++ gated_tools(skills), &Tool.mark_managed/1)
   end
+
+  defp gated_tools(skills),
+    do: skills |> Enum.flat_map(& &1.tools) |> Enum.uniq_by(&Tool.identity/1)
 
   @doc """
   Build the capabilities added for `skills`:
@@ -285,7 +287,9 @@ defmodule ExAgent.Skills do
   # A gated tool may also be listed in :tools (the identical struct appears once);
   # any other tool with the name of a reserved or skill tool is a clash.
   defp clash?(%Tool{name: name} = tool, added),
-    do: name in @reserved or Enum.any?(added, &(&1.name == name and &1 != tool))
+    do:
+      name in @reserved or
+        Enum.any?(added, &(&1.name == name and not Tool.same_tool?(&1, tool)))
 
   defp clash?(_tool, _added), do: false
 

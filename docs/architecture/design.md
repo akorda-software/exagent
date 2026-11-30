@@ -204,11 +204,11 @@ identifican la extensión con **Candidate API.** encima del bloque.
 | Embeddings y rerank | — | `Embeddings`, `Embeddings.Embedding`, `Embeddings.Reranking`, `Embeddings.Error` |
 | Runtime y eventos | `Server`, `Server.Snapshot`, `Server.regenerate/2`, `Server.regeneration_target/2`, `AgentSupervisor`, `Conversations`, `Conversations.Registry`, `Runtime`, `PubSub`, `PubSub.Local`, `PubSub.None`, `PubSub.Phoenix`, `Event`, `Telemetry` | `Steering`, `Server.steer_run/3`, `Conversations.fork/3`, `Conversations.discard_fork/2`, eventos `:child_run_stopped` y `:job_started` |
 | Chat y transportes | `Chat`, `Chat.Reader`, `Chat.InputForm` | `Chat.SSE`, `Chat.AISDK`, `Chat.AGUI`, `Chat.AGUI.Input` |
-| Sesiones y workflows | `Session`, `Session.Snapshot`, `Session.StateCodec`, `Session.Participant`, `Session.SharedState`, `Session.TurnPolicy`, `Session.TurnPolicy.Initiative`, `Session.TurnPolicy.RoundRobin`, `Session.TurnPolicy.SupervisorPolicy`, delegación de `Coordination` | `Handoff`, `Coordination.Composition`, `Coordination.Flow`, `Coordination.Result` |
+| Sesiones y workflows | `Session`, `Session.Snapshot`, `Session.StateCodec`, `Session.Participant`, `Session.SharedState`, `Session.TurnPolicy`, `Session.TurnPolicy.Initiative`, `Session.TurnPolicy.RoundRobin`, `Session.TurnPolicy.SupervisorPolicy`, delegación de `Coordination` | `Handoff`, `Coordination.Composition`, `Coordination.Flow`, `Coordination.Result`, `Coordination.subagent_tool/2` |
 | Persistencia y Jobs | `Store`, `Store.ETS`, `Store.Postgres`, `Store.namespace/1`, `Continuation`, `Continuation.ApprovalRequest`, `CheckpointError`, `Jobs`, `Jobs.Job`, `Jobs.Durable`, `Jobs.Durable.recovery/2`, `Catalog`, `Catalog.cast/1`, `Continuation.DeferredCall`, `Continuation.Recovery`, `Continuation.Recovery.Policy`, `Continuation.adopt/4`, `Continuation.census/2`, `Continuation.reconcile_tool/4`, `Retention`, `Store.Postgres.Maintenance`. Los requisitos de SQL y Oban están en las guías de [persistencia](../guides/durability-and-approvals.md) y [Jobs](../guides/recipes/continuation-jobs.md). | `Store.ContractCase`, `Store.agent_key_in_namespace?/2`, `Store.retention_subject/3`, `Store.Postgres.check_recovery_schema/1`, `Jobs.Durable.definition/1`, `Jobs.Durable.delivery_queue/2` |
 | Contexto | `Memory`, `Memory.ETS`, `Memory.Postgres`, `Skill`, `Skills`, `Skills.Gate`, `Skills.Restore` | `Memory.erase_scope/2`, `Compaction`, `Compaction.Summary`, `Compaction.Memo`, `Compaction.ClearToolResults`, `Plan`, `Workspace`, `Workspace.Backend`, `Workspace.Directory`, `Workspace.Memory`, `Workspace.Results`, `Workspace.Scratch` |
 | MCP y Sandbox | `MCP.Client`, `MCP.Protocol`, `MCP.Server`, `MCP.Server.Plug` para los perfiles de la [guía MCP](../guides/mcp.md) | `MCP.Client.Tasks`, `Sandbox`, `Sandbox.Backend`, `Sandbox.Docker`, `Sandbox.Memory`, `MCP.OAuth`, `:mrtr_approval`, `{:input, responses}`, `:mcp_input_required`, `supply_result/4`, `MCP.Client.snapshot/1`, `MCP.Snapshot` de supply_result |
-| Pruebas y evaluación | `Case`, `Testing`, `Fixture`, `Eval`, `Eval.Case`, `Eval.Evaluator`, `Eval.Report`, `Eval.Result`, `Eval.Suite`, `Eval.Online` con su cola local | `Case.assert_stable_prefix/3`, `Eval.output_checks/1`, `Eval.tool_sequence/2`, `Eval.budget/1`, `Eval.calibration/3`, `Eval.judge/1`, `Eval.Case.from_run/2`, `Eval.Suite.capture/1`, `Eval.Suite.labels/0`, `Eval.Online.Durable`, `Eval.Scenario`, `Eval.Simulator`, `Eval.Capture` |
+| Pruebas y evaluación | `Case`, `Testing`, `Fixture`, `Eval`, `Eval.Case`, `Eval.Evaluator`, `Eval.Report`, `Eval.Result`, `Eval.Suite`, `Eval.Online` con su cola local | `Case.assert_stable_prefix/3`, `Eval.output_checks/1`, `Eval.tool_sequence/2`, `Eval.budget/1`, `Eval.calibration/3`, `Eval.judge/1`, `Eval.Case.from_run/2`, `Eval.Suite.capture/1`, `Eval.Suite.labels/0`, `Eval.Online.Durable`, `Eval.Scenario`, `Eval.Simulator`, `Eval.Capture`, `Optimize`, `Optimize.Result` |
 | Observabilidad | `Observability.BoundedProcessor`, `Observability.OpenTelemetry` | `Observability.ReqLLM`, `Observability.ReqLLM.Maintenance`, `Observability.ReqLLM.Metrics` |
 | Tareas de Mix | `mix exagent.doctor`, `mix exagent.install` con `--chat`, `--model`, `--auth`, `--no-auth` y `--scope`, `mix exagent.gen.live`, `mix exagent.gen.agent`, `mix exagent.gen.approvals`, `mix exagent.eval`, `mix exagent.catalog.lock` | `mix exagent.mcp.lock`, `mix exagent.eval.capture`, `mix exagent.qualify` |
 | Paquetes del checkout | — | `KinoExAgent`, `ExAgentAsh`, `mix exagent_ash.install` |
@@ -264,6 +264,7 @@ Variantes candidatas dentro de contratos estables:
 | Otras extensiones | `RunError.confirmed_program_steps`, guards de Classifier en `Capability`, `:on_steering`, el desafío HTTP `:authorization_required`, `MCP.Server.Plug` con `:protected_resource` y `MCP.Client` con `:tasks`. Incluye los chequeos nuevos de catálogo, ciclo de modelo y recuperación de Doctor, y los metadatos GenAI de intento de modelo en Telemetry. |
 | Salida estructurada (F6–F7) | Opciones candidatas de agente `output_repair: :none \| :lenient`, `output_schema_format: :json_schema \| :compact`, `output_checks` y `output_stream: nil \| [stream_text_fields: [...], not_null: [...]]`; uniones estructuradas en `output_mode: :prompted` (envoltorio explícito `{"<rama>": {...}}`); campos candidatos `Result.output_repair` y `Result.output_checks`; convenciones opcionales `exagent_field_descriptions/0` y `exagent_field_aliases/0` en esquemas Ecto y embebidos; eventos `[:exagent, :output, :repaired]` (métrica `exagent.output.repaired.count`) y `[:exagent, :output, :checks]`; `ExAgent.preview_request/2..3`, `ExAgent.OutputSchema.Builder` y `KinoExAgent.playground/2`. |
 | Salida estructurada restringida (F8) | Opción `ExAgent.new/1` y campos `ExAgent.output_strict` y `ModelRequestParameters.output_strict`, con valor inicial `false`. `ModelProfile.strict_output_modes` declara los modos elegibles. La preview añade `output.strict` y `output.wire_schema`. |
+| Tools de función restringidas (F14) | Opción candidata `strict_tools` en `ExAgent.new/1` y campos candidatos `ExAgent.strict_tools`, `ModelRequestParameters.strict_tools` y `ModelProfile.strict_tools`, con valor inicial `false`. La preview indica `strict_tools: true` cuando se exige la política. |
 
 Son internos, entre otros, `ExAgent.Run` y `ExAgent.Run.*`,
 `ExecutionScope`, `RunEvent`, `Options`, `SnapshotData`, el transporte
@@ -1432,6 +1433,7 @@ umbral antes de emitir la alerta. La entrega puede perderse tras un corte.
 - Credenciales por instancia, sin lectura del entorno, para que el ownership sea explícito. La única excepción es la forma de una línea de `ExAgent.new/1`, que lee la clave por petición y no la guarda.
 - Las instrucciones salen solo de los mensajes. Así no se duplican ni reaparece contenido que un hook retiró.
 - Con tools se añade una única guía system sobre el sobre: mejora el cumplimiento sin reparar ni relajar.
+- `strict_tools: true` exige que las tools de función se proyecten en el subconjunto estricto de Responses. ReqLLM lo admite en Responses de OpenAI o Azure con soporte de tools. Test usa la misma proyección para la admisión, con el perfil personalizado si se configura. Fallback comprueba todas sus hojas. La proyección solo afecta al wire, y la validación local aplica el esquema original a los argumentos admitidos por R1.2.
 - El output native es opt-in (`output_mode: :native`) y propiedad del perfil. Chat de OpenAI envía `response_format`, Responses lo traduce a `text.format` y Anthropic Messages envía `output_config.format` con el catálogo `json.schema` habilitado. `ModelProfile.strict_output_modes` anuncia `:native` y `:tool` en Responses según sus capacidades, `:native` en Chat de OpenAI y Anthropic Messages cualificados, y `[]` en el resto. Fallback verifica la intersección de perfiles y la proyección de cada hoja antes de despachar. `:prompted` llega a todos los perfiles como texto.
 - `reasoning_mode` siempre está resuelto y guardado: `:disabled` con evidencia de capacidad y `:enabled` con replay intacto y tool_choice `auto` en OpenRouter y en Anthropic con thinking.
 - La continuación es versionada y existe un binding estático por instancia: un codec de app no puede ocultar un cambio de destino.
@@ -2348,6 +2350,11 @@ misma huella para el run, el catálogo y su lock. Una definición de `3.0.0`
 rechaza la reanudación de esa pausa con `:continuation_output_changed` antes
 de mutar el registro. Composition y Flow durables devuelven
 `{:unsupported, :continuation_strict_output}` en su admisión.
+
+Frame 3 admite `strict_tools: true` en la raíz y sus delegados. La huella del
+inventario usa el esquema lógico, de modo que una pausa de aprobación puede
+reanudarse con el otro valor de la opción. Composition y Flow durables la
+rechazan con `{:unsupported, :continuation_strict_tools}`.
 
 **Responsabilidad.** Persistir snapshots de conversación (Server/Session) y, de forma
 opcional, un registro atómico por ejecución que permite pausar ante una aprobación humana,
@@ -4370,6 +4377,150 @@ Reabrir uno exige una entrada en el registro de decisiones.
   [Roadmap](../development/roadmap.md)
 
 ## 12. Registro de decisiones
+
+### 2026-11-30 — Admisión de regeneraciones y validación del optimizador (3.1.0)
+
+- El `Server` origen valida las opciones de salida contra su modelo vigente
+  antes de crear una rama. Si el destino las rechaza, su propietario puede
+  descartar la semilla si sigue sin uso. El Store verifica la generación, las
+  admisiones y las referencias de la familia. Si la rama se retiene, el error
+  incluye su recibo de creación.
+- `Skills` deduplica tools con la misma identidad estructural, omitiendo las
+  cachés de validación y la marca privada de procedencia de `Toolset`.
+- `Optimize.reflect/3` valida el límite de bytes del texto editable y exige
+  nombres distintos entre los casos de evaluación y validación antes de correr
+  el baseline. Para una configuración anterior de la candidata, ajusta el
+  límite o los parámetros seleccionados y renombra los casos solapados.
+- Las regresiones y la verificación offline están en
+  `.exagent-local/f11-f14-polish-report.md`.
+
+### 2026-11-30 — Decodificación restringida para tools de función (F14, 3.1.0)
+
+- La opción candidata `strict_tools: true` exige una proyección fiel para cada
+  tool de función. Los objetos se cierran y los opcionales deben admitir
+  `null` en el esquema lógico. La admisión de una definición falla con nombre
+  de tool y puntero JSON. Una tool tardía incompatible produce
+  `{:unsupported, {:strict_tools, name, pointer}}` antes del despacho al modelo.
+- La opción parte de `false`, con la cualificación oportunista de Responses.
+  La validación de argumentos conserva R1.2 y el esquema lógico completo.
+  `output_strict` gobierna la salida. Frame 3 usa las huellas lógicas para
+  aprobación y reanudación. Cambiar la política retira el razonamiento
+  incompatible en modelos con binding `:prefix`. La huella raíz calculada
+  del catálogo y la del fixture distinguen el opt-in.
+- El perfil estricto de función se ofrece en OpenAI y Azure Responses con
+  tools y en Test. Ollama, LM Studio y vLLM mantienen salida `:tool` y
+  `:prompted`. Stock ReqLLM 1.31.0 rechaza `:response_format` para vLLM
+  mediante `NimbleOptions.ValidationError` durante la preparación. Ollama y
+  LM Studio aceptan el mapa con claves átomo en la preparación stock. Activar
+  salida nativa requiere el gate P1/P2/P3 en cada servidor real.
+- Las pruebas offline ejercitan OpenAI Responses buffered y SSE, el wire del
+  valor por defecto, esquemas incompatibles, dos llamadas en el mismo turno,
+  Fallback y la pausa y reanudación en ETS. Evidencia en
+  `.exagent-local/f14-report.md`. Cualificación en vivo (2026-11-30,
+  `.exagent-local/f11-f14-live-receipt-2026-11-30.md`): `openai:gpt-6-luna`
+  aprobó `strict_tools: true` con dos llamadas paralelas `deftool` en un mismo
+  turno (`double_count(21)` y `describe_note(null)` con proyección opcional
+  anulable `{"anyOf": [{"type": "string"}, {"enum": [null]}]}`) tanto en
+  buffered como en stream (25 eventos, cero HTTP 400, sobre R1.2 intacto y
+  `nil` entregado al callback). Quedan pendientes Azure Responses y los
+  servidores locales.
+  [Spec](../development/specs/F11-F14-blocks-a-d.md)
+
+### 2026-11-30 — Optimizador reflexivo acotado tipo GEPA (`ExAgent.Optimize`, F13, 3.1.0)
+
+- **Problema:** ExAgent ya disponía de `Eval`, `output_checks`, `output_repair` y comparaciones
+  pareadas `Report.compare/2`, pero no de un bucle reflexivo acotado por presupuesto y determinista
+  para mejorar instrucciones y descripciones de tools en memoria devolviendo un diff revisable.
+- **Decisión:** incorporar los módulos candidatos `ExAgent.Optimize` y `ExAgent.Optimize.Result`
+  (dictámenes C13–C17 de la pre-revisión de Claude Fable 5.2):
+  1. **Captura privada de trazas (`C13`):** `Eval.run/3` admite un hook interno (`@doc false`) que
+     observa `{caso, intento, outcome, scores}` antes de compactar, sin añadir campos a
+     `%Eval.Result{}` ni tocar el formato JSON v1 de `Eval.Report`. Cada observación se acota a
+     4.096 bytes JSON (entrada, salida/error, `{evaluador, score, reason}`, `output_repair.kinds` y
+     nombres de checks fallidos/error).
+  2. **Parámetros editables seguros (`C16`):** `:instructions` exige exactamente una parte de texto
+     estática (conservando intactas las funciones dinámicas) y `{:tool, name}` solo permite tools
+     propias del usuario (rechaza con `ArgumentError` en validación las tools de capabilities,
+     skills, toolsets o MCP mediante metadatos privados fuera del wire y la huella durable).
+     `{:skill, _}` queda fuera de 3.1.
+  3. **Presupuesto y paradas honestas (`C14–C15`):** errores de configuración lanzan
+     `ArgumentError`; los resultados operativos devuelven `{:ok, %Optimize.Result{}}` con
+     `stop_reason` (`:max_iterations | :budget_exhausted | :unknown_cost | :perfect_score |
+     :reflection_failed`) conservando siempre el baseline y cualquier mejora previa. El presupuesto
+     `budget: [requests:, cost_cents:]` suma `target + reflection` entre fases y detiene con
+     `:unknown_cost` cuando se fija límite de coste y algún uso carece de coste conocido
+     (`unknown != 0`).
+  4. **Determinismo (`C17`):** `:rand` funcional explícito vía `seed:`, frontera de Pareto acotada
+     con desempate determinista por índice (el baseline gana empates), holdout opcional
+     `validation_cases:`, techo `max_candidate_bytes` y `diff` estructurado en memoria (sin
+     escritura a disco).
+- **Evidencia:** 320 pruebas focales offline y prueba dirigida de binding MCP en
+  `.exagent-local/f13-report.md` (más corrección del acople `Skills` → `Run.Capabilities` en
+  `capability_v2_test.exs`). Cualificación en vivo (2026-11-30,
+  `.exagent-local/f11-f14-live-receipt-2026-11-30.md`): en `openai:gpt-6-luna`
+  (3 casos train + 2 holdout, `max_iterations: 2`, `budget: [requests: 20]`, `seed: 42`)
+  alcanzó `:perfect_score` en 1 iteración subiendo el holdout de `0.0` (0/2) a `1.0` (2/2) con
+  `diff` estructurado sobre `:instructions` y uso separado `target`/`reflection`.
+  [Spec](../development/specs/F11-F14-blocks-a-d.md)
+
+### 2026-11-30 — Subagentes declarativos, transcript acotado y profundidad volátil (F12, 3.1.0)
+
+- **Problema:** existían delegación unitaria y handoffs, pero faltaban una tool unificada de
+  catálogo de especialistas, paso acotado de contexto conversacional al delegado y un límite
+  fail-closed de profundidad recursiva que no rompiera los registros durables de 3.0.
+- **Decisión:** incorporar tres extensiones candidatas volátiles (dictámenes C9–C12):
+  1. **`:max_depth` relativo y volátil (`C9–C10`):** campo de nodo volátil `depth_left` en
+     `ExecutionScope` (sin tocar `%UsageLimits{}` ni `Authority` persistida); `max_depth: n`
+     cuenta al hijo como primer nivel y prevalece siempre el límite más estricto del ancestro
+     (cuenta también hijos de Judge, Advisor y MCP). `run_child/4` devuelve
+     `{:error, %RunError{reason: {:max_depth_exceeded, n}}}`; las tools de delegación lo traducen a
+     `{:tool_error, ...}` visible al modelo. Rechazado en `run/3` y en continuaciones
+     (`:continuation_max_depth`).
+  2. **`history: :none | :transcript` (`C11`):** reutiliza una función pura extraída de
+     `Run.Handoff.view/6` con las mismas concesiones explícitas (`share_images`, `share_audio`,
+     `share_file_references`, `max_history_bytes` 256..1 MiB), reservando primero el prompt íntegro
+     de la subtarea y excluyendo la respuesta en curso y razonamientos firmados del padre. Se evita
+     el nombre `:fork` para reservarlo a un futuro fork de mensajes reales.
+  3. **`ExAgent.Coordination.subagent_tool/2` (`C12`):** catálogo de 1..32 especialistas con esquema
+     cerrado `{"agent": enum, "prompt": string}` (`additionalProperties: false`, compatible con
+     `strict_tools: true`), ejecutor compartido con `delegation_tool/2`, `{:retry, ...}` ante ID
+     desconocido y rechazo en admisión C7 (`:tool_continuation_binding_required`) antes de reclamar
+     registro.
+- **Evidencia:** 278 pruebas focales offline y manifiesto aditivo en `.exagent-local/f12-report.md`.
+  [Spec](../development/specs/F11-F14-blocks-a-d.md)
+
+### 2026-11-30 — Override de salida por ejecución/turno, Kino v2.1 y Dashboard (F11, 3.1.0)
+
+- **Problema:** un agente o `Server` necesitaba poder variar el esquema o políticas de salida por
+  ejecución/turno sin duplicar procesos ni debilitar C7 ni la guarda de presentación; faltaban
+  también `output_strict`/`:tool` lenient/`:stream` en `KinoExAgent.playground/2` y visibilidad de
+  `output_checks` y caché en métricas/Dashboard.
+- **Decisión:** incorporar mejoras candidatas (dictámenes C1–C8 paso i):
+  1. **Overrides fuera de `@run_options` (`C1–C4`):** `Run.Config.output_override_options/0`
+     (`:output`, `:output_mode`, `:output_repair`, `:output_schema_format`, `:output_strict`,
+     `:output_stream`, `:output_checks`) se admite solo en `run/3`, `run!/3`, `run_stream/3`,
+     `preview_request/3` y en `Server` (`chat/3`, `send_message/3`, `regenerate/2`) — nunca en
+     `@leaf_options`, `resume/3`, `run_child/4`, `steer/3`, Composition, Flow ni Jobs. Si viene
+     `:output`, las otras seis claves se reinician a defaults de `%ExAgent{}` antes de aplicar las
+     suministradas (`C2`). `output_override!/3` valida definición y perfil antes de IO (`C3`). Con
+     `:continuation` falla cerrado (`ArgumentError` en `run/3`; `{:unsupported,
+     :continuation_output_override}` en `Server`).
+  2. **Guarda fail-closed en `Server` (`C5–C6`):** un Server de texto no guardado rechaza un turno
+     con override estructurado con `{:error, {:unsupported, :output_override_unguarded}}`; la
+     admisión valida sin tirar el GenServer y `Turn.start` revalida frente al modelo vigente tras
+     `set_model/2`, fallando solo ese turno con `RunError` si el modelo cambió.
+  3. **Kino v2.1 y observabilidad pull-only (`C7–C8`):** `KinoExAgent.playground/2` delega en
+     overrides (sin `Map.replace!`), ofrece reparación en `:tool`, selector `output_strict` con
+     `wire_schema` y acción `:stream` en `Task` (cuando no hay `cassette_path`);
+     `Telemetry.metrics/0` añade `exagent.output.checks.{count,failed,error}` por `:mode`;
+     `exagent_dashboard` muestra `cache_hit_ratio` por conversación (`"unknown"` si falta evidencia,
+     sin promediar filas) manteniendo arquitectura 100 % pull-only.
+- **Evidencia:** 497 pruebas + 3 propiedades del núcleo, 15 de Kino, 37 de Dashboard y Dialyzer de
+  Dashboard en 0 avisos sin filtrar (`.exagent-local/f11-report.md`). Cualificación en vivo
+  (2026-11-30, `.exagent-local/f11-f14-live-receipt-2026-11-30.md`): un `Server` volátil guardado
+  aprobó el patrón turno 1 con override `output_mode: :tool` (`final_result`) seguido de turno 2 en
+  texto plano sin `final_result` tanto en `openai:gpt-6-luna` como en `anthropic:claude-haiku-5-5`.
+  [Spec](../development/specs/F11-F14-blocks-a-d.md)
 
 ### 2026-11-29 — Medición de salida estructurada: evaluadores Eval, ratio de caché, prefijo estable y suite qualify (F10, 3.1.0)
 

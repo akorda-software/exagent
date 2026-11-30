@@ -2,7 +2,7 @@ defmodule ExAgent.SkillsTest do
   use ExUnit.Case, async: true
   import ExAgent.TestSupport.Read, only: [read_ok!: 1]
 
-  alias ExAgent.{Server, Skill, Skills, Tool}
+  alias ExAgent.{Server, Skill, Skills, Tool, Toolset}
   alias ExAgent.Message.{Part, Request}
   alias ExAgent.Models.Test
   alias ExAgent.Skill.Frontmatter
@@ -476,6 +476,24 @@ defmodule ExAgent.SkillsTest do
       assert_raise ArgumentError, ~r/reserved_tool_name/, fn ->
         ExAgent.new(model: "test", skills: [%{skill | tools: [echo_tool("read_skill_file")]}])
       end
+    end
+  end
+
+  test "skills share identical tools with private Toolset provenance" do
+    shared = echo_tool("shared")
+    reviewed = echo_tool("reviewed")
+    a = Skill.new(name: "a", description: "d", content: "c", tools: [shared])
+
+    for tools <- [
+          Toolset.filter([shared, reviewed], ["shared"]),
+          Toolset.require_approval([shared, reviewed], ["reviewed"])
+        ] do
+      b = Skill.new(name: "b", description: "d", content: "c", tools: tools)
+      skills = [a, b]
+      assert :ok = Skills.validate(skills)
+      agent = ExAgent.new(model: "test", skills: skills)
+      assert Enum.count(agent.tools, &(&1.name == "shared")) == 1
+      assert Enum.count(Skills.tools(skills), &(&1.name == "shared")) == 1
     end
   end
 

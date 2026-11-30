@@ -1,6 +1,11 @@
 defmodule ExAgent.ModelProfile do
   @moduledoc stability: :stable
-  @moduledoc candidate_fields: [:file_references, :reasoning_binding, :strict_output_modes]
+  @moduledoc candidate_fields: [
+               :file_references,
+               :reasoning_binding,
+               :strict_output_modes,
+               :strict_tools
+             ]
   @moduledoc """
   The capabilities a model declares for request admission and host discovery.
 
@@ -25,6 +30,8 @@ defmodule ExAgent.ModelProfile do
   - Candidate `strict_output_modes` — the subset of `[:native, :tool]` in
     which the adapter constrains structured output when `output_strict` is
     enabled. The default is empty.
+  - Candidate `strict_tools` requires the adapter to constrain every function
+    tool on requests that enable the policy. The default is `false`.
   - Candidate `reasoning_binding` — `:prefix` when replayable reasoning depends on the
     earlier model input, `:none` by default. Adapters declaring `:prefix` must
     enforce it when admitting reasoning to their requests. A Fallback declares
@@ -45,6 +52,7 @@ defmodule ExAgent.ModelProfile do
             supports_image_tool_results: false,
             supports_json_schema_output: false,
             strict_output_modes: [],
+            strict_tools: false,
             reasoning_binding: :none,
             accounting_quality: :unknown
 
@@ -62,6 +70,7 @@ defmodule ExAgent.ModelProfile do
           supports_image_tool_results: boolean(),
           supports_json_schema_output: boolean(),
           strict_output_modes: [:native | :tool],
+          strict_tools: boolean(),
           reasoning_binding: reasoning_binding(),
           accounting_quality: accounting_quality()
         }
@@ -95,6 +104,11 @@ defmodule ExAgent.ModelProfile do
 
   def check_strict_output(_, _), do: :ok
 
+  @doc false
+  def check_strict_tools(%{supports_tools: true, strict_tools: true}, _), do: :ok
+  def check_strict_tools(_, %{strict_tools: true}), do: {:error, {:unsupported, :strict_tools}}
+  def check_strict_tools(_, _), do: :ok
+
   defp strict_shape?(%{supports_json_schema_output: true}, %{
          output_mode: :native,
          output_object: %{json_schema: schema},
@@ -114,6 +128,7 @@ defmodule ExAgent.ModelProfile do
   @doc false
   def check_request(profile, messages, params) do
     with :ok <- check_strict_output(profile, params),
+         :ok <- check_strict_tools(profile, params),
          do: check_other_requirements(profile, messages, params)
   end
 

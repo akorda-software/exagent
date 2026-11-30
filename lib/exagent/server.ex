@@ -119,11 +119,14 @@ defmodule ExAgent.Server do
                     max_input_bytes max_pending_bytes max_history_bytes continuation catalog observability
                     event_buffer idle_timeout hibernate_after missing max_admission_receipts)a
   @request_base Request.forwarded_options() ++ ~w(observability trace_context)a
+  @turn_output_options ExAgent.Run.Config.output_override_options()
   @chat_options @request_base ++ ~w(message_history timeout request_id)a
   @submit_options @chat_options ++ [:idempotency_key]
-  @send_options [:queue | @submit_options]
+  @chat_turn_options @chat_options ++ @turn_output_options
+  @send_options [:queue | @submit_options] ++ @turn_output_options
   @resume_options @request_base ++ ~w(timeout)a
-  @request_candidate_options [:observability, :usage_limits]
+  @shared_request_candidate_options [:observability, :usage_limits]
+  @request_candidate_options @shared_request_candidate_options ++ @turn_output_options
 
   @doc validated_options: {@start_options, [:agent]},
        candidate_options: [:observability]
@@ -223,7 +226,7 @@ defmodule ExAgent.Server do
     }
   end
 
-  @doc validated_options: {@chat_options, []}, candidate_options: @request_candidate_options
+  @doc validated_options: {@chat_turn_options, []}, candidate_options: @request_candidate_options
   @doc """
   Execute a run and wait for its outcome. Options are `:deps`, `:model_settings`, `:stream_text`,
   `:tool_call_deltas`, `:child_events`, `:estimate_cost`, `:deadline`, `:max_concurrent_requests`,
@@ -234,6 +237,13 @@ defmodule ExAgent.Server do
   each field, and strict accounting wins when both policies are supplied.
   Explicit `:message_history` overrides accumulated context. The Server owns
   the run ID, event and progress callbacks, and instruction management.
+
+  Candidate output settings follow the override rules in `ExAgent.run/3` and
+  apply to this turn. A Server configured with `:continuation` or `:catalog`
+  returns `{:error, {:unsupported, :continuation_output_override}}`. A turn
+  that requires guarded output presentation can run only on a Server with
+  guarded presentation. Otherwise it returns
+  `{:error, {:unsupported, :output_override_unguarded}}`.
 
   Jobs start a host turn with an explicit `ExAgent.Message.Part.JobNotice`.
   Ordinary text and multimodal prompts are user input. The Server never infers
@@ -256,7 +266,7 @@ defmodule ExAgent.Server do
   @spec chat(GenServer.server(), term(), keyword()) ::
           {:ok, ExAgent.Result.t()} | {:error, term()}
   def chat(server, prompt, opts \\ []) do
-    opts = Request.options!(opts, @chat_options)
+    opts = Request.options!(opts, @chat_turn_options)
     timeout = ExAgent.CallTimeout.validate!(Keyword.get(opts, :timeout, :infinity))
     Request.call!(server, {:chat, prompt, opts}, timeout, :result_unconfirmed)
   end
@@ -406,6 +416,11 @@ defmodule ExAgent.Server do
   the same scoped Store. By default this selects the latest user turn. Pass its
   root run ID as `:at` to select explicitly and `:prompt` to submit an edit.
   Pass new-turn options in `:run_options` using the options of `send_message/3`.
+  Supply output overrides again to apply them to the regenerated turn.
+  A live source validates overrides before creating a branch. If the
+  destination rejects an override, regeneration tries to discard the unused
+  branch before reporting the error. An invalid override raises `ArgumentError`
+  when no branch is retained.
   Regeneration supplies the forked history and disables queueing. It rejects
   `:message_history` and `:queue` in `:run_options`.
   An optional `:admit` function receives the branch key and validated prompt
@@ -438,7 +453,12 @@ defmodule ExAgent.Server do
   """
   @spec regenerate(GenServer.server(), keyword()) :: {:ok, map()} | {:error, term()}
   def regenerate(server, opts),
-    do: Fork.regenerate(server, opts, @submit_options -- [:message_history])
+    do:
+      Fork.regenerate(
+        server,
+        opts,
+        (@submit_options -- [:message_history]) ++ @turn_output_options
+      )
 
   @doc validated_options: {[timeout: CallTimeout.default()], []}
   @doc """
@@ -459,10 +479,12 @@ defmodule ExAgent.Server do
   @spec regeneration_target(GenServer.server(), keyword()) :: {:ok, map()} | {:error, term()}
   def regeneration_target(server, opts \\ []), do: read(server, :regeneration_target, opts)
 
-  @doc validated_options: {@submit_options, []}, candidate_options: @request_candidate_options
+  @doc validated_options: {@submit_options, []},
+       candidate_options: @shared_request_candidate_options
   @doc """
   Submit a turn at the front of the queue. Accepts the same options as
-  `send_message/3` except `:queue` and returns the same admission receipt.
+  `send_message/3` except `:queue` and the candidate output overrides. Returns
+  the same admission receipt.
   """
   @spec steer(GenServer.server(), term(), keyword()) ::
           {:ok, admission_receipt()} | {:error, term()}
@@ -893,7 +915,8 @@ defmodule ExAgent.Server do
     )
   end
 
-  @doc validated_options: {@resume_options, []}, candidate_options: @request_candidate_options
+  @doc validated_options: {@resume_options, []},
+       candidate_options: @shared_request_candidate_options
   @doc """
   Resume the exact ready revision identified by `reference` in a new owned worker.
 
@@ -1012,8 +1035,20 @@ defmodule ExAgent.Server do
   def handle_call({:fork_history, new_id, cut}, _from, state),
     do: Fork.fork_history(state, new_id, cut)
 
+  def handle_call({:fork_history, new_id, cut, run_options}, _from, state) do
+    agent = %{state.agent | model: state.model}
+
+    case Request.turn_output(state, agent, run_options, Request.turn_label(:regenerate)) do
+      {:ok, _} -> Fork.fork_history(state, new_id, cut)
+      {:error, _} = error -> {:reply, error, state}
+    end
+  end
+
   def handle_call({:fork_store, store, key}, _from, state),
     do: Fork.check_store(state, store, key)
+
+  def handle_call({:discard_rejected_fork, store, key, generation}, _from, state),
+    do: Fork.discard_rejected(state, store, key, generation)
 
   def handle_call(:turns, _from, state), do: Queue.turns(state)
   def handle_call({:receipt, key}, _from, state), do: Queue.receipt(state, key)

@@ -546,5 +546,52 @@ For structured-output regressions, pair it with the candidate evaluators
 `0.0`), and run `mix exagent.qualify --model P:ID --suite structured_output --json`
 to benchmark a real endpoint across schemas, modes, repair, and strict decoding.
 
+## Optimize prompts and tool descriptions
+
+**Candidate API.**
+
+`ExAgent.Optimize.reflect/3` searches in memory for better static
+`:instructions` or user-defined `{:tool, name}` descriptions using a bounded
+Pareto frontier over an `ExAgent.Eval` training set and an optional holdout
+split:
+
+```elixir
+alias ExAgent.{Eval, Optimize}
+
+{:ok, %Optimize.Result{} = opt} =
+  Optimize.reflect(agent, train_cases,
+    validation_cases: validation_cases,
+    evaluators: [Eval.equals(), Eval.output_checks()],
+    reflection_model: "openai:gpt-6-luna",
+    params: [:instructions, {:tool, "lookup_order"}],
+    max_iterations: 4,
+    budget: [requests: 40, cost_cents: 25],
+    seed: 42
+  )
+
+opt.best        # => %ExAgent{} winning on validation_cases (ties keep baseline)
+opt.diff        # => [%{param: :instructions, before: ..., after: ...}]
+opt.usage       # => %{target: %Usage{}, reflection: %Usage{}}
+opt.stop_reason # => :max_iterations | :budget_exhausted | :unknown_cost | :perfect_score | :reflection_failed
+```
+
+Key boundaries:
+
+- **In-memory and explicit ownership:** `Optimize.reflect/3` never writes files
+  to disk. It edits only the agent's single static instruction part and/or
+  user-defined tool descriptions (capability, Skill, Toolset, and MCP-provided
+  tools are excluded, and `{:skill, _}` is not an editable parameter). Dynamic
+  instruction functions and tool callables are preserved intact.
+- **Honest budget and holdout accounting:** `:budget` counts both target
+  evaluation phases (including judges and simulated users) and reflection runs,
+  stopping with `:unknown_cost` whenever a configured `:cost_cents` budget
+  observes unknown cost. Reflection never sees `:validation_cases`; ties on the
+  selection split keep the baseline.
+- **Explicit seed:** `:seed` drives a functional `:rand` state for repeatable
+  minibatch sampling and tie-breaks with deterministic models, while
+  `baseline_report` and `best_report` preserve standard `Eval.Report` JSON v1
+  shapes.
+
 API: `ExAgent.Models.Test`, `ExAgent.Case`, `ExAgent.Fixture`,
-`ExAgent.Eval`, `ExAgent.Eval.Case`, `ExAgent.Eval.Online`.
+`ExAgent.Eval`, `ExAgent.Eval.Case`, `ExAgent.Eval.Online`, `ExAgent.Optimize`,
+`ExAgent.Optimize.Result`.

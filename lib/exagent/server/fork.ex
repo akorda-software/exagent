@@ -6,7 +6,8 @@ defmodule ExAgent.Server.Fork do
   alias ExAgent.Continuation.{Deferral, GuardrailEvidence, Record, Retry, Storage}
   alias ExAgent.Message.{Part, Request, Response, Usage}
   alias ExAgent.Retention.{Inventory, Subject}
-  alias ExAgent.Server.{Lifecycle, Snapshot}
+  alias ExAgent.Run.Config
+  alias ExAgent.Server.{Lifecycle, Snapshot, State}
   alias ExAgent.Server.Request, as: TurnRequest
   alias ExAgent.Store.Scope
 
@@ -61,7 +62,7 @@ defmodule ExAgent.Server.Fork do
          :ok <- validate_replacement(opts[:prompt]),
          :ok <- ExAgent.Conversations.admission_open(manager),
          {:ok, {branch, original, store, generation}} <-
-           ExAgent.Conversations.branch(server, new_id, {:before, at}, timeout) do
+           regeneration_branch(server, new_id, {:before, at}, timeout, run) do
       key = {branch.namespace, new_id}
       prompt = opts[:prompt] || original
 
@@ -73,7 +74,7 @@ defmodule ExAgent.Server.Fork do
                  key,
                  fn pid ->
                    case ServerCall.read(pid, {:fork_store, store, key}, timeout) do
-                     :ok -> Server.send_message(pid, prompt, Keyword.put(run, :queue, false))
+                     :ok -> submit_turn(pid, prompt, run)
                      {:error, _} = error -> error
                    end
                  end,
@@ -96,15 +97,71 @@ defmodule ExAgent.Server.Fork do
           {:ok, Map.put(receipt, :branch, branch)}
 
         {:discard, reason} ->
-          case discard(store, new_id, generation) do
-            :ok -> {:error, reason}
-            {:error, _} -> {:error, {:branch_created, branch, reason}}
-          end
+          finish_discard(discard(store, new_id, generation), branch, reason)
+
+        {:discard, pid, reason} ->
+          cleanup =
+            case ServerCall.call(
+                   pid,
+                   {:discard_rejected_fork, store, key, generation},
+                   timeout,
+                   :result_unconfirmed
+                 ) do
+              {:error, :unavailable} -> discard(store, new_id, generation)
+              reply -> reply
+            end
+
+          finish_discard(cleanup, branch, reason)
 
         {:error, reason} ->
           {:error, {:branch_created, branch, reason}}
       end
     end
+  end
+
+  defp submit_turn(pid, prompt, run) do
+    case Server.send_message(pid, prompt, Keyword.put(run, :queue, false)) do
+      {:error, {:unsupported, feature} = reason}
+      when feature in [:output_override_unguarded, :continuation_output_override] ->
+        {:discard, pid, reason}
+
+      result ->
+        result
+    end
+  rescue
+    error in ArgumentError ->
+      message =
+        String.replace_prefix(
+          Exception.message(error),
+          TurnRequest.turn_label(:send_if_idle) <> ":",
+          TurnRequest.turn_label(:regenerate) <> ":"
+        )
+
+      {:discard, pid, {:raise, %{error | message: message}, __STACKTRACE__}}
+  end
+
+  defp finish_discard(:ok, _branch, {:raise, error, stacktrace}), do: reraise(error, stacktrace)
+  defp finish_discard(:ok, _branch, reason), do: {:error, reason}
+
+  defp finish_discard({:error, _}, branch, {:raise, error, _}),
+    do: {:error, {:branch_created, branch, error}}
+
+  defp finish_discard({:error, _}, branch, reason),
+    do: {:error, {:branch_created, branch, reason}}
+
+  defp regeneration_branch({%Scope{}, _} = source, new_id, cut, timeout, _run),
+    do: ExAgent.Conversations.branch(source, new_id, cut, timeout)
+
+  defp regeneration_branch(server, new_id, cut, timeout, run) do
+    if Config.output_override?(run),
+      do:
+        TurnRequest.call!(
+          server,
+          {:fork_history, new_id, cut, run},
+          timeout,
+          :result_unconfirmed
+        ),
+      else: ExAgent.Conversations.branch(server, new_id, cut, timeout)
   end
 
   defp validate_replacement(nil), do: :ok
@@ -167,11 +224,22 @@ defmodule ExAgent.Server.Fork do
     end
   end
 
-  def check_store(state, store, key) do
+  def check_store(state, store, key), do: {:reply, validate_destination(state, store, key), state}
+
+  defp validate_destination(state, store, key) do
     if key == {state.namespace, state.agent_id} and
          Retention.Subject.same_store?(state.store, store),
-       do: {:reply, :ok, state},
-       else: {:reply, {:error, :destination_store_mismatch}, state}
+       do: :ok,
+       else: {:error, :destination_store_mismatch}
+  end
+
+  def discard_rejected(state, store, {_, id} = key, generation) do
+    with :ok <- validate_destination(state, store, key),
+         :ok <- discard(state, id, generation) do
+      {:stop, {:shutdown, :regeneration_rejected}, :ok, state}
+    else
+      {:error, _} = error -> {:reply, error, state}
+    end
   end
 
   def create(%Scope{store: {module, config}, namespace: namespace}, origin, destination, cut)
@@ -194,19 +262,46 @@ defmodule ExAgent.Server.Fork do
 
   def create(_, _, _, _), do: {:error, :unsupported_store_capability}
 
-  def discard(store, id, generation) do
+  # The rejected destination can discard its own unused seed in a single
+  # GenServer call. The Store checks the generation, revision, admissions
+  # and remaining inventory references.
+  def discard(
+        %State{
+          agent_id: id,
+          status: :idle,
+          revision: 1,
+          seq: 0,
+          checkpoint_error: nil,
+          continuation_checkpoint: nil,
+          attachments: attachments
+        } =
+          state,
+        id,
+        generation
+      )
+      when map_size(attachments) == 0,
+      do: discard(state.store, id, generation, self())
+
+  def discard(%State{}, _, _), do: {:error, :fork_in_use}
+  def discard(store, id, generation), do: discard(store, id, generation, nil)
+
+  defp discard(store, id, generation, owner) do
     case Store.scope_parts(store) do
       {:ok, scoped, {module, _}, namespace} when module in [Store.ETS, Store.Postgres] ->
-        discard_seed(scoped, namespace, id, generation)
+        discard_seed(scoped, namespace, id, generation, owner)
 
       _ ->
         {:error, :unsupported_store_capability}
     end
   end
 
-  defp discard_seed(store, namespace, id, generation) do
+  defp discard_seed(store, namespace, id, generation, owner) do
     with :ok <- RuntimeIdentity.validate(namespace, id),
-         [] <- ExAgent.Runtime.Index.retention_owners(:agent, namespace, id),
+         [] <-
+           Enum.reject(
+             ExAgent.Runtime.Index.retention_owners(:agent, namespace, id),
+             &(&1 == owner)
+           ),
          {:ok, :sealed} <- Subject.access(store, id, {:discard_fork, generation}) do
       :ok
     else

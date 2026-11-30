@@ -6,13 +6,20 @@ end
 
 repo =
   if port = System.get_env("EXAGENT_DASHBOARD_PG_PORT") do
+    endpoint =
+      case System.get_env("PGHOST") do
+        "/" <> _ = socket_dir -> [socket_dir: socket_dir]
+        _ -> [hostname: "127.0.0.1"]
+      end
+
     [
       {InspectorFixture.Repo,
-       hostname: "127.0.0.1",
-       port: String.to_integer(port),
-       username: System.fetch_env!("USER"),
-       database: "exagent_dashboard_test",
-       pool_size: 2}
+       [
+         port: String.to_integer(port),
+         username: System.get_env("PGUSER") || System.fetch_env!("USER"),
+         database: "exagent_dashboard_test",
+         pool_size: 2
+       ] ++ endpoint}
     ]
   else
     []

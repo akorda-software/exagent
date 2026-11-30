@@ -87,7 +87,7 @@ defmodule ExAgent.Run.RequestPreview do
 
     tools = Enum.map(wire_params.function_tools, &Tool.definition/1)
 
-    %{
+    preview = %{
       instructions: Enum.map(parts, & &1.content),
       system_parts: parts,
       messages: messages,
@@ -107,6 +107,8 @@ defmodule ExAgent.Run.RequestPreview do
       estimated_tokens: Estimate.messages(messages) + Estimate.request_parameters(wire_params),
       estimator: :bytes_div_4
     }
+
+    if params.strict_tools, do: Map.put(preview, :strict_tools, true), else: preview
   end
 
   defp projection_bytes(messages, params, tools) do

@@ -10,6 +10,77 @@ Target: **3.1.0** (additive minor release in development on branch `3.1.0`; `mai
 
 ### Added
 
+- **Provider-constrained function tools (candidate).** Opt in with
+  `strict_tools: true` on the agent and check `Model.profile(model).strict_tools`.
+  Tool-capable OpenAI and Azure Responses and the default Test profile declare
+  support. Each Fallback leaf must qualify. Optional fields must already
+  accept null. If a schema cannot project, configuration reports the tool and
+  path. A late request error reports `{:unsupported, {:strict_tools, name, pointer}}`.
+  Local validation uses the full declared schema. Frame 3 supports changing
+  the policy on approval resume with the same logical inventory. Durable
+  Composition and Flow reject it with `{:unsupported, :continuation_strict_tools}`.
+  The default `false` preserves existing wire behavior and recordings. When
+  opting in, record new fixtures and version a changed pinned root definition
+  through the normal catalogue lock workflow.
+
+- **Per-run and per-turn output overrides, Kino playground streaming, and check/cache observability (candidate):**
+  - `ExAgent.run/3`, `ExAgent.run!/3`, `ExAgent.run_stream/3`,
+    `ExAgent.preview_request/3`, and `ExAgent.Server` (`chat/3`, `send_message/3`,
+    `regenerate/2`) accept seven candidate output override options (`:output`,
+    `:output_mode`, `:output_repair`, `:output_schema_format`, `:output_strict`,
+    `:output_stream`, `:output_checks`) outside the durable leaf option set.
+    Passing `:output` resets the other six keys to `%ExAgent{}` defaults before
+    applying call-supplied keys; omitting `:output` inherits remaining policies
+    from the base agent. Rejected on durable runs (`ArgumentError`), durable or
+    catalog `Server`s (`{:error, {:unsupported, :continuation_output_override}}`),
+    and plain unguarded text `Server`s when requesting guarded structured output
+    (`{:error, {:unsupported, :output_override_unguarded}}`).
+    A live `Server.regenerate/2` source validates overrides before creating the
+    branch. If the destination rejects an override, regeneration discards an
+    eligible unused branch and reports the validation failure.
+  - `KinoExAgent.playground/2` (`kino_exagent 0.2.0`) delegates to override
+    options, adds `:tool` repair, `output_strict` + `wire_schema` preview, and a
+    non-blocking `:stream` action (when `:cassette_path` is unset).
+  - `ExAgent.Telemetry.metrics/0` adds `exagent.output.checks.count`,
+    `exagent.output.checks.failed`, and `exagent.output.checks.error` tagged by
+    `:mode`. `exagent_dashboard` displays per-conversation prompt-cache hit
+    ratios via `Message.Usage.cache_hit_ratio/1` (`"unknown"` when unavailable,
+    never averaging ratios across rows) while remaining strictly pull-only.
+
+- **Declarative subagent catalog, bounded transcript delegation, and relative `max_depth` (candidate):**
+  - `ExAgent.Coordination.subagent_tool/2` exposes 1–32 named specialists under
+    one tool with a closed all-required `{"agent": enum, "prompt": string}`
+    schema (`additionalProperties: false`, compatible with `strict_tools: true`).
+  - `Coordination.delegation_tool/2` and `subagent_tool/2` add volatile
+    `history: :none | :transcript` sharing `ExAgent.Handoff`'s bounded
+    provider-neutral view and explicit attachment grants (`share_images`,
+    `share_audio`, `share_file_references`, `max_history_bytes`), always
+    preserving the subtask prompt intact and omitting in-progress tool calls and
+    signed reasoning.
+  - `ExAgent.run_child/4`, `delegation_tool/2`, and `subagent_tool/2` add
+    volatile relative `max_depth: pos_integer()` enforced in `ExecutionScope`
+    without changing `%ExAgent.UsageLimits{}` (tightest ancestor wins; counts
+    Judge, Advisor and MCP children; returns `{:max_depth_exceeded, n}` in
+    `run_child/4` and a model-visible `{:tool_error, ...}` in delegation tools).
+    Volatile-only: rejected in durable continuations before the first model
+    request (`:tool_continuation_binding_required` / `:continuation_max_depth`).
+
+- **Reflective Pareto prompt and tool-description optimizer (candidate):**
+  `ExAgent.Optimize.reflect/3` and `ExAgent.Optimize.Result` optimize one static
+  `:instructions` string and/or user-owned `{:tool, name}` descriptions in
+  memory (never writing to disk; excluding capability/skill/toolset/MCP tools)
+  using a bounded Pareto frontier, functional `:rand` seeding, optional
+  `validation_cases:` holdout, structured diffs, separate `target`/`reflection`
+  usage accounting, and a `budget: [requests:, cost_cents:]` cap that stops with
+  `:unknown_cost` whenever cost is unknown (`unknown != 0`), without altering
+  `%Eval.Result{}` or published `Eval.Report` JSON v1.
+  Keep training and validation case names distinct and set `:max_candidate_bytes`
+  high enough for the current text of each selected parameter. Both checks run
+  before evaluation.
+
+- **Shared skill tools.** Identical tools shared by skills deduplicate even when
+  one has passed through a `Toolset` operation that leaves its definition intact.
+
 - **Provider-constrained structured output (candidate).** Set `output_strict: true`
   on `ExAgent.new/1` to constrain native output on OpenAI Chat, OpenAI Responses
   and qualifying Anthropic Messages models, or output tools on OpenAI Responses.

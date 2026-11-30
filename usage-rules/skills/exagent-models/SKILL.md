@@ -88,6 +88,13 @@ agent = ExAgent.new(
 - With `output_strict: true` (candidate), each leaf must advertise the
   output mode in its `strict_output_modes` field (candidate) and represent
   the schema. Use `ExAgent.preview_request/3` (candidate) to inspect the projection.
+- For agent `strict_tools: true` (candidate), require `Model.profile(model).strict_tools`
+  and tool support in every Fallback leaf. The stock ReqLLM adapter exposes
+  this on OpenAI and Azure Responses. Test enables it in its default profile
+  and respects a custom profile. Custom adapters default to `false`. Local
+  Ollama, LM Studio and vLLM profiles reject both strict policies at admission.
+  Switching the strict function tool policy retires incompatible replayable
+  reasoning on `:prefix` models, including on persistent agent resume.
 - Quota estimate/reservation, confirmed request counts and qualified actual
   usage are separate. Partial reports can leave a quota or spend hold in
   place. Unknown cost requires reconciliation, including before settling zero.

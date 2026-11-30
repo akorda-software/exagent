@@ -163,6 +163,11 @@ defmodule ExAgent.Fixture.Dispatch do
       output: output,
       settings: settings && settings |> Map.from_struct() |> Map.delete(:timeout)
     }
+    |> then(fn request ->
+      if Map.get(p, :strict_tools) == true,
+        do: Map.put(request, :strict_tools, true),
+        else: request
+    end)
     |> Jason.encode!(maps: :strict)
     |> Jason.decode!()
   end

@@ -46,6 +46,24 @@ ExAgent.Tool.new(
   structured output. Default `:tool` uses an output tool such as `final_result`.
   Derive an Ecto output from an `embedded_schema` with `changeset/2`.
 
+## Candidate strict function tools
+
+- Set `strict_tools: true` in `ExAgent.new/1` when the model profile declares
+  both `supports_tools: true` and `strict_tools: true`. OpenAI and Azure
+  Responses send every function tool with wire `strict: true`. The default is
+  `false`, which keeps the opportunistic Responses policy.
+- Supply object properties and use explicitly closed schemas for empty objects.
+  An optional property must already allow JSON null. Required and nullable typed
+  `deftool` arguments work. A free object, `oneOf`, explicit open properties or
+  the optional fields in the built-in Memory tool can prevent admission. Follow
+  the tool name and JSON Pointer in `ArgumentError`. Late projection failure
+  returns `{:unsupported, {:strict_tools, name, pointer}}` before model dispatch.
+- The adapter projects the wire copy. Full local validation uses the declared
+  schema and keeps decoded null values. `output_strict:` governs output tools.
+- `Coordination.delegation_tool/2` with its required prompt and
+  `Coordination.subagent_tool/2` (candidate) with its closed `agent` and `prompt` fields
+  can be projected. The latter accepts 1–32 specialists and is volatile.
+
 ## Candidate structured output
 
 - Set `output_schema_format: :compact` (candidate) on a `:prompted` agent to

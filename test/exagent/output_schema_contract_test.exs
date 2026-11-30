@@ -15,6 +15,7 @@ defmodule ExAgent.OutputSchemaContractTest do
              output_schema_format: :json_schema,
              output_stream: nil,
              output_strict: false,
+             strict_tools: false,
              observability: nil,
              context_overflow: nil,
              handoffs: []
@@ -35,7 +36,8 @@ defmodule ExAgent.OutputSchemaContractTest do
         :output_repair,
         :output_schema_format,
         :output_stream,
-        :output_strict
+        :output_strict,
+        :strict_tools
       ])
 
     assert Enum.sort(Map.keys(original_fields)) ==

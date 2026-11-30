@@ -181,13 +181,49 @@ defmodule ExAgent.DashboardTest do
     assert {:ok, _} = Server.chat(known, "hello")
 
     {:ok, view, _} = live(conn, "/dashboard/exagent")
-    row = view |> element("#exagent-servers tbody tr", "unknown") |> render()
+    row = view |> element("tr[phx-value-entry='#{entry(unknown)}']") |> render()
     assert row =~ ~r/exagent-servers-tokens[^>]*>\s*—\s*</
 
     {:ok, view, _} = live(conn, "/dashboard/exagent?nav=usage")
     total = view |> element("#exagent-usage tbody tr", "All") |> render()
     assert total =~ "≥ 3" and total =~ "≥ 2"
     refute total =~ ~r/>\s*3\s*</
+  end
+
+  test "shows each conversation's cache ratio and preserves unknown coverage", %{conn: conn} do
+    shares = [
+      {"inclusive",
+       Usage.normalized(%{
+         input_tokens: 100,
+         output_tokens: 5,
+         cached_tokens: 25,
+         input_includes_cached: true
+       }), "25.0%"},
+      {"exclusive",
+       Usage.normalized(%{
+         input_tokens: 20,
+         output_tokens: 5,
+         cached_tokens: 60,
+         input_includes_cached: false
+       }), "75.0%"},
+      {"unknown-cache", %Usage{input_tokens: 100, output_tokens: 5}, "unknown"}
+    ]
+
+    for {id, usage, _} <- shares do
+      pid = server(id, [], %Model{usage: usage})
+      assert {:ok, _} = Server.chat(pid, "hello")
+    end
+
+    {:ok, view, html} = live(conn, "/dashboard/exagent")
+    assert html =~ "Cache hit ratio"
+
+    for {id, _, expected} <- shares do
+      row = view |> element("#exagent-servers tbody tr", id) |> render()
+      assert row =~ ~r/exagent-servers-cache_hit_ratio[^>]*>\s*#{Regex.escape(expected)}\s*</
+    end
+
+    {:ok, _view, totals} = live(conn, "/dashboard/exagent?nav=usage")
+    refute totals =~ "Cache hit ratio"
   end
 
   test "usage shows mixed token provenance with complete counts", %{conn: conn} do

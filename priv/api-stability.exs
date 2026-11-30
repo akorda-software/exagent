@@ -35,12 +35,14 @@
               {:rate_limiter, :optional, :no_validator_default, :stable},
               {:skills, :optional, :no_validator_default, :stable},
               {:spend_budget, :optional, :no_validator_default, :candidate},
+              {:strict_tools, :optional, :no_validator_default, :candidate},
               {:tool_timeout, :optional, :no_validator_default, :stable},
               {:tools, :optional, :no_validator_default, :stable},
               {:usage_limits, :optional, :no_validator_default, :stable}
             ],
             candidate_options: [:context_overflow, :handoffs, :observability, :output_checks,
-             :output_repair, :output_schema_format, :output_stream, :output_strict, :spend_budget]
+             :output_repair, :output_schema_format, :output_stream, :output_strict, :spend_budget,
+             :strict_tools]
           ]},
          {:function, :preview_request, 3,
           [
@@ -49,8 +51,17 @@
             validated_options: [
               {:deps, :optional, :no_validator_default, :candidate},
               {:message_history, :optional, :no_validator_default, :candidate},
-              {:model_settings, :optional, :no_validator_default, :candidate}
-            ]
+              {:model_settings, :optional, :no_validator_default, :candidate},
+              {:output, :optional, :no_validator_default, :candidate},
+              {:output_checks, :optional, :no_validator_default, :candidate},
+              {:output_mode, :optional, :no_validator_default, :candidate},
+              {:output_repair, :optional, :no_validator_default, :candidate},
+              {:output_schema_format, :optional, :no_validator_default, :candidate},
+              {:output_stream, :optional, :no_validator_default, :candidate},
+              {:output_strict, :optional, :no_validator_default, :candidate}
+            ],
+            candidate_options: [:output, :output_checks, :output_mode, :output_repair,
+             :output_schema_format, :output_stream, :output_strict]
           ]},
          {:function, :resume, 3,
           [
@@ -134,13 +145,22 @@
               {:on_input, :optional, :no_validator_default, :candidate},
               {:on_progress, :optional, :no_validator_default, :stable},
               {:on_steering, :optional, :no_validator_default, :candidate},
+              {:output, :optional, :no_validator_default, :candidate},
+              {:output_checks, :optional, :no_validator_default, :candidate},
+              {:output_mode, :optional, :no_validator_default, :candidate},
+              {:output_repair, :optional, :no_validator_default, :candidate},
+              {:output_schema_format, :optional, :no_validator_default, :candidate},
+              {:output_stream, :optional, :no_validator_default, :candidate},
+              {:output_strict, :optional, :no_validator_default, :candidate},
               {:permissions, :optional, :no_validator_default, :stable},
               {:stream_text, :optional, :no_validator_default, :stable},
               {:tool_call_deltas, :optional, :no_validator_default, :stable},
               {:trace_context, :optional, :no_validator_default, :stable},
               {:usage_limits, :optional, :no_validator_default, :candidate}
             ],
-            candidate_options: [:observability, :on_input, :on_steering, :usage_limits]
+            candidate_options: [:observability, :on_input, :on_steering, :output, :output_checks,
+             :output_mode, :output_repair, :output_schema_format, :output_stream, :output_strict,
+             :usage_limits]
           ]},
          {:function, :run!, 3,
           [
@@ -164,13 +184,22 @@
               {:on_input, :optional, :no_validator_default, :candidate},
               {:on_progress, :optional, :no_validator_default, :stable},
               {:on_steering, :optional, :no_validator_default, :candidate},
+              {:output, :optional, :no_validator_default, :candidate},
+              {:output_checks, :optional, :no_validator_default, :candidate},
+              {:output_mode, :optional, :no_validator_default, :candidate},
+              {:output_repair, :optional, :no_validator_default, :candidate},
+              {:output_schema_format, :optional, :no_validator_default, :candidate},
+              {:output_stream, :optional, :no_validator_default, :candidate},
+              {:output_strict, :optional, :no_validator_default, :candidate},
               {:permissions, :optional, :no_validator_default, :stable},
               {:stream_text, :optional, :no_validator_default, :stable},
               {:tool_call_deltas, :optional, :no_validator_default, :stable},
               {:trace_context, :optional, :no_validator_default, :stable},
               {:usage_limits, :optional, :no_validator_default, :candidate}
             ],
-            candidate_options: [:observability, :on_input, :on_steering, :usage_limits]
+            candidate_options: [:observability, :on_input, :on_steering, :output, :output_checks,
+             :output_mode, :output_repair, :output_schema_format, :output_stream, :output_strict,
+             :usage_limits]
           ]},
          {:function, :run_child, 4,
           [
@@ -186,6 +215,7 @@
               {:fixture, :optional, :no_validator_default, :stable},
               {:max_concurrent_requests, :optional, :no_validator_default, :stable},
               {:max_concurrent_tools, :optional, :no_validator_default, :stable},
+              {:max_depth, :optional, :no_validator_default, :candidate},
               {:max_history_bytes, :optional, :no_validator_default, :stable},
               {:max_payload_bytes, :optional, :no_validator_default, :stable},
               {:message_history, :optional, :no_validator_default, :stable},
@@ -200,7 +230,8 @@
               {:trace_context, :optional, :no_validator_default, :stable},
               {:usage_limits, :optional, :no_validator_default, :candidate}
             ],
-            candidate_options: [:observability, :on_input, :on_steering, :usage_limits]
+            candidate_options: [:max_depth, :observability, :on_input, :on_steering,
+             :usage_limits]
           ]},
          {:function, :run_stream, 3,
           [
@@ -224,13 +255,22 @@
               {:on_input, :optional, :no_validator_default, :candidate},
               {:on_progress, :optional, :no_validator_default, :stable},
               {:on_steering, :optional, :no_validator_default, :candidate},
+              {:output, :optional, :no_validator_default, :candidate},
+              {:output_checks, :optional, :no_validator_default, :candidate},
+              {:output_mode, :optional, :no_validator_default, :candidate},
+              {:output_repair, :optional, :no_validator_default, :candidate},
+              {:output_schema_format, :optional, :no_validator_default, :candidate},
+              {:output_stream, :optional, :no_validator_default, :candidate},
+              {:output_strict, :optional, :no_validator_default, :candidate},
               {:permissions, :optional, :no_validator_default, :stable},
               {:stream_text, :optional, :no_validator_default, :stable},
               {:tool_call_deltas, :optional, :no_validator_default, :stable},
               {:trace_context, :optional, :no_validator_default, :stable},
               {:usage_limits, :optional, :no_validator_default, :candidate}
             ],
-            candidate_options: [:observability, :on_input, :on_steering, :usage_limits]
+            candidate_options: [:observability, :on_input, :on_steering, :output, :output_checks,
+             :output_mode, :output_repair, :output_schema_format, :output_stream, :output_strict,
+             :usage_limits]
           ]},
          {:type, :instruction, 0, [stability: :stable]},
          {:type, :output_type, 0, [stability: :stable]},
@@ -275,6 +315,7 @@
          {:output_validators, [], :optional, :stable},
          {:rate_limiter, nil, :optional, :stable},
          {:spend_budget, nil, :optional, :candidate},
+         {:strict_tools, false, :optional, :candidate},
          {:tool_timeout, 30000, :optional, :stable},
          {:tools, [], :optional, :stable},
          {:usage_limits, nil, :optional, :stable}
@@ -768,7 +809,42 @@
     {ExAgent.Coordination,
      [
        api: [
-         {:function, :delegation_tool, 2, [stability: :stable, arities: [1, 2]]},
+         {:function, :delegation_tool, 2,
+          [
+            stability: :stable,
+            arities: [1, 2],
+            validated_options: [
+              {:approve, :optional, :no_validator_default, :stable},
+              {:continuation, :optional, :no_validator_default, :stable},
+              {:deadline, :optional, :no_validator_default, :stable},
+              {:description, :optional, :no_validator_default, :stable},
+              {:estimate_cost, :optional, :no_validator_default, :stable},
+              {:history, :optional, {:default, :none}, :candidate},
+              {:max_concurrent_requests, :optional, :no_validator_default, :stable},
+              {:max_depth, :optional, :no_validator_default, :candidate},
+              {:max_history_bytes, :optional, {:default, 65536}, :candidate},
+              {:max_retries, :optional, :no_validator_default, :stable},
+              {:name, :optional, :no_validator_default, :stable},
+              {:permissions, :optional, :no_validator_default, :stable},
+              {:prompt_arg, :optional, :no_validator_default, :stable},
+              {:result_schema, :optional, :no_validator_default, :stable},
+              {:share_audio, :optional, {:default, false}, :candidate},
+              {:share_file_references, :optional, {:default, false}, :candidate},
+              {:share_images, :optional, {:default, false}, :candidate}
+            ],
+            candidate_options: [:history, :max_depth, :max_history_bytes, :share_audio,
+             :share_file_references, :share_images]
+          ]},
+         {:function, :subagent_tool, 2,
+          [
+            stability: :candidate,
+            arities: [1, 2],
+            validated_options: [
+              {:description, :optional, :no_validator_default, :candidate},
+              {:max_retries, :optional, {:default, 1}, :candidate},
+              {:name, :optional, {:default, "subagent"}, :candidate}
+            ]
+          ]},
          {:type, :phase, 0, [stability: :stable]},
          {:type, :portable_error, 0, [stability: :stable]},
          {:type, :result, 0, [stability: :stable]},
@@ -1636,6 +1712,7 @@
          {:file_references, [], :optional, :candidate},
          {:reasoning_binding, :none, :optional, :candidate},
          {:strict_output_modes, [], :optional, :candidate},
+         {:strict_tools, false, :optional, :candidate},
          {:supports_audio_input, false, :optional, :stable},
          {:supports_image_input, false, :optional, :stable},
          {:supports_image_tool_results, false, :optional, :stable},
@@ -1678,6 +1755,7 @@
          {:output_object, nil, :optional, :stable},
          {:output_strict, false, :optional, :candidate},
          {:output_tools, [], :optional, :stable},
+         {:strict_tools, false, :optional, :candidate},
          {:tool_call_deltas, false, :optional, :stable}
        ]
      ]},
@@ -2166,6 +2244,13 @@
               {:message_history, :optional, :no_validator_default, :stable},
               {:model_settings, :optional, :no_validator_default, :stable},
               {:observability, :optional, :no_validator_default, :candidate},
+              {:output, :optional, :no_validator_default, :candidate},
+              {:output_checks, :optional, :no_validator_default, :candidate},
+              {:output_mode, :optional, :no_validator_default, :candidate},
+              {:output_repair, :optional, :no_validator_default, :candidate},
+              {:output_schema_format, :optional, :no_validator_default, :candidate},
+              {:output_stream, :optional, :no_validator_default, :candidate},
+              {:output_strict, :optional, :no_validator_default, :candidate},
               {:permissions, :optional, :no_validator_default, :stable},
               {:request_id, :optional, :no_validator_default, :stable},
               {:stream_text, :optional, :no_validator_default, :stable},
@@ -2174,7 +2259,8 @@
               {:trace_context, :optional, :no_validator_default, :stable},
               {:usage_limits, :optional, :no_validator_default, :candidate}
             ],
-            candidate_options: [:observability, :usage_limits]
+            candidate_options: [:observability, :output, :output_checks, :output_mode,
+             :output_repair, :output_schema_format, :output_stream, :output_strict, :usage_limits]
           ]},
          {:function, :checkpoint, 2, [stability: :stable, arities: [1, 2]]},
          {:function, :child_spec, 1, [stability: :stable, arities: [1]]},
@@ -2249,6 +2335,13 @@
               {:message_history, :optional, :no_validator_default, :stable},
               {:model_settings, :optional, :no_validator_default, :stable},
               {:observability, :optional, :no_validator_default, :candidate},
+              {:output, :optional, :no_validator_default, :candidate},
+              {:output_checks, :optional, :no_validator_default, :candidate},
+              {:output_mode, :optional, :no_validator_default, :candidate},
+              {:output_repair, :optional, :no_validator_default, :candidate},
+              {:output_schema_format, :optional, :no_validator_default, :candidate},
+              {:output_stream, :optional, :no_validator_default, :candidate},
+              {:output_strict, :optional, :no_validator_default, :candidate},
               {:permissions, :optional, :no_validator_default, :stable},
               {:queue, :optional, :no_validator_default, :stable},
               {:request_id, :optional, :no_validator_default, :stable},
@@ -2258,7 +2351,8 @@
               {:trace_context, :optional, :no_validator_default, :stable},
               {:usage_limits, :optional, :no_validator_default, :candidate}
             ],
-            candidate_options: [:observability, :usage_limits]
+            candidate_options: [:observability, :output, :output_checks, :output_mode,
+             :output_repair, :output_schema_format, :output_stream, :output_strict, :usage_limits]
           ]},
          {:function, :set_model, 3, [stability: :stable, arities: [2, 3]]},
          {:function, :start_link, 1,

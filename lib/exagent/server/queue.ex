@@ -47,7 +47,8 @@ defmodule ExAgent.Server.Queue do
   # Check for a retry before busy, checkpoint and queue gates. A positive
   # result never authorizes dispatch. Fresh claims below recheck atomically.
   def keyed(state, kind, prompt, opts, from) do
-    with :ok <- Request.valid_request_id(opts[:request_id]),
+    with :ok <- Request.output_override_available(state, opts),
+         :ok <- Request.valid_request_id(opts[:request_id]),
          :ok <- Request.size_limit({prompt, opts}, state.max_input_bytes, :input_too_large) do
       digest = Admission.fingerprint(kind, prompt, opts)
 
@@ -98,13 +99,20 @@ defmodule ExAgent.Server.Queue do
     end
   end
 
-  def admit(%{status: :running} = state, {kind, _, _}, _from)
-      when kind in [:chat, :send_if_idle],
-      do: {:reply, {:error, :busy}, state}
+  def admit(state, {_, _, opts} = request, from) do
+    case Request.output_override_available(state, opts) do
+      :ok -> admit_request(state, request, from)
+      {:error, _} = error -> {:reply, error, state}
+    end
+  end
 
-  def admit(%{status: status} = state, {kind, _, _} = request, from)
-      when (kind in [:chat, :send_if_idle] and status in [:paused, :blocked, :reset_required]) or
-             (kind in [:send_message, :steer] and status == :blocked) do
+  defp admit_request(%{status: :running} = state, {kind, _, _}, _from)
+       when kind in [:chat, :send_if_idle],
+       do: {:reply, {:error, :busy}, state}
+
+  defp admit_request(%{status: status} = state, {kind, _, _} = request, from)
+       when (kind in [:chat, :send_if_idle] and status in [:paused, :blocked, :reset_required]) or
+              (kind in [:send_message, :steer] and status == :blocked) do
     case ContinuationOps.fenced_record(state) do
       {:error, :superseded} -> Lifecycle.stop_superseded(state)
       {:ok, _, %{status: status} = adopted} -> continuation_wait(request, from, status, adopted)
@@ -112,8 +120,8 @@ defmodule ExAgent.Server.Queue do
     end
   end
 
-  def admit(state, {:chat, prompt, opts}, from) do
-    case Request.request_admission(state, {prompt, opts}, opts[:request_id]) do
+  defp admit_request(state, {:chat, prompt, opts}, from) do
+    case Request.request_admission(state, {prompt, opts}, opts[:request_id], :chat) do
       :ok ->
         {:noreply, Turn.start(state, prompt, opts, {:call, from})}
 
@@ -122,9 +130,9 @@ defmodule ExAgent.Server.Queue do
     end
   end
 
-  def admit(%{status: :idle} = state, {kind, prompt, opts}, _from)
-      when kind in [:send_message, :send_if_idle, :steer] do
-    case Request.request_admission(state, {prompt, opts}, opts[:request_id]) do
+  defp admit_request(%{status: :idle} = state, {kind, prompt, opts}, _from)
+       when kind in [:send_message, :send_if_idle, :steer] do
+    case Request.request_admission(state, {prompt, opts}, opts[:request_id], kind) do
       :ok ->
         reserve_turn(state, opts, fn state, receipt ->
           state = Turn.start(state, prompt, opts, :event, {:admitted, receipt.run_id})
@@ -136,13 +144,13 @@ defmodule ExAgent.Server.Queue do
     end
   end
 
-  def admit(state, {kind, prompt, opts}, from) when kind in [:send_message, :steer] do
+  defp admit_request(state, {kind, prompt, opts}, from) when kind in [:send_message, :steer] do
     id = Request.request_id(opts)
     queued_opts = Keyword.put(opts, :request_id, id)
     entry = {prompt, queued_opts}
     bytes = :erlang.external_size(entry)
 
-    with :ok <- Request.request_admission(state, entry, opts[:request_id]) do
+    with :ok <- Request.request_admission(state, entry, opts[:request_id], kind) do
       cond do
         :queue.len(state.pending) >= state.max_pending or
             state.pending_bytes + bytes > state.max_pending_bytes ->

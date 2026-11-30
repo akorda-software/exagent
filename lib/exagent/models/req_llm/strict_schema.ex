@@ -9,16 +9,28 @@ defmodule ExAgent.Models.ReqLLM.StrictSchema do
   @schema_maps ~w(properties $defs definitions dependentSchemas dependencies)
 
   def openai(%{output_mode: :native, output_object: object}) do
-    project(object.json_schema, Map.get(object, :module), :native)
+    case project(object.json_schema, Map.get(object, :module), :native) do
+      {:error, {path, reason}} -> {:error, "#{path}: #{reason}"}
+      ok -> ok
+    end
   end
 
   def openai(%{output_mode: :tool, output_tools: tools} = params) do
     modules = Map.get(params, :output_tool_modules, %{})
 
+    case project_tools(tools, modules) do
+      {:error, {name, path, reason}} -> {:error, "#{name} #{path}: #{reason}"}
+      ok -> ok
+    end
+  end
+
+  def function_tools(tools), do: project_tools(tools, %{})
+
+  defp project_tools(tools, modules) do
     Enum.reduce_while(tools, {:ok, %{}}, fn tool, {:ok, schemas} ->
       case project(tool.parameters_json_schema, modules[tool.name], :tool) do
         {:ok, schema} -> {:cont, {:ok, Map.put(schemas, tool.name, schema)}}
-        {:error, detail} -> {:halt, {:error, "#{tool.name} #{detail}"}}
+        {:error, {path, reason}} -> {:halt, {:error, {tool.name, path, reason}}}
       end
     end)
   end
@@ -40,7 +52,7 @@ defmodule ExAgent.Models.ReqLLM.StrictSchema do
       _ -> invalid!("", "expected a JSON object schema")
     end
   catch
-    {:strict_schema, detail} -> {:error, detail}
+    {:strict_schema, path, reason} -> {:error, {path, reason}}
   end
 
   # Local-only constraints also contain schema nodes. Check those before
@@ -174,8 +186,16 @@ defmodule ExAgent.Models.ReqLLM.StrictSchema do
   defp keep(schema, shape), do: Map.take(schema, Envelope.strict_keywords(shape))
 
   defp nullable?(schema) when is_map(schema) do
-    ("null" in List.wrap(schema["type"]) or Enum.any?(List.wrap(schema["anyOf"]), &nullable?/1)) and
-      (not Map.has_key?(schema, "enum") or nil in List.wrap(schema["enum"])) and
+    nullable_enum? = nil in List.wrap(schema["enum"])
+
+    nullable_type? =
+      case schema do
+        %{"type" => type} -> "null" in List.wrap(type)
+        %{"anyOf" => variants} -> Enum.any?(List.wrap(variants), &nullable?/1)
+        _ -> nullable_enum?
+      end
+
+    nullable_type? and (not Map.has_key?(schema, "enum") or nullable_enum?) and
       is_nil(schema["const"]) and null_allowed?(schema)
   end
 
@@ -215,6 +235,6 @@ defmodule ExAgent.Models.ReqLLM.StrictSchema do
   @spec invalid!(String.t(), String.t()) :: no_return()
   defp invalid!(path, reason) do
     path = if path == "", do: "/", else: path
-    throw({:strict_schema, "#{path}: #{reason}"})
+    throw({:strict_schema, path, reason})
   end
 end

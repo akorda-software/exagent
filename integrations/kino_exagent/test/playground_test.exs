@@ -3,7 +3,8 @@ defmodule KinoExAgent.PlaygroundTest do
   import Kino.Test
 
   alias ExAgent.Eval.Case, as: EvalCase
-  alias ExAgent.{Fixture, Output}
+  alias ExAgent.{Fixture, ModelProfile, Output}
+  alias ExAgent.Message.{Part, Response}
   alias ExAgent.Message.Part.ToolCall
   alias ExAgent.Models.Test, as: TestModel
   alias ExAgent.OutputSchema.Builder
@@ -86,8 +87,8 @@ defmodule KinoExAgent.PlaygroundTest do
     assert "service · error\nCheck unavailable" in texts(rendered)
   end
 
-  test "tool unions display the selected branch" do
-    call = %ToolCall{tool_name: "estimate", tool_call_id: "answer", args: %{"amount" => 7}}
+  test "tool unions apply the selected repair and display the selected branch" do
+    call = %ToolCall{tool_name: "estimate", tool_call_id: "answer", args: %{"amount" => "7"}}
 
     agent =
       ExAgent.new(
@@ -98,7 +99,7 @@ defmodule KinoExAgent.PlaygroundTest do
     %{outputs: [%{ref: form}, _, %{ref: result}]} =
       agent |> KinoExAgent.playground() |> Kino.Render.to_livebook()
 
-    submit(form, %{prompt: "estimate", action: :run})
+    submit(form, %{prompt: "estimate", action: :run, output_repair: :lenient})
 
     assert_output(
       %{type: :frame_update, ref: ^result, update: {:replace, [%{type: :grid} = rendered]}},
@@ -107,6 +108,8 @@ defmodule KinoExAgent.PlaygroundTest do
 
     assert "Output branch" in texts(rendered)
     assert "estimate" in texts(rendered)
+    assert ~s(%{"amount" => 7}) in texts(rendered)
+    assert Enum.any?(texts(rendered), &String.contains?(&1, ":string_to_integer"))
     refute "Output checks" in texts(rendered)
   end
 
@@ -209,13 +212,154 @@ defmodule KinoExAgent.PlaygroundTest do
     }
 
     for {mode, keys} <- [
-          {:tool, [:prompt, :action]},
+          {:tool, [:prompt, :action, :output_repair]},
           {:native, [:prompt, :action, :output_repair]},
           {:prompted, [:prompt, :action, :output_schema_format, :output_repair]}
         ] do
       agent = ExAgent.new(model: model, output: @schema, output_mode: mode)
       assert Keyword.keys(PlaygroundSession.fields(agent)) == keys
     end
+  end
+
+  test "strict controls use the model profile and the preview shows the wire schema" do
+    test = self()
+
+    call = %ToolCall{tool_name: "final_result", tool_call_id: "answer", args: %{"amount" => 7}}
+
+    model = %TestModel{
+      profile: %ModelProfile{
+        supports_tools: true,
+        supports_json_schema_output: true,
+        strict_output_modes: [:tool, :native]
+      },
+      script: [
+        fn _, params -> send(test, {:strict, params.output_strict}) && {:tool_calls, [call]} end
+      ]
+    }
+
+    for mode <- [:tool, :native] do
+      agent = ExAgent.new(model: model, output: @schema, output_mode: mode)
+
+      assert %{attrs: %{options: [{false, "Default"}, {true, "Strict"}], default: false}} =
+               PlaygroundSession.fields(agent)[:output_strict]
+    end
+
+    for agent <- [
+          ExAgent.new(model: model),
+          ExAgent.new(model: model, output: @schema, output_mode: :prompted)
+        ] do
+      refute Keyword.has_key?(PlaygroundSession.fields(agent), :output_strict)
+    end
+
+    agent = ExAgent.new(model: model, output: @schema)
+
+    %{outputs: [%{ref: form}, %{ref: preview}, _]} =
+      agent |> KinoExAgent.playground() |> Kino.Render.to_livebook()
+
+    submit(form, %{prompt: "extract", action: :run, output_strict: true})
+    assert_receive {:strict, true}, 2_000
+
+    assert_output(
+      %{type: :frame_update, ref: ^preview, update: {:replace, [rendered]}},
+      2_000
+    )
+
+    assert "Strict · true" in texts(rendered)
+
+    assert Enum.any?(texts(rendered), fn text ->
+             String.starts_with?(text, "Wire schema\n") and
+               String.contains?(text, ~s("additionalProperties" => false))
+           end)
+  end
+
+  test "stream renders a draft and accepts a preview while waiting for the model" do
+    owner = self()
+    opening = ~s({"summary":"draft)
+    closing = ~s( final"})
+
+    await_release = fn ->
+      send(owner, {:stream_waiting, self()})
+
+      receive do
+        :finish_stream -> :ok
+      after
+        5_000 -> raise "test stream was not released"
+      end
+    end
+
+    events = [{:text_delta, opening}, {:await, await_release}, {:text_delta, closing}]
+    terminal = %Response{finish_reason: :stop, parts: [%Part.Text{content: opening <> closing}]}
+
+    agent =
+      ExAgent.new(
+        model: %TestModel{script: [TestModel.stream(events, {:finish, terminal})]},
+        output: %{
+          type: "object",
+          properties: %{summary: %{type: "string"}},
+          required: ["summary"]
+        },
+        output_mode: :prompted,
+        output_stream: [stream_text_fields: [:summary]]
+      )
+
+    assert {:stream, "Stream"} in PlaygroundSession.fields(agent)[:action].attrs.options
+
+    %{outputs: [%{ref: form}, %{ref: preview}, %{ref: result}]} =
+      agent |> KinoExAgent.playground() |> Kino.Render.to_livebook()
+
+    submit(form, %{prompt: "extract", action: :stream})
+    assert_output(%{type: :frame_update, ref: ^preview}, 2_000)
+    assert_receive {:stream_waiting, worker}, 2_000
+
+    assert_output(
+      %{
+        type: :frame_update,
+        ref: ^result,
+        update: {:replace, [%{outputs: [%{text: "Draft output"} | _]} = draft]}
+      },
+      2_000
+    )
+
+    assert ~s(%{"summary" => "draft"}) in texts(draft)
+
+    submit(form, %{prompt: "preview during streaming", action: :preview})
+    assert_output(%{type: :frame_update, ref: ^preview, update: {:replace, [view]}}, 2_000)
+    assert "preview during streaming" in texts(view)
+
+    send(worker, :finish_stream)
+
+    assert_output(
+      %{
+        type: :frame_update,
+        ref: ^result,
+        update: {:replace, [%{outputs: [%{type: :grid} | _]} = final]}
+      },
+      2_000
+    )
+
+    assert "Validation" in texts(final)
+    assert ~s(%{"summary" => "draft final"}) in texts(final)
+  end
+
+  test "a cassette hides and rejects the stream action" do
+    owner = self()
+
+    path =
+      Path.join(System.tmp_dir!(), "kino-exagent-no-stream-#{System.os_time(:nanosecond)}.json")
+
+    model = %TestModel{script: [fn -> send(owner, :unexpected_model) && "value" end]}
+    agent = ExAgent.new(model: model)
+
+    assert PlaygroundSession.fields(agent, cassette_path: path)[:action].attrs.options ==
+             [preview: "Preview", run: "Run"]
+
+    %{outputs: [%{ref: form}, _, %{ref: result}]} =
+      agent |> KinoExAgent.playground(cassette_path: path) |> Kino.Render.to_livebook()
+
+    submit(form, %{prompt: "do not dispatch", action: :stream})
+    assert_output(%{type: :frame_update, ref: ^result, update: {:replace, []}}, 2_000)
+    refute_received :unexpected_model
+    refute File.exists?(path)
   end
 
   test "a run with invalid output displays the raw answer and the error" do

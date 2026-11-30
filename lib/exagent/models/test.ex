@@ -43,6 +43,7 @@ defmodule ExAgent.Models.Test do
 
   @default_profile %ModelProfile{
     supports_tools: true,
+    strict_tools: true,
     supports_image_input: true,
     supports_image_tool_results: true
   }

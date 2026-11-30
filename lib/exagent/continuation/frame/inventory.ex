@@ -6,6 +6,14 @@ defmodule ExAgent.Continuation.Frame.Inventory do
   alias ExAgent.Continuation.Frame.Tree
   alias ExAgent.Tool.JSON
 
+  # Check the declarations before claiming the run. A request hook can filter
+  # the inventory that reaches the writer.
+  def check_volatile_tools(tools) do
+    if Enum.any?(tools, &match?(%Tool{execution_binding: :volatile_delegation}, &1)),
+      do: execution_binding(:volatile_delegation),
+      else: :ok
+  end
+
   def inventory(tools, previous \\ %{}) do
     Enum.reduce_while(tools, {:ok, %{}}, fn tool, {:ok, acc} ->
       case fingerprint(tool, previous[tool.name]) do
@@ -194,7 +202,9 @@ defmodule ExAgent.Continuation.Frame.Inventory do
   end
 
   defp execution_binding(nil), do: {:ok, nil}
-  defp execution_binding(:unbound), do: {:error, :tool_continuation_binding_required}
+
+  defp execution_binding(binding) when binding in [:unbound, :volatile_delegation],
+    do: {:error, :tool_continuation_binding_required}
 
   defp execution_binding(data) do
     if Tool.valid_execution_binding?(data),

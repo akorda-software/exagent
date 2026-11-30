@@ -19,17 +19,16 @@ defmodule ExAgent.Handoff do
   alias ExAgent.Continuation.Record
   alias ExAgent.Run.Config
 
+  @sharing_options [
+    share_images: false,
+    share_audio: false,
+    share_file_references: false,
+    max_history_bytes: 65_536
+  ]
   @enforce_keys [:id, :agent, :description]
   @derive {Inspect,
            only: [:id, :share_images, :share_audio, :share_file_references, :max_history_bytes]}
-  defstruct @enforce_keys ++
-              [
-                policy: nil,
-                share_images: false,
-                share_audio: false,
-                share_file_references: false,
-                max_history_bytes: 65_536
-              ]
+  defstruct @enforce_keys ++ [policy: nil] ++ @sharing_options
 
   @type t :: %__MODULE__{
           id: String.t(),
@@ -68,16 +67,7 @@ defmodule ExAgent.Handoff do
       Options.validate!(
         opts,
         "Handoff",
-        [
-          :id,
-          :agent,
-          :description,
-          policy: nil,
-          share_images: false,
-          share_audio: false,
-          share_file_references: false,
-          max_history_bytes: 65_536
-        ],
+        [:id, :agent, :description, policy: nil] ++ @sharing_options,
         [:id, :agent, :description]
       )
 
@@ -117,15 +107,7 @@ defmodule ExAgent.Handoff do
       "a UTF-8 description up to 512 bytes"
     )
 
-    Options.check!(is_boolean(entry.share_images), "Handoff", :share_images, "a boolean")
-    Options.check!(is_boolean(entry.share_audio), "Handoff", :share_audio, "a boolean")
-
-    Options.check!(
-      is_boolean(entry.share_file_references),
-      "Handoff",
-      :share_file_references,
-      "a boolean"
-    )
+    validate_grants!(entry, "Handoff")
 
     Options.check!(
       is_nil(entry.policy) or Record.reference?(entry.policy),
@@ -134,18 +116,40 @@ defmodule ExAgent.Handoff do
       "nil or a map with string keys id and version and non-empty string values"
     )
 
-    Options.check!(
-      is_integer(entry.max_history_bytes) and entry.max_history_bytes in 256..1_048_576,
-      "Handoff",
-      :max_history_bytes,
-      "an integer from 256 to 1048576"
-    )
-
+    validate_history_bytes!(entry.max_history_bytes, "Handoff")
     entry
   end
 
   defp validate!(_),
     do: Options.invalid!("ExAgent.new", :handoffs, "ExAgent.Handoff destinations")
+
+  @doc false
+  def sharing_options, do: @sharing_options
+
+  @doc false
+  def validate_sharing!(settings, label) do
+    validate_grants!(settings, label)
+    validate_history_bytes!(settings.max_history_bytes, label)
+  end
+
+  defp validate_grants!(settings, label) do
+    for key <- [:share_images, :share_audio, :share_file_references] do
+      Options.check!(is_boolean(Map.fetch!(settings, key)), label, key, "a boolean")
+    end
+  end
+
+  defp validate_history_bytes!(bytes, label) do
+    Options.check!(
+      is_integer(bytes) and bytes in 256..1_048_576,
+      label,
+      :max_history_bytes,
+      "an integer from 256 to 1048576"
+    )
+  end
+
+  @doc false
+  def shares_attachments?(settings),
+    do: settings.share_images or settings.share_audio or settings.share_file_references
 
   @doc false
   def id?(value) when is_binary(value) and byte_size(value) in 1..48,

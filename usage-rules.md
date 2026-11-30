@@ -14,15 +14,15 @@ module docs before using a member, option, field, variant or Mix switch.
 
 | Task | Load `usage-rules/skills/<skill>/SKILL.md` |
 |---|---|
-| One-shot execution, result handling, lazy stream | `exagent-run-agent` |
-| Tool schema and callback, permissions, typed output | `exagent-tools` |
+| One-shot execution, output override, result handling, lazy stream | `exagent-run-agent` |
+| Tool schema and callback, function tool constraints, permissions, typed output | `exagent-tools` |
 | Cloud or local models, retries, quotas, spend and context | `exagent-models` |
 | Stateful chat, admission, demand events, approval UI | `exagent-server` |
 | Background work, notices, Oban recovery | `exagent-jobs` |
 | Store, migrations, persisted continuations, dirty saves | `exagent-store` |
 | Delegated agent, scoped child, handoff, durable workflow | `exagent-coordination` |
 | Participant turns, shared state, state codec | `exagent-session` |
-| TestModel, ExUnit, Eval fixtures, replay | `exagent-test` |
+| TestModel, ExUnit, Eval fixtures, replay, bounded prompt optimization | `exagent-test` |
 | MCP clients, tools, protocol, durable identity | `exagent-mcp` |
 | Telemetry, OpenTelemetry, bounded export, online Eval | `exagent-observability` |
 
@@ -47,6 +47,17 @@ module docs before using a member, option, field, variant or Mix switch.
 
 ### Candidate structured output
 
+- For one run, pass output options to `run/3`, `run!/3`, `run_stream/3`, or
+  `preview_request/3`. Supplying `output:` starts its associated policies from
+  the library defaults before applying the given options. The base agent's
+  `output_validators` and `output_retries` still apply. Omitting `output:`
+  inherits the other policies. In a volatile Server, use the same options with
+  `chat/3` and `send_message/3`, or under `run_options:` for `regenerate/2`.
+  Persistent execution rejects overrides. A queued turn is revalidated against
+  the model at dispatch. A Server needs guarded output presentation when the
+  effective definition requires it. Reuse identical override options with an
+  admission key. Anonymous `output_checks` closures have no portable identity
+  across nodes or deployments.
 - Use `output_strict: true` (candidate) with modes listed in
   the profile's `strict_output_modes` field (candidate). Inspect the provider
   projection in `preview.output.wire_schema`. JSV and any Ecto changeset still apply.
@@ -74,6 +85,26 @@ module docs before using a member, option, field, variant or Mix switch.
   for advisory verdicts on the final accepted value. In the candidate
   `[:exagent, :output, :checks]` event, `failed_checks` and `error_checks`
   list names in declaration order.
+- `KinoExAgent.playground/2` previews the strict output projection and shows
+  provisional structured drafts when streaming. `ExAgent.Telemetry.metrics/0`
+  counts accepted runs with advisory checks and failed or error verdicts by
+  output mode. Dashboard shows the qualified cache-hit ratio per active
+  conversation, with unknown when evidence is incomplete.
+
+### Candidate function tool constraints and delegation
+
+- Set `strict_tools: true` on the agent to require a strict wire schema on
+  every function tool. OpenAI and Azure Responses with tool support and
+  `Models.Test` declare the capability. Every Fallback leaf must support it.
+  Optional properties must already accept null. Local argument validation
+  uses the original schema and receives null values as supplied. Use
+  `output_strict:` separately for structured output.
+- Set `max_depth:` on volatile `run_child/4` or delegation to limit depth
+  relative to the parent. The immediate child counts as one. Use
+  `history: :transcript` for bounded text from completed parent turns.
+  Attachment grants are explicit and the subtask prompt stays intact.
+  `Coordination.subagent_tool/2` (candidate) offers one tool for a catalogue of up to 32
+  specialists chosen by ID. Persistent runs refuse that tool at admission.
 
 ### Measure output and request stability
 
@@ -87,6 +118,11 @@ module docs before using a member, option, field, variant or Mix switch.
 - Use `ExAgent.Case.assert_stable_prefix/3` (candidate) with a Test agent
   or a factory to check the first request across runs and consecutive
   projections within each run.
+- Use `ExAgent.Optimize.reflect/3` (candidate) with Eval cases, evaluators and
+  a reflection model to propose bounded edits to one static instruction part
+  or user tool descriptions. Read the `%ExAgent.Optimize.Result{}` (candidate) from
+  `{:ok, result}` for reports, chosen agent, diff, usage and stop reason. Review
+  the result against optional `validation_cases:` before adopting an edit.
 - With provider consent, use `mix exagent.qualify --model P:ID --suite structured_output --json` (candidate)
   to record schema acceptance, repairs, retries, instruction bytes and latency
   across the supported profile modes.

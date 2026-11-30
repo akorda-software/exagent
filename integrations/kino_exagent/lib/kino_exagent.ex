@@ -74,10 +74,11 @@ defmodule KinoExAgent do
 
   Preview displays the projected request and compares JSON Schema and compact
   instructions for prompted output. Run dispatches the prompt with the selected
-  format and repair policy, then displays the raw answer, validation outcome,
-  selected branch and output checks when present. The result includes a
-  copyable evaluation case. Supply `:deps` for the agent and an optional
-  `:cassette_path` to record the latest execution at that path.
+  format, repair and strict settings, then displays the raw answer, validation
+  outcome, selected branch and output checks when present. Stream also shows
+  draft structured output as it arrives. The final result includes a copyable
+  evaluation case. Supply `:deps` for the agent and an optional `:cassette_path`
+  to record the latest buffered run at that path. A cassette hides the Stream action.
   """
   @spec playground(ExAgent.t(), keyword()) :: Kino.Layout.t()
   def playground(%ExAgent{} = agent, opts \\ []) do
@@ -91,7 +92,7 @@ defmodule KinoExAgent do
 
     preview = Kino.Frame.new(placeholder: false)
     result = Kino.Frame.new(placeholder: false)
-    form = Kino.Control.form(PlaygroundSession.fields(agent), submit: "Apply")
+    form = Kino.Control.form(PlaygroundSession.fields(agent, opts), submit: "Apply")
     Kino.start_child!({PlaygroundSession, {agent, form, preview, result, opts}})
     Kino.Layout.grid([form, preview, result])
   end

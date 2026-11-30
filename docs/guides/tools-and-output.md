@@ -733,8 +733,10 @@ Key boundaries to keep in mind:
   `mix exagent.catalog.lock` version.
 - **Interactive playground.** In Livebook, `KinoExAgent.playground/2` (candidate,
   `kino_exagent 0.2.0`) compares `:json_schema` vs `:compact` request previews
-  side by side (including prompted unions and `ExAgent.OutputSchema.Builder`
-  schemas), shows raw text → applied repair kinds → validated struct with
+  side by side (including prompted unions, `ExAgent.OutputSchema.Builder`
+  schemas, `output_strict` wire schemas, and `:tool` repair), runs non-blocking
+  `:stream` previews in a background `Task` (throttled and hidden when recording
+  a cassette), shows raw text → applied repair kinds → validated struct with
   `output_name` and `output_checks`, and exports an `ExAgent.Eval.Case` (plus
   optional `ExAgent.Fixture` cassette).
 
@@ -1027,6 +1029,80 @@ hand-written schemas with non-nullable optional fields (on OpenAI routes),
 free-key maps, `oneOf`, `patternProperties`, or tuples raise `ArgumentError`
 with the offending field path. Supported in volatile runs and Frame 3; rejected
 in Composition and Flow.
+
+### Override output per run or Server turn
+
+**Candidate API.**
+
+Reuse one `%ExAgent{}` definition across multiple output shapes by passing any
+of the seven output options (`:output`, `:output_mode`, `:output_strict`,
+`:output_schema_format`, `:output_repair`, `:output_stream`, `:output_checks`)
+directly to `ExAgent.run/3`, `ExAgent.run!/3`, `ExAgent.run_stream/3`,
+`ExAgent.preview_request/3`, or a volatile `ExAgent.Server` turn
+(`Server.chat/3`, `Server.send_message/3`, `Server.regenerate/2` via
+`:run_options`):
+
+```elixir
+base = ExAgent.new(model: "openai:gpt-6-luna", instructions: "Be precise.")
+
+{:ok, structured} =
+  ExAgent.run(base, ticket,
+    output: MyApp.Invoice,
+    output_mode: :native,
+    output_strict: true
+  )
+
+{:ok, summary} = ExAgent.run(base, "Summarize the invoice in one sentence.")
+```
+
+- Replacing `:output` resets the six companion output options to their defaults
+  and applies any companion options passed in the same call; omitting `:output`
+  inherits the agent's current output contract and modifies only the specified
+  policy options. Base `output_validators` and `output_retries` always remain
+  inherited, so validators written for the base schema still run against the
+  overridden output.
+- Overrides are strictly volatile: `ExAgent.run/3` raises `ArgumentError` if
+  `:continuation` is present, durable/catalog Servers return
+  `{:error, {:unsupported, :continuation_output_override}}`, and unguarded
+  plain-text Servers return `{:error, {:unsupported, :output_override_unguarded}}`
+  when a turn requires output display guarding. Overrides are never inherited by
+  `resume/3`, `run_child/4`, Composition, Flow, or durable Jobs. When pairing
+  `Server.send_message/3` with an `:idempotency_key`, the admission fingerprint
+  includes the override options, so anonymous closures in `:output_checks` are
+  not portable across nodes or deploys.
+
+### Require strict function tools
+
+**Candidate API.**
+
+Set `strict_tools: true` on `ExAgent.new/1` to require provider-constrained
+closed-object decoding for function tools on OpenAI/Azure Responses and
+`ExAgent.Models.Test` (`ExAgent.Models.Fallback` requires every leaf to declare
+`strict_tools: true` in its `ModelProfile`):
+
+```elixir
+agent =
+  ExAgent.new(
+    model: "openai:gpt-6-luna",
+    tools: MyApp.Tools.tools(),
+    strict_tools: true
+  )
+```
+
+ExAgent projects each function tool schema with the same closed-object strict
+subset inside the mandatory argument envelope without silently converting
+optional properties into wire-nullable fields. `deftool` parameters (including
+nullable optionals), `Coordination.delegation_tool/2`,
+`Coordination.subagent_tool/2`, `Plan`, `Skills` (`load_skill`), `Advisor`
+(`consult_advisor`), and MCP `agent_tool/2` project directly; tools with
+non-nullable optional fields (such as `Memory.tool/2` and `ExAgent.Handoff`
+`transfer_to_<id>` tools, so agents with `:handoffs` cannot enable
+`strict_tools: true`), empty/free objects, `oneOf`, or
+`additionalProperties: true` fail closed with `ArgumentError` naming
+`"<tool> <pointer>: <reason>"` (or `{:unsupported, {:strict_tools, name, pointer}}`
+if injected dynamically). Local JSV validation and raw arguments in history stay
+authoritative. Supported in volatile runs and Frame 3; rejected in Composition
+and Flow.
 
 ## Ask for JSON in text with `:prompted`
 

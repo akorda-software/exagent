@@ -314,6 +314,7 @@ defmodule ExAgent.MCP.Server do
           end
         ]
     )
+    |> Tool.mark_managed()
   end
 
   defp agent_result_schema(%{output: output, output_validators: []}) do

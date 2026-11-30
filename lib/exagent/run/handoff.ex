@@ -368,9 +368,53 @@ defmodule ExAgent.Run.Handoff do
   end
 
   defp view(state, target, model, note, returns, limit) do
+    project_view(state.messages, target, model, returns, limit, 0, fn messages, text_bytes ->
+      note =
+        if note == "",
+          do: "",
+          else: "\n\nTransfer note: " <> String.byte_slice(note, 0, max(0, div(text_bytes, 4)))
+
+      history = transcript(messages, max(0, text_bytes - byte_size(note)))
+      String.byte_slice(history <> note, 0, max(0, text_bytes))
+    end)
+  end
+
+  def delegation_prompt(messages, sharing, model, prompt) do
+    limit = sharing.max_history_bytes
+
+    if Retention.bytes(prompt) >= limit do
+      prompt
+    else
+      # The parent has already appended the response that requested this call.
+      messages =
+        if is_struct(List.last(messages), Response), do: Enum.drop(messages, -1), else: messages
+
+      view =
+        project_view(messages, sharing, model, [], limit, byte_size(prompt), fn messages, bytes ->
+          delegation_text(messages, sharing.history, prompt, bytes)
+        end)
+
+      if Retention.bytes(view) <= limit, do: view, else: prompt
+    end
+  end
+
+  defp delegation_text(_messages, :none, prompt, _bytes), do: prompt
+
+  defp delegation_text(messages, :transcript, prompt, bytes) do
+    heading = "Conversation transcript\n"
+    task = "\n\nSubtask\n"
+    remaining = bytes - byte_size(heading) - byte_size(task) - byte_size(prompt)
+
+    case transcript(messages, max(0, remaining)) do
+      "" -> prompt
+      history -> heading <> history <> task <> prompt
+    end
+  end
+
+  defp project_view(messages, target, model, returns, limit, reserved, render_text) do
     user_parts =
-      if target.share_images or target.share_audio or target.share_file_references,
-        do: latest_user_parts(state.messages),
+      if Handoff.shares_attachments?(target),
+        do: latest_user_parts(messages),
         else: []
 
     images =
@@ -380,7 +424,7 @@ defmodule ExAgent.Run.Handoff do
 
     audio = if target.share_audio, do: forwardable_audio(user_parts), else: []
     references = if target.share_file_references, do: FileReference.parts(user_parts), else: []
-    attachments = take_attachments(images ++ audio ++ references, div(limit, 2))
+    attachments = take_attachments(images ++ audio ++ references, div(limit - reserved, 2))
 
     text_bytes =
       case attachments do
@@ -388,13 +432,7 @@ defmodule ExAgent.Run.Handoff do
         _ -> limit - Retention.bytes([%{"type" => "text", "text" => ""} | attachments])
       end
 
-    note =
-      if note == "",
-        do: "",
-        else: "\n\nTransfer note: " <> String.byte_slice(note, 0, max(0, div(text_bytes, 4)))
-
-    history = transcript(state.messages, max(0, text_bytes - byte_size(note)))
-    text = String.byte_slice(history <> note, 0, max(0, text_bytes))
+    text = render_text.(messages, text_bytes)
 
     if attachments == [], do: text, else: [%{"type" => "text", "text" => text} | attachments]
   end

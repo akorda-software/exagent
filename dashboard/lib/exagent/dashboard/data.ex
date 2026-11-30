@@ -5,6 +5,7 @@ defmodule ExAgent.Dashboard.Data do
 
   alias ExAgent.{Continuation, Runtime, Store}
   alias ExAgent.Dashboard.{Inspection, InspectorActions}
+  alias ExAgent.Message.Usage
   alias ExAgent.UsageLimits.Budget
 
   @list_limit 10_000
@@ -260,6 +261,7 @@ defmodule ExAgent.Dashboard.Data do
       queue: info.pending.count,
       run: (info.current && show(info.current.run_id)) || "",
       tokens: measure(tokens(info.usage)),
+      cache_hit_ratio: cache_hit_ratio(info.usage),
       cost: cost(info.usage),
       history: info.history.count,
       memory: bytes(info.process.memory),
@@ -291,12 +293,15 @@ defmodule ExAgent.Dashboard.Data do
   # which does not wait in that queue.
   defp columns(kind, {:error, reason}), do: columns(kind, {:error, reason, %{}})
 
-  defp columns(_kind, {:error, reason, stats}) do
+  defp columns(kind, {:error, reason, stats}) do
+    extra = if kind == :server, do: %{cache_hit_ratio: "unknown"}, else: %{}
+
     %{
       status: if(reason == :timeout, do: "no reply", else: show(reason)),
       memory: bytes(stats[:memory]),
       mailbox: show(stats[:message_queue_len])
     }
+    |> Map.merge(extra)
   end
 
   ## Detail
@@ -402,6 +407,7 @@ defmodule ExAgent.Dashboard.Data do
        "#{info.history.count} messages (#{bytes(info.history.bytes)}), " <>
          "last #{show(info.history.last_role)}"},
       {"Tokens", usage_line(info.usage)},
+      {"Cache hit ratio", cache_hit_ratio(info.usage)},
       {"Cost", cost(info.usage)},
       {"Persistence", persistence(info.persistence)},
       {"Continuation", show(info.continuation)},
@@ -669,6 +675,13 @@ defmodule ExAgent.Dashboard.Data do
   end
 
   ## Usage
+
+  defp cache_hit_ratio(usage) do
+    case Usage.cache_hit_ratio(usage) do
+      {:ok, ratio} -> "#{Float.round(ratio * 100, 1)}%"
+      :unknown -> "unknown"
+    end
+  end
 
   # Conversation usage on `node` by namespace. Unknown parts are never zero:
   # a sum with unknown parts is a lower bound.

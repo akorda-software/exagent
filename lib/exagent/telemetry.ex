@@ -260,6 +260,8 @@ defmodule ExAgent.Telemetry do
     Correlation IDs, provider and model are available to event handlers.
     The built-in series use fixed tags.
     Error counters tag known diagnostic types. Custom types share `"other"`.
+    Candidate output check metrics count accepted runs with checks and sum
+    failed and error verdicts, tagged by output mode.
     """
     @spec metrics() :: [Metrics.t()]
     def metrics do
@@ -321,6 +323,9 @@ defmodule ExAgent.Telemetry do
           Metrics.counter("exagent.guardrail.tripped.count", tags: [:stage]),
           Metrics.counter("exagent.output.partial.count", tags: [:mode]),
           Metrics.counter("exagent.output.repaired.count", tags: [:mode]),
+          Metrics.counter("exagent.output.checks.count", measurement: :total, tags: [:mode]),
+          Metrics.sum("exagent.output.checks.failed", tags: [:mode]),
+          Metrics.sum("exagent.output.checks.error", tags: [:mode]),
           Metrics.sum("exagent.compaction.stop.estimated_tokens_saved", tags: [:status])
         ] ++ rate_limiter()
     end

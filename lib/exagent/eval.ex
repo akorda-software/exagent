@@ -243,7 +243,14 @@ defmodule ExAgent.Eval do
   regardless of its threshold.
   """
   @spec run(ExAgent.t() | (term(), keyword() -> term()), [Case.t()], keyword()) :: Report.t()
-  def run(target, cases, opts \\ []) do
+  def run(target, cases, opts \\ []), do: run_suite(target, cases, opts, nil)
+
+  @doc false
+  def run_with_trace(target, cases, opts, trace) when is_function(trace, 1),
+    do: run_suite(target, cases, opts, trace)
+
+  @doc false
+  def validate_run!(target, cases, opts) do
     validate_options!(opts, "Eval.run", @run_options)
 
     evaluators = Keyword.get(opts, :evaluators, [])
@@ -278,6 +285,14 @@ defmodule ExAgent.Eval do
     end
 
     unique_evaluators!(evaluators)
+
+    {evaluators, concurrency, timeout, evaluator_timeout, repeat, run_opts}
+  end
+
+  defp run_suite(target, cases, opts, trace) do
+    {evaluators, concurrency, timeout, evaluator_timeout, repeat, run_opts} =
+      validate_run!(target, cases, opts)
+
     runs = for c <- cases, attempt <- 1..repeat, do: {c, attempt}
 
     # Unlinked tasks: a process the target links to and that crashes must not
@@ -300,7 +315,8 @@ defmodule ExAgent.Eval do
             run_opts,
             concurrency,
             timeout,
-            evaluator_timeout
+            evaluator_timeout,
+            trace
           )
 
         ExAgent.Eval.Fixtures.finish(report, fixtures, opts[:fixtures] || [])
@@ -527,7 +543,8 @@ defmodule ExAgent.Eval do
          run_opts,
          concurrency,
          timeout,
-         evaluator_timeout
+         evaluator_timeout,
+         trace
        ) do
     unscored? = evaluators == []
 
@@ -544,7 +561,7 @@ defmodule ExAgent.Eval do
               {:ok, f} -> attempt(target, c, attempt, run_opts, f, checkpoints)
             end
 
-          compact_outcome(outcome, unscored? or not is_nil(outcome.error))
+          compact_outcome(outcome, is_nil(trace) and (unscored? or not is_nil(outcome.error)))
         end,
         max_concurrency: concurrency,
         timeout: timeout,
@@ -568,9 +585,16 @@ defmodule ExAgent.Eval do
       |> Stream.map(&with_scenario_counts(&1, checkpoints))
 
     if unscored? do
-      outcomes |> Enum.map(&result(&1, [])) |> Report.new()
+      outcomes |> Enum.map(&result(&1, [], trace)) |> Report.new()
     else
-      score_outcomes(sup, Enum.to_list(outcomes), evaluators, concurrency, evaluator_timeout)
+      score_outcomes(
+        sup,
+        Enum.to_list(outcomes),
+        evaluators,
+        concurrency,
+        evaluator_timeout,
+        trace
+      )
     end
   end
 
@@ -579,7 +603,7 @@ defmodule ExAgent.Eval do
 
   defp compact_outcome(outcome, _unscored?), do: outcome
 
-  defp score_outcomes(sup, outcomes, evaluators, concurrency, evaluator_timeout) do
+  defp score_outcomes(sup, outcomes, evaluators, concurrency, evaluator_timeout, trace) do
     Task.Supervisor.async_stream_nolink(sup, outcomes, &score_all(&1, evaluators),
       max_concurrency: concurrency,
       timeout: evaluator_timeout,
@@ -589,11 +613,11 @@ defmodule ExAgent.Eval do
     |> Stream.zip(outcomes)
     |> Enum.map(fn
       {{:ok, scores}, outcome} ->
-        result(outcome, scores)
+        result(outcome, scores, trace)
 
       {{:exit, reason}, outcome} ->
         abort_recording({:ok, outcome[:fixture]})
-        result(outcome, timed_out(evaluators, outcome, reason))
+        result(outcome, timed_out(evaluators, outcome, reason), trace)
     end)
     |> Report.new()
   end
@@ -726,9 +750,18 @@ defmodule ExAgent.Eval do
     for e <- evaluators, error = grading_error(e, why), do: {error, unreported(e, error)}
   end
 
-  defp result(outcome, scored) do
-    result = if is_map(outcome.result), do: outcome.result, else: %{}
+  defp result(outcome, scored, trace) do
     scores = Enum.map(scored, &elem(&1, 0))
+
+    outcome =
+      if trace do
+        trace.({outcome.case, outcome.attempt, outcome, scores})
+        compact_outcome(outcome, scored == [] or not is_nil(outcome.error))
+      else
+        outcome
+      end
+
+    result = if is_map(outcome.result), do: outcome.result, else: %{}
 
     fields = %{
       case: outcome.case.name,

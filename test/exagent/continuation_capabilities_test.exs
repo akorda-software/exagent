@@ -154,14 +154,51 @@ defmodule ExAgent.ContinuationCapabilitiesTest do
     assert header ==
              "| Capability | Agent and Server (Frame 3) | Agent delegate (Frame 3) | Composition (Frame 10) | Flow (Frame 11) |"
 
-    assert rows ==
-             Enum.map(Capabilities.rows(), fn {_, label, allowed, _} ->
-               cells =
-                 for frame <- [:agent, :agent_delegate, :composition, :flow],
-                     do: if(frame in allowed, do: "Yes", else: "No")
+    expected =
+      Map.new(Capabilities.rows(), fn {feature, label, allowed, _} ->
+        cells =
+          for frame <- [:agent, :agent_delegate, :composition, :flow],
+              do: if(frame in allowed, do: "Yes", else: "No")
 
-               "| " <> Enum.join([label | cells], " | ") <> " |"
-             end)
+        {feature, "| " <> Enum.join([label | cells], " | ") <> " |"}
+      end)
+
+    ordered = Enum.map(Capabilities.rows(), fn {feature, _, _, _} -> expected[feature] end)
+    assert rows == ordered
+  end
+
+  test "output overrides are refused in every continuation frame" do
+    reason = {:unsupported, :continuation_output_override}
+
+    assert {:output_override, _, [], ^reason} =
+             List.keyfind(Capabilities.rows(), :output_override, 0)
+
+    for frame <- [:agent, :agent_delegate, :composition, :flow] do
+      assert {:error, ^reason} = Capabilities.check(:output_override, frame)
+    end
+  end
+
+  test "delegation depth limits are refused in every continuation frame" do
+    reason = {:unsupported, :continuation_max_depth}
+
+    assert {:max_depth, _, [], ^reason} = List.keyfind(Capabilities.rows(), :max_depth, 0)
+
+    for frame <- [:agent, :agent_delegate, :composition, :flow] do
+      assert {:error, ^reason} = Capabilities.check(:max_depth, frame)
+    end
+  end
+
+  test "provider-constrained function tools are admitted in Frame 3" do
+    reason = {:unsupported, :continuation_strict_tools}
+
+    assert {:strict_tools, _, [:agent, :agent_delegate], ^reason} =
+             List.keyfind(Capabilities.rows(), :strict_tools, 0)
+
+    for frame <- [:agent, :agent_delegate],
+        do: assert(:ok = Capabilities.check(:strict_tools, frame))
+
+    for frame <- [:composition, :flow],
+        do: assert({:error, ^reason} = Capabilities.check(:strict_tools, frame))
   end
 
   defp parent(delegate, config, owner) do

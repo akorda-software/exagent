@@ -260,6 +260,7 @@ defmodule ExAgent.Models.ReqLLM do
   @behaviour ExAgent.Model
   alias Elixir.ReqLLM, as: Backend
   alias ExAgent.{Message, Model, ModelProfile, ModelSettings, RequestError}
+  alias ExAgent.Run.StrictTools
   alias Message.{Part, Continuation, Usage}
   require Model
   alias Backend.Message, as: BackendMessage
@@ -837,6 +838,7 @@ defmodule ExAgent.Models.ReqLLM do
           supports_image_tool_results: image_results?(model, resolved),
           supports_json_schema_output: native?,
           strict_output_modes: strict_output_modes(model, resolved, native?, tools?),
+          strict_tools: strict_function_tools?(model, resolved, tools?),
           reasoning_binding: reasoning_binding(model, resolved)
       }
     else
@@ -887,6 +889,19 @@ defmodule ExAgent.Models.ReqLLM do
   end
 
   defp strict_output_projection!(_, _, _), do: nil
+
+  defp strict_function_projection(model, resolved, %{strict_tools: true, function_tools: tools}) do
+    if strict_function_tools?(model, resolved, tools_supported?(model, resolved)) do
+      case StrictSchema.function_tools(tools) do
+        {:error, {name, path, _reason}} -> StrictTools.unsupported(name, path)
+        ok -> ok
+      end
+    else
+      {:error, {:unsupported, :strict_tools}}
+    end
+  end
+
+  defp strict_function_projection(_, _, _), do: {:ok, %{}}
 
   @impl true
   def request(model, messages, settings, params),
@@ -1026,6 +1041,12 @@ defmodule ExAgent.Models.ReqLLM do
       route = request_route!(model, resolved)
       output_projection = strict_output_projection!(model, resolved, params)
 
+      function_projections =
+        case strict_function_projection(model, resolved, params) do
+          {:ok, projections} -> projections
+          {:error, reason} -> fail!(reason)
+        end
+
       credential = credential!(model, resolved)
       validate_auth!(model, resolved)
       validate_reasoning_mode!(model, resolved)
@@ -1038,7 +1059,8 @@ defmodule ExAgent.Models.ReqLLM do
       settings = stream_settings!(model, settings, mode)
       settings = reasoning_settings!(model, resolved, settings)
 
-      definitions = prepare_definitions(model, resolved, params, output_projection)
+      definitions =
+        prepare_definitions(model, resolved, params, output_projection, function_projections)
 
       opts =
         model
@@ -1048,7 +1070,7 @@ defmodule ExAgent.Models.ReqLLM do
       {context, prefix, resets} =
         HistoryCodec.request_context!(
           messages,
-          history_target(model, resolved, route),
+          history_target(model, resolved, route, params),
           model.foreign_history,
           definitions,
           opts
@@ -1154,7 +1176,7 @@ defmodule ExAgent.Models.ReqLLM do
   end
 
   # Use the history endpoint, which can differ from the request URL on 2.x Chat.
-  defp history_target(model, resolved, route) do
+  defp history_target(model, resolved, route, params) do
     %{
       profile: model.profile,
       provider: resolved.provider,
@@ -1164,6 +1186,7 @@ defmodule ExAgent.Models.ReqLLM do
       reasoning_mode: model.reasoning_mode,
       reasoning_effort: model.reasoning_effort,
       reasoning_binding: reasoning_binding(model, resolved),
+      strict_tools: Map.get(params, :strict_tools, false),
       catalogue_reasoning?: reasoning?(resolved),
       responses?: catalogue_profile(resolved) == :openai_responses_v1,
       tool_profile?: model.profile in @tool_profiles,
@@ -1269,6 +1292,7 @@ defmodule ExAgent.Models.ReqLLM do
          :ok <- pricing_options!(model, resolved),
          model = settle!(model),
          :ok <- check_strict_output(model, resolved, params),
+         {:ok, _} <- strict_function_projection(model, resolved, params),
          %{profile: profile, total_timeout: timeout} when profile in @tool_profiles <- model do
       if is_integer(timeout) and timeout in 1..@max_total_timeout do
         ExAgent.Models.ReqLLMStream.new(
@@ -1294,7 +1318,11 @@ defmodule ExAgent.Models.ReqLLM do
         {:error, %RequestError{provider: :req_llm, reason: {:invalid_option, :total_timeout}}}
       end
     else
-      {:error, {:unsupported, :strict_output} = reason} ->
+      {:error, {:unsupported, feature} = reason}
+      when feature in [:strict_output, :strict_tools] ->
+        {:error, %RequestError{provider: :req_llm, reason: reason}}
+
+      {:error, {:unsupported, {:strict_tools, _, _}} = reason} ->
         {:error, %RequestError{provider: :req_llm, reason: reason}}
 
       {:error, _} ->
@@ -1412,6 +1440,11 @@ defmodule ExAgent.Models.ReqLLM do
        do: [:native]
 
   defp strict_output_modes(_, _, _, _), do: []
+
+  defp strict_function_tools?(%{profile: :openai_responses_v1}, %{provider: provider}, true),
+    do: provider in [:openai, :azure]
+
+  defp strict_function_tools?(_, _, _), do: false
 
   defp validate_profile!(model, resolved) do
     unless model.profile == :text_v1 or model.profile == catalogue_profile(resolved),
@@ -1759,10 +1792,10 @@ defmodule ExAgent.Models.ReqLLM do
   defp strict_tool?(%{profile: :openai_responses_v1}, wire), do: Envelope.strict?(wire)
   defp strict_tool?(_model, _wire), do: false
 
-  defp prepare_definitions(model, resolved, params, projection) do
+  defp prepare_definitions(model, resolved, params, projection, function_projections) do
     if tools_supported?(model, resolved) do
       outputs = projected_tools(params, projection)
-      Envelope.prepare!(params.function_tools ++ outputs)
+      Envelope.prepare!(params.function_tools ++ outputs, function_projections)
     else
       %{}
     end

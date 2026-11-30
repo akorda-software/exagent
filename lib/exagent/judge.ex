@@ -460,6 +460,7 @@ defmodule ExAgent.Judge do
   defp run_limit?({reason, _})
        when reason in [
               :concurrency_limit_exceeded,
+              :max_depth_exceeded,
               :cost_estimation_failed
             ],
        do: true

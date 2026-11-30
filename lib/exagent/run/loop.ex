@@ -13,6 +13,7 @@ defmodule ExAgent.Run.Loop do
   alias ExAgent.Retention
   alias ExAgent.Run
   alias ExAgent.Run.{Capabilities, Handoff, ModelRequest, Output, Restore, Result, ToolBatch}
+  alias ExAgent.Run.{StrictOutput, StrictTools}
   require Model
 
   @final_step_instruction "The step limit has been reached and tools can no longer be called. " <>
@@ -183,6 +184,7 @@ defmodule ExAgent.Run.Loop do
       json_output_tools: Output.json_output_tools(agent),
       output_mode: mode,
       output_strict: agent.output_strict,
+      strict_tools: Map.get(agent, :strict_tools, false),
       output_object: object,
       output_policy: Output.policy(agent, object || %{aliases: tool_aliases}),
       output_tool_aliases: tool_aliases,
@@ -259,7 +261,8 @@ defmodule ExAgent.Run.Loop do
     case Capabilities.before_model_request(
            state.capabilities,
            model_request(state),
-           Run.build_context(state)
+           Run.build_context(state),
+           state.params.strict_tools
          ) do
       {:ok, request, compacted?} ->
         {:ok, request, nil, compacted?}
@@ -494,7 +497,8 @@ defmodule ExAgent.Run.Loop do
              state.request_messages || state.messages,
              state.params
            ),
-         do: ExAgent.Run.StrictOutput.check_request(state.model, state.params)
+         :ok <- StrictOutput.check_request(state.model, state.params),
+         do: StrictTools.check_request(state.model, state.params)
   end
 
   defp check_usage_limits(state), do: ExecutionScope.check_request(state.execution_scope)

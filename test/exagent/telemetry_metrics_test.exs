@@ -98,6 +98,28 @@ defmodule ExAgent.TelemetryMetricsTest do
              )
   end
 
+  test "structured output check metrics count runs and sum verdicts by mode" do
+    metrics = Enum.filter(Events.metrics(), &(&1.event_name == [:exagent, :output, :checks]))
+
+    assert [
+             %Telemetry.Metrics.Counter{
+               name: [:exagent, :output, :checks, :count],
+               measurement: :total,
+               tags: [:mode]
+             },
+             %Telemetry.Metrics.Sum{
+               name: [:exagent, :output, :checks, :failed],
+               measurement: :failed,
+               tags: [:mode]
+             },
+             %Telemetry.Metrics.Sum{
+               name: [:exagent, :output, :checks, :error],
+               measurement: :error,
+               tags: [:mode]
+             }
+           ] = metrics
+  end
+
   test "both error counters tag typed Store, quota and handoff diagnostics" do
     reasons = [
       {{:continuation_checkpoint_failed, {:store_migration_required, 4}},

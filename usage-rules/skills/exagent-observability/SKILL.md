@@ -28,6 +28,11 @@ description: >
   Metadata `failed_checks` and `error_checks` carries declared names in order.
   `[:exagent, :output, :repaired]` (candidate) includes `:tool` repairs after
   envelope and schema admission.
+- `Telemetry.metrics/0` counts accepted runs with output checks and sums failed
+  and error verdicts by output mode. Count the accepted run and each failed or
+  errored check from the same event. The Dashboard reads cache-hit ratio for
+  each active conversation when refreshed using `Message.Usage.cache_hit_ratio/1`
+  (candidate). Incomplete input or cache evidence is `:unknown`.
 - `Observability.OpenTelemetry.new/1` returns instrumentation configuration.
   Pass `observability:` (candidate) to the agent, run or Server. Use
   `Observability.OpenTelemetry.capture_context/0` and

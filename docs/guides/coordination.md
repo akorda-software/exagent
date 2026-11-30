@@ -94,6 +94,49 @@ delegate = Coordination.delegation_tool(helper, name: "summarize", continuation:
 helper_entry = {ref, helper, binding}
 ```
 
+### Subagent catalogs, bounded transcripts, and depth limits
+
+**Candidate API.**
+
+When a coordinator needs to route subtasks across several specialists without
+exposing a separate tool for every destination, bundle 1–32 specialists behind
+one tool with `ExAgent.Coordination.subagent_tool/2`:
+
+```elixir
+router =
+  ExAgent.Coordination.subagent_tool(
+    [
+      [id: "billing", description: "Resolve invoice and refund questions.", agent: billing_agent, max_depth: 1],
+      [id: "support", description: "Debug product issues.", agent: support_agent, history: :transcript]
+    ],
+    name: "delegate_specialist"
+  )
+
+coordinator = ExAgent.new(model: model, tools: [router])
+```
+
+- **Closed schema:** `subagent_tool/2` exposes a closed all-required schema
+  (`"agent"` enum plus `"prompt"` string) that projects cleanly under
+  `strict_tools: true`. Unknown specialist IDs ask the model to retry with a
+  listed ID.
+- **Bounded parent transcripts (`history: :transcript`):** Both
+  `delegation_tool/2` and `subagent_tool/2` default to `history: :none` (subtask
+  prompt only). Set `history: :transcript` to pass completed parent turns as a
+  bounded provider-neutral text transcript using the same `max_history_bytes`
+  (default 65,536; range 256..1,048,576) and attachment grant options as
+  `ExAgent.Handoff`. The subtask prompt is budgeted first and never truncated;
+  in-progress parent tool calls and signed reasoning are omitted.
+- **Relative depth limits (`max_depth:`):** Pass `max_depth: n` (positive
+  integer) on `ExAgent.run_child/4`, `delegation_tool/2`, or a `subagent_tool/2`
+  specialist to cap recursive nesting relative to that child (`1` lets the child
+  run without delegating further; the tightest ancestor budget always wins, and
+  Judge, Advisor and local MCP sub-runs count toward the depth). Exceeding the
+  limit returns `%ExAgent.RunError{reason: {:max_depth_exceeded, n}}` from
+  `run_child/4` and a model-visible `{:tool_error, ...}` from delegation tools.
+- **Volatile only:** `subagent_tool/2`, `history: :transcript`, attachment
+  grants and `:max_depth` are volatile features and fail closed before the first
+  model request when admitted under a durable continuation.
+
 ### Delegate an attachment and track it in Plan
 
 `delegation_tool/2` accepts a string prompt from the model. To pass an image or

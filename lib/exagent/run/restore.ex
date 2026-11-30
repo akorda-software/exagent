@@ -418,7 +418,9 @@ defmodule ExAgent.Run.Restore do
 
     frame = Capabilities.frame(state.continuation_version, state.parent_run_id)
 
-    with :ok <- ExAgent.Tool.CodeMode.check_durable(state.agent, frame),
+    with :ok <- Frame.Inventory.check_volatile_tools(tools),
+         :ok <- ExAgent.Tool.CodeMode.check_durable(state.agent, frame),
+         :ok <- ExAgent.Run.StrictTools.check_request(state.model, params),
          :ok <- ExAgent.Continuation.Frame.validate_output(state.continuation_frame, params),
          do: restore_retry_request(%{state | params: params})
   rescue

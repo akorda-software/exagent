@@ -642,6 +642,53 @@ defmodule DocumentationProbe do
     clean!(diagnostics)
   end
 
+  test "output guide overrides one run and keeps the base agent's text output" do
+    profile = %{
+      ExAgent.Model.profile(%TestModel{})
+      | supports_json_schema_output: true,
+        strict_output_modes: [:native, :tool]
+    }
+
+    model = %TestModel{
+      profile: profile,
+      script: [
+        fn _, params ->
+          case params do
+            %{output_mode: :native, output_strict: true} ->
+              ~s({"category":"billing","priority":2,"summary":"An invoice"})
+
+            %{output_mode: :text, output_strict: false} ->
+              "An invoice."
+          end
+        end
+      ]
+    }
+
+    snippet =
+      block("docs/guides/tools-and-output.md", "### Override output per run or Server turn")
+      |> replace!(~s("openai:gpt-6-luna"), "model")
+      |> replace!("MyApp.Invoice", "ExAgent.Test.Ticket")
+
+    {_, bindings, diagnostics} = evaluate(snippet, model: model, ticket: "Read the invoice.")
+
+    assert %{output: %ExAgent.Test.Ticket{category: "billing", priority: 2}} =
+             bindings[:structured]
+
+    assert %{output: "An invoice."} = bindings[:summary]
+    clean!(diagnostics)
+  end
+
+  test "output guide admits a strict function tool definition on the Responses profile" do
+    snippet =
+      block("docs/guides/tools-and-output.md", "### Require strict function tools")
+      |> replace!("MyApp.Tools.tools()", "ExAgent.Test.StrictFunctionTools.pair()")
+
+    {agent, _, diagnostics} = evaluate(snippet)
+    assert %ExAgent{strict_tools: true, model: %{profile: :openai_responses_v1}} = agent
+    assert {:ok, %{strict_tools: true, tools: [_, _]}} = ExAgent.preview_request(agent, "Read")
+    clean!(diagnostics)
+  end
+
   test "coordination and runtime guides complete a multimodal delegation and Plan" do
     {plan, bindings, diagnostics} =
       evaluate(
@@ -803,6 +850,39 @@ defmodule DocumentationProbe do
     end
   end
 
+  test "coordination guide builds one closed router and calls a selected specialist" do
+    snippet =
+      block(
+        "docs/guides/coordination.md",
+        "### Subagent catalogs, bounded transcripts, and depth limits"
+      )
+
+    cases = [
+      billing_agent: ExAgent.new(model: %TestModel{script: ["Invoice paid."]}),
+      support_agent: ExAgent.new(model: %TestModel{script: ["Issue resolved."]}),
+      model: %TestModel{
+        script: [
+          {:tool_calls,
+           [call("delegate_specialist", %{"agent" => "support", "prompt" => "Debug"})]},
+          "Specialist finished."
+        ]
+      }
+    ]
+
+    {coordinator, _, diagnostics} = evaluate(snippet, cases)
+    assert [%{name: "delegate_specialist", parameters_json_schema: schema}] = coordinator.tools
+
+    assert %{
+             "additionalProperties" => false,
+             "required" => ["agent", "prompt"],
+             "properties" => %{"agent" => %{"enum" => ["billing", "support"]}}
+           } = schema
+
+    assert {:ok, %{output: "Specialist finished."} = result} = ExAgent.run(coordinator, "Debug")
+    assert [%Part.ToolReturn{status: :succeeded, content: "Issue resolved."}] = returns(result)
+    clean!(diagnostics)
+  end
+
   test "testing guide executes its actual ExUnit example assertions" do
     {_, _, diagnostics} =
       evaluate(block("docs/guides/testing.md", "## Assert on the public result"))
@@ -824,6 +904,52 @@ defmodule DocumentationProbe do
                :"test instructions and multi-step history preserve the prompt prefix",
                [%{}]
              )
+  end
+
+  test "testing guide reflects on a training case and accepts an edit on the holdout" do
+    snippet =
+      block("docs/guides/testing.md", "## Optimize prompts and tool descriptions")
+      |> replace!(~s("openai:gpt-6-luna"), "reflection_model")
+
+    improved = "Confirm the order status."
+    usage = Usage.with_cost(%Usage{input_tokens: 1, output_tokens: 1}, 0.1, "req_llm")
+    lookup = ExAgent.Tool.new(name: "lookup_order", call: fn _, _ -> "shipped" end)
+
+    target = fn messages, params ->
+      prompt_updated? = %Part.System{content: improved} in ExAgent.Message.parts(messages)
+      tool_updated? = Enum.any?(params.function_tools, &(&1.description == improved))
+      if prompt_updated? or tool_updated?, do: "shipped", else: "unknown"
+    end
+
+    agent =
+      ExAgent.new(
+        model: %TestModel{script: [target], usage: usage},
+        instructions: "Handle the order request.",
+        tools: [lookup],
+        output_checks: [
+          confirmed:
+            {:pure, fn output -> if output == "shipped", do: :ok, else: {:fail, "Unknown"} end}
+        ]
+      )
+
+    reflection = Jason.encode!(%{proposed_text: improved, rationale: "Be explicit."})
+
+    {_, bindings, diagnostics} =
+      evaluate(snippet,
+        agent: agent,
+        train_cases: [ExAgent.Eval.Case.new("train", "Order 12", expected: "shipped")],
+        validation_cases: [ExAgent.Eval.Case.new("holdout", "Order 43", expected: "shipped")],
+        reflection_model: %TestModel{script: [reflection], usage: usage}
+      )
+
+    assert %ExAgent.Optimize.Result{
+             stop_reason: :perfect_score,
+             diff: [%{after: ^improved}],
+             baseline_report: %{summary: %{pass_rate: 0.0}},
+             best_report: %{summary: %{pass_rate: 1.0}}
+           } = bindings[:opt]
+
+    clean!(diagnostics)
   end
 
   @tag :tmp_dir

@@ -8,6 +8,8 @@ defmodule ExAgent.Run.Capabilities do
 
   alias ExAgent.{ModelRequest, ModelSettings, Options, Tool}
   alias ExAgent.Message.{Part, Request, Response, Usage}
+  alias ExAgent.Models.ReqLLM.StrictSchema
+  alias ExAgent.Run.StrictTools
   require Logger
   @observer_timeout 250
 
@@ -80,7 +82,7 @@ defmodule ExAgent.Run.Capabilities do
       %Tool{name: name} = tool, {acc, seen} ->
         case seen do
           %{^name => kept} ->
-            unless same_tool?(kept, tool), do: duplicate!(name)
+            unless Tool.same_tool?(kept, tool), do: duplicate!(name)
             {acc, seen}
 
           _ ->
@@ -104,7 +106,7 @@ defmodule ExAgent.Run.Capabilities do
     by_name = Map.new(tools, &{&1.name, &1})
 
     for cap <- caps, tool <- capability_tools!(cap) do
-      unless Map.has_key?(by_name, tool.name) and same_tool?(by_name[tool.name], tool) do
+      unless Map.has_key?(by_name, tool.name) and Tool.same_tool?(by_name[tool.name], tool) do
         Options.invalid!(
           @definition,
           :capabilities,
@@ -124,11 +126,6 @@ defmodule ExAgent.Run.Capabilities do
         :tools,
         "unique tool names across :tools and capability tools/1; duplicate #{inspect(name)}, use ExAgent.Toolset.prefix/2"
       )
-
-  defp same_tool?(%Tool{} = a, %Tool{} = b),
-    do:
-      %{a | prepared_validator: nil, prepared_result_validator: nil} ==
-        %{b | prepared_validator: nil, prepared_result_validator: nil}
 
   defp capability_tools!(cap) do
     case definition_call(cap, :tools, [cap]) do
@@ -378,7 +375,7 @@ defmodule ExAgent.Run.Capabilities do
   # -------------------------------------------------------------------------
 
   @doc false
-  def before_model_request(caps, %ModelRequest{} = request, ctx) do
+  def before_model_request(caps, %ModelRequest{} = request, ctx, strict_tools?) do
     inventory = Map.new(request.inventory, &{&1.name, &1})
 
     Enum.reduce_while(caps, {:ok, request, false}, fn cap, {:ok, current, compacted?} ->
@@ -388,11 +385,14 @@ defmodule ExAgent.Run.Capabilities do
 
         {:ok, {:ok, %ModelRequest{} = next}} ->
           # Only the writable fields carry over to the next hook.
-          case check_request(next, current, inventory) do
+          case check_request(next, current, inventory, strict_tools?) do
             :ok ->
               request = Map.merge(current, Map.take(next, ModelRequest.writable()))
               compacted? = compacted_projection?(cap, current.messages, next.messages, compacted?)
               {:cont, {:ok, request, compacted?}}
+
+            {:error, {:unsupported, {:strict_tools, _, _}}} = error ->
+              {:halt, error}
 
             {:error, reason} ->
               {:halt, failed(cap, :before_model_request, reason)}
@@ -462,7 +462,7 @@ defmodule ExAgent.Run.Capabilities do
 
   defp supplied_response(_response, _usage), do: {:error, :invalid_return}
 
-  defp check_request(next, current, inventory) do
+  defp check_request(next, current, inventory, strict_tools?) do
     with :ok <- read_only(next, current, ModelRequest.read_only()) do
       cond do
         next.messages !== current.messages and
@@ -473,10 +473,7 @@ defmodule ExAgent.Run.Capabilities do
           {:error, {:invalid_field, :tools}}
 
         tool = Enum.find(next.tools, &(not inventory_tool?(&1, inventory))) ->
-          case tool do
-            %Tool{name: name} -> {:error, {:unknown_tool, name}}
-            _ -> {:error, {:invalid_field, :tools}}
-          end
+          rejected_tool(tool, strict_tools?)
 
         not settings?(next.settings) ->
           {:error, {:invalid_field, :settings}}
@@ -490,6 +487,16 @@ defmodule ExAgent.Run.Capabilities do
     end
   end
 
+  defp rejected_tool(%Tool{} = tool, true) do
+    case StrictSchema.function_tools([tool]) do
+      {:error, {name, path, _reason}} -> StrictTools.unsupported(name, path)
+      {:ok, _} -> {:error, {:unknown_tool, tool.name}}
+    end
+  end
+
+  defp rejected_tool(%Tool{name: name}, _), do: {:error, {:unknown_tool, name}}
+  defp rejected_tool(_, _), do: {:error, {:invalid_field, :tools}}
+
   defp message?(%Request{parts: parts}), do: is_list(parts)
   defp message?(%Response{parts: parts}), do: is_list(parts)
   defp message?(_), do: false
@@ -497,7 +504,7 @@ defmodule ExAgent.Run.Capabilities do
   # The equality of the inventory in new/1: the struct a capability returned
   # from tools/1 is the prepared inventory tool.
   defp inventory_tool?(%Tool{name: name} = tool, inventory) when is_map_key(inventory, name),
-    do: same_tool?(Map.fetch!(inventory, name), tool)
+    do: Tool.same_tool?(Map.fetch!(inventory, name), tool)
 
   defp inventory_tool?(_tool, _inventory), do: false
 

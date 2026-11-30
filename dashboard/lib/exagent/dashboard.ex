@@ -407,6 +407,7 @@ defmodule ExAgent.Dashboard do
         <:col field={:queue} header="Queue" text_align="right" />
         <:col field={:run} header="Run" />
         <:col field={:tokens} header="Tokens" text_align="right" />
+        <:col field={:cache_hit_ratio} header="Cache hit ratio" text_align="right" />
         <:col field={:cost} header="Cost" text_align="right" />
         <:col field={:history} header="History" text_align="right" />
         <:col field={:memory} header="Memory" text_align="right" />

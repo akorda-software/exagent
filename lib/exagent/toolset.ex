@@ -18,7 +18,12 @@ defmodule ExAgent.Toolset do
   @spec prefix([Tool.t()], String.t()) :: [Tool.t()]
   def prefix(tools, prefix) do
     validate_name!(prefix)
-    tools |> inventory!() |> Enum.map(&rename_tool(&1, prefix <> &1.name)) |> unique!()
+
+    tools
+    |> inventory!()
+    |> Enum.map(&rename_tool(&1, prefix <> &1.name))
+    |> unique!()
+    |> Enum.map(&Tool.mark_managed/1)
   end
 
   @doc "Simultaneously rename current names using an old-name to new-name map."
@@ -35,6 +40,7 @@ defmodule ExAgent.Toolset do
       end
     end)
     |> unique!()
+    |> Enum.map(&Tool.mark_managed/1)
   end
 
   def rename(_, _), do: raise(ArgumentError, "expected a tool name mapping")
@@ -43,7 +49,7 @@ defmodule ExAgent.Toolset do
   @spec filter([Tool.t()], selection()) :: [Tool.t()]
   def filter(tools, selection) do
     tools = inventory!(tools)
-    Enum.filter(tools, selector!(tools, selection))
+    tools |> Enum.filter(selector!(tools, selection)) |> Enum.map(&Tool.mark_managed/1)
   end
 
   @doc "Require review of the selected tools even when permission rules allow them."
@@ -53,7 +59,8 @@ defmodule ExAgent.Toolset do
     selected? = if selection == :all, do: fn _ -> true end, else: selector!(tools, selection)
 
     Enum.map(tools, fn tool ->
-      if selected?.(tool), do: %{tool | requires_approval: true}, else: tool
+      tool = if selected?.(tool), do: %{tool | requires_approval: true}, else: tool
+      Tool.mark_managed(tool)
     end)
   end
 
@@ -124,8 +131,9 @@ defmodule ExAgent.Toolset do
     %{tool | name: name, execution_binding: rename_binding(tool, name)}
   end
 
-  defp rename_binding(%{execution_binding: binding}, _) when binding in [nil, :unbound],
-    do: binding
+  defp rename_binding(%{execution_binding: binding}, _)
+       when binding in [nil, :unbound, :volatile_delegation],
+       do: binding
 
   defp rename_binding(%{execution_binding: %{"adapter" => "sandbox"} = binding}, _) do
     if Tool.valid_execution_binding?(binding),

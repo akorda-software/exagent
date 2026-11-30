@@ -56,6 +56,20 @@ defmodule ExAgent.Server.Turn do
     {agent, continuation} =
       historical || {%{state.agent | model: state.model}, state.continuation_config}
 
+    label = Request.turn_label(if(reply_to == :event, do: :send_message, else: :chat))
+    admission = Request.admission(state, prompt, opts)
+
+    output =
+      if admission == :ok,
+        do: Request.turn_output(state, agent, opts, label),
+        else: {:ok, agent}
+
+    {agent, admission, output_rejected?} =
+      case output do
+        {:ok, effective} -> {effective, admission, false}
+        {:error, _} = error -> {agent, error, true}
+      end
+
     config = Observability.configuration(state.observability, opts)
 
     operation =
@@ -109,12 +123,11 @@ defmodule ExAgent.Server.Turn do
         end)
       end
 
-    admission = Request.admission(state, prompt, opts)
     catalog = state.catalog
 
     partial = %{
       output: nil,
-      messages: run_opts[:message_history],
+      messages: if(output_rejected?, do: state.history, else: run_opts[:message_history]),
       new_messages: [],
       usage: @empty_usage,
       model: agent.model,
@@ -131,7 +144,7 @@ defmodule ExAgent.Server.Turn do
           {:error, reason} ->
             {:error,
              %RunError{
-               reason: reason,
+               reason: ExAgent.Retention.reason(reason),
                partial: ExAgent.Result.from_terminal(%{partial | status: :failed})
              }}
 
@@ -178,6 +191,7 @@ defmodule ExAgent.Server.Turn do
           request_id: id,
           run_id: run_id,
           admission_key: Request.turn_key(opts[:idempotency_key]),
+          output_override_rejected?: output_rejected?,
           progress: partial,
           draft: %Draft{},
           commentary: %Draft{},
@@ -367,6 +381,14 @@ defmodule ExAgent.Server.Turn do
 
   defp apply_run_outcome(state, {:error, %RunError{reason: :follow_up_not_pending}} = outcome, _),
     do: {outcome, state, :idle}
+
+  # This turn failed before taking ownership of the supplied history or doing IO.
+  defp apply_run_outcome(
+         %{continuation_config: nil, current: %{output_override_rejected?: true}} = state,
+         {:error, %RunError{}} = outcome,
+         _
+       ),
+       do: {outcome, state, :idle}
 
   defp apply_run_outcome(
          %{

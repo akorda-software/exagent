@@ -5,10 +5,21 @@ defmodule ExAgent.Run.Config do
   # ExAgent.Options. RunError is reserved for operational failures and for facts
   # only known while running (model profile, tools selected by hooks).
 
-  alias ExAgent.{ModelSettings, Options, OutputSchema, Permissions, Retention, Tool, UsageLimits}
+  alias ExAgent.{
+    Model,
+    ModelProfile,
+    ModelSettings,
+    Options,
+    OutputSchema,
+    Permissions,
+    Retention,
+    Tool,
+    UsageLimits
+  }
+
   alias ExAgent.Message.Part
   alias ExAgent.Observability.OpenTelemetry
-  alias ExAgent.Run.{Loop, StrictOutput}
+  alias ExAgent.Run.{Loop, StrictOutput, StrictTools}
 
   @definition "ExAgent.new"
   @retention "an integer from 1 to 67108864"
@@ -18,6 +29,9 @@ defmodule ExAgent.Run.Config do
                   max_concurrent_requests max_concurrent_tools on_steering on_input usage_limits
                   on_progress observability trace_context permissions approve continuation)a
   @moduledoc validated_option_keys: @run_options
+  @output_override_options ~w(output output_mode output_repair output_schema_format
+                              output_strict output_stream output_checks)a
+  @child_only_options [:max_depth]
   # Internal plumbing of Server, run_child/4 and streams, outside the
   # documented options.
   @internal_options ~w(on_event run_id runtime_namespace prepend_instructions parent_context
@@ -29,6 +43,56 @@ defmodule ExAgent.Run.Config do
                   ~w(message_history stream_text tool_call_deltas child_events observability
                      trace_context continuation fixture on_steering on_input usage_limits)a
 
+  def output_override_options, do: @output_override_options
+
+  def child_only_options, do: @child_only_options
+
+  def output_override?(opts), do: Enum.any?(@output_override_options, &Keyword.has_key?(opts, &1))
+
+  @spec output_override!(ExAgent.t(), keyword(), String.t()) :: {ExAgent.t(), keyword()}
+  def output_override!(agent, opts, label) do
+    unless Keyword.keyword?(opts),
+      do: raise(ArgumentError, "#{label} options must be a keyword list")
+
+    case Keyword.split(opts, @output_override_options) do
+      {[], rest} ->
+        {definition!(agent), rest}
+
+      {override, rest} ->
+        Options.validate!(override, label, @output_override_options)
+
+        if Keyword.has_key?(rest, :continuation) do
+          Options.invalid!(label, :continuation, "no output overrides with :continuation")
+        end
+
+        {override_definition!(agent, override, label), rest}
+    end
+  end
+
+  defp override_definition!(agent, override, label) do
+    unless is_struct(agent, ExAgent), do: definition!(agent)
+
+    base =
+      if Keyword.has_key?(override, :output),
+        do: Map.merge(agent, Map.take(%ExAgent{}, @output_override_options)),
+        else: agent
+
+    effective = base |> struct!(override) |> definition!()
+    ExAgent.check_model_profile!(effective)
+
+    case ModelProfile.check_request(
+           Model.profile(effective.model),
+           [],
+           Loop.parameters(effective, [])
+         ) do
+      :ok -> effective
+      {:error, reason} -> raise ArgumentError, "model cannot use this output: #{inspect(reason)}"
+    end
+  rescue
+    error in ArgumentError ->
+      reraise ArgumentError, "#{label}: #{Exception.message(error)}", __STACKTRACE__
+  end
+
   @doc false
   # Checks a whole definition. new/1 runs it after building the struct; the run
   # boundary runs it again because map updates can bypass new/1.
@@ -39,6 +103,7 @@ defmodule ExAgent.Run.Config do
     Enum.each(agent.tools, &Tool.validate_execution!/1)
     names = output_names!(agent)
     ExAgent.Handoff.catalog!(agent.handoffs, names ++ Enum.map(agent.tools, & &1.name))
+    strict_tools!(agent)
 
     check!(
       Enum.all?(agent.tools, fn tool ->
@@ -124,6 +189,7 @@ defmodule ExAgent.Run.Config do
       end
 
       strict_output!(child)
+      strict_tools!(child)
       nested_output_policies!(child)
     end)
   end
@@ -134,6 +200,7 @@ defmodule ExAgent.Run.Config do
     UsageLimits.Budget.validate!(agent.spend_budget, @definition)
     settings!(agent.model_settings)
     output_names!(agent)
+    strict_tools!(agent)
     capability_package!(agent)
   end
 
@@ -245,6 +312,31 @@ defmodule ExAgent.Run.Config do
 
   defp strict_output!(_), do: Options.invalid!(@definition, :output_strict, "a boolean")
 
+  defp strict_tools!(agent) do
+    case Map.get(agent, :strict_tools, false) do
+      false -> :ok
+      true -> validate_strict_tools!(agent)
+      _ -> Options.invalid!(@definition, :strict_tools, "a boolean")
+    end
+  end
+
+  defp validate_strict_tools!(agent) do
+    case StrictTools.projection(agent.model, Loop.declared_tools(agent)) do
+      {:ok, _} ->
+        :ok
+
+      {:error, {:unsupported, :strict_tools}} ->
+        Options.invalid!(
+          @definition,
+          :strict_tools,
+          "function tool constraints supported by every model"
+        )
+
+      {:error, {name, path, reason}} ->
+        raise ArgumentError, "#{name} #{path}: #{reason}"
+    end
+  end
+
   defp compact_output!(output) do
     case output |> OutputSchema.json_schema() |> OutputSchema.Compact.render() do
       {_, []} ->
@@ -320,16 +412,27 @@ defmodule ExAgent.Run.Config do
   def settings!(settings), do: ModelSettings.new(settings)
 
   @doc false
-  # The documented options of run/3, run_stream/3, resume/3, resume_stream/3
-  # and run_child/4.
+  # The shared documented run options.
   def run_options!(opts, label \\ "run", required \\ []),
     do: validate_run!(opts, label, required, @run_options)
 
   @doc false
+  def child_run_options!(opts, label \\ "run"),
+    do: validate_run!(opts, label, [], @run_options ++ @child_only_options)
+
+  @doc false
   # Also accepts the plumbing of Server, run_child/4 and streams, which public
   # callers cannot pass (a parent context would bypass run_child/4's guard).
-  def internal_run_options!(opts, label \\ "run", required \\ []),
-    do: validate_run!(opts, label, required, @run_options ++ @internal_options, :native)
+  def internal_run_options!(opts, label \\ "run", required \\ []) do
+    keys = @run_options ++ @internal_options
+
+    keys =
+      if Keyword.keyword?(opts) and opts[:parent_context],
+        do: keys ++ @child_only_options,
+        else: keys
+
+    validate_run!(opts, label, required, keys, :native)
+  end
 
   @doc false
   def leaf_options, do: @leaf_options
@@ -364,6 +467,14 @@ defmodule ExAgent.Run.Config do
     usage_limits!(run[:usage_limits], label)
     optional!(run, label, :deadline, &is_integer/1, "absolute monotonic milliseconds")
     optional!(run, label, :max_concurrent_requests, &integer?(&1, 1), "a positive integer")
+
+    Options.check!(
+      integer?(Keyword.get(run, :max_depth, 1), 1),
+      label,
+      :max_depth,
+      "a positive integer"
+    )
+
     optional!(run, label, :max_concurrent_tools, &integer?(&1, 1), "a positive integer")
     optional!(run, label, :on_progress, &is_function(&1, 1), "a function of arity 1")
     optional!(run, label, :on_stream_progress, &is_function(&1, 2), "a function of arity 2")

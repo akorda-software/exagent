@@ -2,15 +2,23 @@ defmodule KinoExAgent.PlaygroundSession do
   @moduledoc false
   use GenServer, restart: :temporary
 
-  alias ExAgent.{Fixture, Result, RunError}
+  alias ExAgent.{Fixture, Model, ModelProfile, Result, RunError}
   alias ExAgent.Eval.Case, as: EvalCase
   alias ExAgent.Message.{Part, Request, Response}
 
-  def fields(agent) do
+  @draft_refresh_ms 100
+  @output_choices [:output_schema_format, :output_repair, :output_strict]
+
+  def fields(agent, opts \\ []) do
+    actions = [preview: "Preview", run: "Run"]
+    actions = if opts[:cassette_path], do: actions, else: actions ++ [stream: "Stream"]
+
     fields = [
       prompt: Kino.Input.textarea("Prompt"),
-      action: Kino.Input.select("Action", preview: "Preview", run: "Run")
+      action: Kino.Input.select("Action", actions)
     ]
+
+    structured? = agent.output not in [:text, [:text]]
 
     formats =
       if agent.output_mode == :prompted do
@@ -25,7 +33,7 @@ defmodule KinoExAgent.PlaygroundSession do
       end
 
     repairs =
-      if agent.output_mode in [:native, :prompted] do
+      if structured? do
         [
           output_repair:
             Kino.Input.select("Repair", [none: "None", lenient: "Lenient"],
@@ -36,7 +44,20 @@ defmodule KinoExAgent.PlaygroundSession do
         []
       end
 
-    fields ++ formats ++ repairs
+    strict =
+      if structured? and
+           agent.output_mode in ModelProfile.strict_output_modes(Model.profile(agent.model)) do
+        [
+          output_strict:
+            Kino.Input.select("Strict output", [{false, "Default"}, {true, "Strict"}],
+              default: agent.output_strict
+            )
+        ]
+      else
+        []
+      end
+
+    fields ++ formats ++ repairs ++ strict
   end
 
   def start_link(args), do: GenServer.start_link(__MODULE__, args)
@@ -44,45 +65,130 @@ defmodule KinoExAgent.PlaygroundSession do
   @impl true
   def init({agent, form, preview, result, opts}) do
     :ok = Kino.Control.subscribe(form, :playground)
-    {:ok, %{agent: agent, preview: preview, result: result, opts: opts}}
+    {:ok, %{agent: agent, preview: preview, result: result, opts: opts, stream: nil}}
   end
 
   @impl true
   def handle_info({:playground, %{type: :submit, data: %{prompt: prompt} = data}}, state)
       when is_binary(prompt) do
-    agent = selected_agent(state.agent, data)
-    run_opts = Keyword.take(state.opts, [:deps])
-    :ok = Kino.Frame.render(state.preview, preview_view(agent, prompt, run_opts))
+    run_opts = Keyword.take(state.opts, [:deps]) ++ Map.to_list(Map.take(data, @output_choices))
+    :ok = Kino.Frame.render(state.preview, preview_view(state.agent, prompt, run_opts))
 
-    if data[:action] == :run do
-      :ok = Kino.Frame.render(state.result, Kino.Text.new("Running…"))
+    {:noreply, perform(data[:action], state, prompt, run_opts)}
+  end
 
-      :ok =
-        Kino.Frame.render(
-          state.result,
-          run_view(agent, prompt, run_opts, state.opts[:cassette_path])
-        )
-    else
-      :ok = Kino.Frame.clear(state.result)
-    end
-
+  def handle_info({ref, :draft, output}, %{stream: %{ref: ref}} = state) do
+    :ok = Kino.Frame.render(state.result, column("Draft output", [display(output)]))
     {:noreply, state}
+  end
+
+  def handle_info({ref, :terminal, terminal}, %{stream: %{ref: ref} = stream} = state) do
+    Process.demonitor(stream.monitor, [:flush])
+
+    view =
+      case terminal do
+        {:raised, message} -> Kino.Text.new("Run error: #{message}")
+        terminal -> result_view(state.agent, stream.prompt, terminal, nil, nil)
+      end
+
+    :ok = Kino.Frame.render(state.result, view)
+    {:noreply, %{state | stream: nil}}
+  end
+
+  def handle_info({:DOWN, monitor, :process, _, _}, %{stream: %{monitor: monitor}} = state) do
+    :ok = Kino.Frame.render(state.result, Kino.Text.new("Stream ended without a result"))
+    {:noreply, %{state | stream: nil}}
   end
 
   def handle_info(_, state), do: {:noreply, state}
 
-  defp selected_agent(agent, choices) do
+  defp perform(:run, state, prompt, opts) do
+    state = stop_stream(state)
+    :ok = Kino.Frame.render(state.result, Kino.Text.new("Running…"))
+
+    :ok =
+      Kino.Frame.render(
+        state.result,
+        run_view(state.agent, prompt, opts, state.opts[:cassette_path])
+      )
+
+    state
+  end
+
+  defp perform(:stream, state, prompt, opts) do
+    if state.opts[:cassette_path] do
+      perform(:preview, state, prompt, opts)
+    else
+      state = stop_stream(state)
+      :ok = Kino.Frame.render(state.result, Kino.Text.new("Streaming…"))
+      start_stream(state, prompt, opts)
+    end
+  end
+
+  defp perform(_, state, _prompt, _opts) do
+    if is_nil(state.stream), do: Kino.Frame.clear(state.result)
+    state
+  end
+
+  defp start_stream(state, prompt, opts) do
+    owner = self()
+    ref = make_ref()
+    agent = state.agent
+
+    case Kino.start_child(
+           {Task,
+            fn ->
+              terminal = stream(agent, prompt, opts, owner, ref)
+              send(owner, {ref, :terminal, terminal})
+            end}
+         ) do
+      {:ok, pid} ->
+        %{state | stream: %{ref: ref, pid: pid, monitor: Process.monitor(pid), prompt: prompt}}
+
+      {:error, _} ->
+        :ok = Kino.Frame.render(state.result, Kino.Text.new("Could not start the stream"))
+        state
+    end
+  end
+
+  defp stop_stream(%{stream: nil} = state), do: state
+
+  defp stop_stream(%{stream: stream} = state) do
+    Process.demonitor(stream.monitor, [:flush])
+    Process.exit(stream.pid, :kill)
+    %{state | stream: nil}
+  end
+
+  defp stream(agent, prompt, opts, owner, ref) do
     agent
-    |> Map.replace!(
-      :output_schema_format,
-      Map.get(choices, :output_schema_format, agent.output_schema_format)
-    )
-    |> Map.replace!(:output_repair, Map.get(choices, :output_repair, agent.output_repair))
+    |> ExAgent.run_stream(prompt, opts ++ [stream_text: true, tool_call_deltas: true])
+    |> Enum.reduce_while(System.monotonic_time(:millisecond), fn
+      {:output_partial, %{output: output}}, next_refresh ->
+        now = System.monotonic_time(:millisecond)
+
+        if now >= next_refresh do
+          send(owner, {ref, :draft, output})
+          {:cont, now + @draft_refresh_ms}
+        else
+          {:cont, next_refresh}
+        end
+
+      {:result, result}, _ ->
+        {:halt, {:ok, result}}
+
+      {:error, error}, _ ->
+        {:halt, {:error, error}}
+
+      _, next_refresh ->
+        {:cont, next_refresh}
+    end)
+  rescue
+    error -> {:raised, Exception.message(error)}
   end
 
   defp preview_view(%ExAgent{output_mode: :prompted} = agent, prompt, opts) do
-    json = preview(%{agent | output_schema_format: :json_schema}, prompt, opts)
-    compact = preview(%{agent | output_schema_format: :compact}, prompt, opts)
+    json = preview(agent, prompt, Keyword.put(opts, :output_schema_format, :json_schema))
+    compact = preview(agent, prompt, Keyword.put(opts, :output_schema_format, :compact))
 
     columns =
       Kino.Layout.grid([request_view("JSON Schema", json), request_view("Compact", compact)],
@@ -133,41 +239,54 @@ defmodule KinoExAgent.PlaygroundSession do
           []
       end
 
-    column(title, [measures] ++ preview.instructions ++ schema ++ inputs)
+    policy =
+      if preview.output.mode == :text do
+        []
+      else
+        [
+          "Strict · #{preview.output.strict}",
+          "Wire schema\n#{display(preview.output.wire_schema)}"
+        ]
+      end
+
+    column(title, [measures] ++ preview.instructions ++ schema ++ policy ++ inputs)
   end
 
   defp request_view(title, {:error, reason}), do: column(title, [display(reason)])
 
   defp run_view(agent, prompt, opts, path) do
     with {:ok, terminal, saved} <- run(agent, prompt, opts, path) do
-      {result, validation} =
-        case terminal do
-          {:ok, result} -> {result, display(result.output)}
-          {:error, %RunError{partial: result} = error} -> {result, Exception.message(error)}
-        end
-
-      name = if path, do: Path.basename(path), else: agent.name || "playground"
-
-      views =
-        [
-          column("Raw assistant text", [raw_text(result)]),
-          column("Repair", [
-            if(result.output_repair, do: display(result.output_repair), else: "none")
-          ]),
-          column("Validation", [validation])
-        ]
-
-      Kino.Layout.grid(
-        views ++
-          output_details(result) ++
-          [column("Eval case", [case_text(eval_case(name, prompt, terminal))])] ++
-          cassette_view(saved, path)
-      )
+      result_view(agent, prompt, terminal, saved, path)
     else
       {:error, reason} -> column("Run error", [display(reason)])
     end
   rescue
     error -> Kino.Text.new("Run error: #{Exception.message(error)}")
+  end
+
+  defp result_view(agent, prompt, terminal, saved, path) do
+    {result, validation} =
+      case terminal do
+        {:ok, result} -> {result, display(result.output)}
+        {:error, %RunError{partial: result} = error} -> {result, Exception.message(error)}
+      end
+
+    name = if path, do: Path.basename(path), else: agent.name || "playground"
+
+    views = [
+      column("Raw assistant text", [raw_text(result)]),
+      column("Repair", [
+        if(result.output_repair, do: display(result.output_repair), else: "none")
+      ]),
+      column("Validation", [validation])
+    ]
+
+    Kino.Layout.grid(
+      views ++
+        output_details(result) ++
+        [column("Eval case", [case_text(eval_case(name, prompt, terminal))])] ++
+        cassette_view(saved, path)
+    )
   end
 
   defp output_details(%Result{} = result) do

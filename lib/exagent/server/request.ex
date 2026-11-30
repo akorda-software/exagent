@@ -4,13 +4,16 @@ defmodule ExAgent.Server.Request do
   import ExAgent.RuntimeIdentity, only: [generate_id: 1]
 
   alias ExAgent.{CallTimeout, Options, Retention, ServerCall}
+  alias ExAgent.Continuation.Capabilities
   alias ExAgent.Message.Part.JobNotice
   alias ExAgent.Observability.OpenTelemetry, as: Observability
-  alias ExAgent.Server.{Admission, Lifecycle}
+  alias ExAgent.Run.Config
+  alias ExAgent.Server.{AcceptedRows, Admission, Lifecycle}
 
   @forwarded_request_options ~w(deps model_settings stream_text tool_call_deltas child_events
                                 estimate_cost deadline max_concurrent_requests max_concurrent_tools permissions
                                 approve usage_limits)a
+  @turn_output_options Config.output_override_options()
 
   def forwarded_options, do: @forwarded_request_options
 
@@ -49,13 +52,48 @@ defmodule ExAgent.Server.Request do
     if Keyword.has_key?(opts, :idempotency_key),
       do: Admission.validate_key!(opts[:idempotency_key])
 
-    run = Keyword.drop(opts, [:timeout, :request_id, :idempotency_key, :queue])
+    run =
+      Keyword.drop(opts, [:timeout, :request_id, :idempotency_key, :queue | @turn_output_options])
 
     if Keyword.get(run, :message_history, []) == nil,
       do: ExAgent.run_options!(Keyword.delete(run, :message_history)),
       else: ExAgent.run_options!(run)
 
     Observability.options(opts)
+  end
+
+  def output_override_available(state) do
+    if state.continuation_config || state.catalog,
+      do: Capabilities.reject(:output_override),
+      else: :ok
+  end
+
+  def output_override_available(state, opts) do
+    if Config.output_override?(opts), do: output_override_available(state), else: :ok
+  end
+
+  def turn_label(:chat), do: "Server.chat"
+  def turn_label(:regenerate), do: "Server.regenerate"
+  def turn_label(_), do: "Server.send_message"
+
+  def turn_output(state, agent, opts, label) do
+    if Config.output_override?(opts) do
+      with :ok <- output_override_available(state) do
+        {effective, _} = Config.output_override!(agent, opts, label)
+
+        if state.output_guarded? or not AcceptedRows.guarded_definition?(effective),
+          do: {:ok, effective},
+          else: {:error, {:unsupported, :output_override_unguarded}}
+      end
+    else
+      {:ok, agent}
+    end
+  rescue
+    error in ArgumentError ->
+      {:error, {:invalid_output_override, Exception.message(error)}}
+  catch
+    _, _ ->
+      {:error, {:invalid_output_override, "#{label}: could not validate the output definition"}}
   end
 
   # A continuation Server persists :ask decisions for decide/4, so a callback
@@ -81,6 +119,9 @@ defmodule ExAgent.Server.Request do
           :approve,
           "no callback on a Server with :continuation, which persists :ask decisions for decide/4"
         )
+
+      {:error, {:invalid_output_override, message}} ->
+        raise ArgumentError, message
 
       reply ->
         reply
@@ -111,9 +152,11 @@ defmodule ExAgent.Server.Request do
 
   defp validate_prompt(prompt), do: ExAgent.Message.Part.User.normalize_content(prompt)
 
-  def request_admission(state, {prompt, opts}, supplied_id) do
+  def request_admission(state, {prompt, opts}, supplied_id, kind) do
     with :ok <- approve_admission(state, opts),
          :ok <- admission(state, prompt, opts),
+         {:ok, _agent} <-
+           turn_output(state, %{state.agent | model: state.model}, opts, turn_label(kind)),
          {:ok, _} <- validate_prompt(prompt) do
       valid_request_id(supplied_id)
     end

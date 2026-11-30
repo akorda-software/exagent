@@ -1,10 +1,10 @@
 ---
 name: exagent-test
 description: >
-  Use this skill when testing an ExAgent 3.0 app offline with scripted model
+  Use this skill when testing an ExAgent app offline with scripted model
   turns, stream terminals or tool receipts, or replaying a deterministic
-  Eval regression case in ExUnit or CI. Includes 3.1 candidate verdict,
-  tool sequence, budget and request-prefix checks.
+  Eval regression case in ExUnit or CI. Includes candidate verdict, tool
+  sequence, budget, request-prefix checks and reflective optimization.
 ---
 
 # Test an ExAgent integration
@@ -18,6 +18,7 @@ description: >
 | Score a portable regression case | `Eval.Case.new/3` and `Eval.run/3` |
 | Replay deterministic provider fixtures | `ExAgent.Fixture` and `mix exagent.eval` |
 | Detect changes in repeated requests | `ExAgent.Case.assert_stable_prefix/3` (candidate) |
+| Search for bounded agent text edits and compare reports | `ExAgent.Optimize.reflect/3` (candidate) |
 
 ## Exact APIs
 
@@ -46,6 +47,18 @@ description: >
   Supply offline application tools and hooks.
 - Capture an authorized persisted turn with `mix exagent.eval.capture`
   (candidate) after enabling and reviewing redacted retained evidence.
+- `ExAgent.Optimize.reflect(agent, cases, evaluators: evaluators, reflection_model: model)` (candidate)
+  returns `{:ok, %ExAgent.Optimize.Result{}}` (candidate). Use Eval cases for volatile runs
+  and a scripted reflection model for deterministic tests. `params:` selects
+  `:instructions` (one static part) or `{:tool, name}` entries for user tools.
+  `validation_cases:` selects on a holdout that stays outside the reflection
+  input. Check `best`, `baseline_report`, `best_report`, `comparison`, `diff`,
+  `frontier`, `usage`, `iterations` and `stop_reason`. Limits apply between
+  phases and include evaluation and reflection. A cost budget stops on
+  `:unknown_cost` when the full estimate is unknown.
+- With agent `strict_tools: true`, Test applies the same function schema
+  admission checks. A Test callback receives `params.strict_tools` and the
+  logical schemas. Use a loopback adapter test to check provider wire shape.
 
 ## Canonical complete snippet
 

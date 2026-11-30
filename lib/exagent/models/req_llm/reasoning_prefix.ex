@@ -38,7 +38,7 @@ defmodule ExAgent.Models.ReqLLM.ReasoningPrefix do
   # system messages to the header. Responses encodes them in input order.
   # Excluding usage, cache markers, callbacks, and credentials keeps this a
   # witness of the request content and allows JSON history round trips.
-  def project(entries, %{reasoning_binding: :prefix, profile: profile}, options) do
+  def project(entries, %{reasoning_binding: :prefix, profile: profile} = target, options) do
     system =
       if profile == :anthropic_messages_v1 do
         for {messages, _} <- entries,
@@ -49,6 +49,8 @@ defmodule ExAgent.Models.ReqLLM.ReasoningPrefix do
     tools =
       for tool <- Keyword.get(options, :tools, []),
           do: Map.take(tool, [:name, :description, :parameter_schema, :strict])
+
+    tools = if Map.get(target, :strict_tools) == true, do: {tools, :strict_tools}, else: tools
 
     provider = Keyword.get(options, :provider_options, [])
     format = get_in(provider, [:output_config, :format]) || provider[:response_format]

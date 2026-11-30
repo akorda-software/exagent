@@ -4,7 +4,7 @@ defmodule ExAgent.ExecutionScope do
   use GenServer
 
   alias ExAgent.{CostGuard, Fixture, Model, Permissions, UsageCoverage, UsageLimits, Retention}
-  alias ExAgent.Continuation.Lease
+  alias ExAgent.Continuation.{Capabilities, Lease}
   alias ExAgent.Message.Usage
   alias ExAgent.Tool.Identity
 
@@ -479,7 +479,12 @@ defmodule ExAgent.ExecutionScope do
     end
   end
 
-  def handle_call(:mark_durable, _, state), do: {:reply, :ok, %{state | durable: true}}
+  def handle_call(:mark_durable, _, state) do
+    if Enum.any?(state.nodes, fn {_, node} -> node.active and node.depth_left != :infinity end),
+      do: {:reply, Capabilities.reject(:max_depth), state},
+      else: {:reply, :ok, %{state | durable: true}}
+  end
+
   def handle_call(:durable?, _, state), do: {:reply, state.durable, state}
 
   def handle_call({:bind_continuation_lease, token, lease}, _, %{continuation_lease: nil} = state) do
@@ -520,6 +525,7 @@ defmodule ExAgent.ExecutionScope do
 
   def handle_call({:join, parent_token, run_id, model_id, opts}, {owner, _}, state) do
     with {:ok, parent} <- active_node(state, parent_token),
+         :ok <- admit_child_depth(parent, state.durable, opts),
          false <- Enum.any?(state.nodes, fn {_, node} -> node.run_id == run_id end) do
       child = node(owner, run_id, model_id, opts, parent)
       child = %{child | guardian: watch(self(), owner, state.owner)}
@@ -1188,6 +1194,26 @@ defmodule ExAgent.ExecutionScope do
 
   defp composition_candidate(_, _, _, _), do: {:error, :invalid_scope_checkpoint}
 
+  defp admit_child_depth(%{depth_left: 0, depth_limit: limit}, _, _),
+    do: {:error, {:max_depth_exceeded, limit}}
+
+  defp admit_child_depth(_, true, opts) do
+    if Keyword.has_key?(opts, :max_depth), do: Capabilities.reject(:max_depth), else: :ok
+  end
+
+  defp admit_child_depth(_, false, _), do: :ok
+
+  defp child_depth(nil, _), do: {:infinity, nil}
+
+  defp child_depth(parent, limit) do
+    if limit && (parent.depth_left == :infinity or limit < parent.depth_left),
+      do: {limit - 1, limit},
+      else: {decrement_depth(parent.depth_left), parent.depth_limit}
+  end
+
+  defp decrement_depth(:infinity), do: :infinity
+  defp decrement_depth(depth), do: depth - 1
+
   defp node(owner, run_id, model_id, opts, parent) do
     token = make_ref()
     inherited = if parent, do: parent.estimator, else: nil
@@ -1199,6 +1225,7 @@ defmodule ExAgent.ExecutionScope do
         else: model_id
 
     deadline = minimum(Keyword.get(opts, :deadline), if(parent, do: parent.deadline))
+    {depth_left, depth_limit} = child_depth(parent, opts[:max_depth])
 
     %{
       token: token,
@@ -1227,6 +1254,8 @@ defmodule ExAgent.ExecutionScope do
       active: true,
       structural: false,
       ancestors: if(parent, do: parent.ancestors, else: []) ++ [token],
+      depth_left: depth_left,
+      depth_limit: depth_limit,
       limits: Keyword.get(opts, :usage_limits) || %UsageLimits{},
       estimator: estimator,
       estimator_model_id: estimator_model_id,
@@ -1744,7 +1773,10 @@ defmodule ExAgent.ExecutionScope do
 
   @doc false
   def validate_options(opts) do
+    max_depth = Keyword.get(opts, :max_depth, 1)
+
     with :ok <- UsageLimits.validate(Keyword.get(opts, :usage_limits)),
+         true <- is_integer(max_depth) and max_depth > 0,
          true <- is_nil(opts[:deadline]) or is_integer(opts[:deadline]),
          true <- valid_policy?(opts[:permissions]),
          true <- valid_policy?(opts[:permission_floor]),

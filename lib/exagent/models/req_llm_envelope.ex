@@ -26,25 +26,35 @@ defmodule ExAgent.Models.ReqLLMEnvelope do
     schema
   end
 
-  def prepare!(definitions) do
+  def prepare!(definitions, function_projections \\ %{}) do
     names = Enum.map(definitions, & &1.name)
     unless length(names) == length(Enum.uniq(names)), do: fail!(:duplicate_tool_names)
 
     Map.new(definitions, fn definition ->
-      # Tool.new/1 uses the unconstrained JSON schema by default. R1.2 already
-      # requires an object in the arguments field, just as for boolean true.
-      schema =
-        case definition.parameters_json_schema do
-          empty when empty == %{} -> true
-          schema -> schema!(schema)
-        end
+      case Map.fetch(function_projections, definition.name) do
+        {:ok, wire} ->
+          {definition.name, %{logical: prepare_tool!(definition), wire: wire}}
 
-      logical = Tool.new(name: definition.name, parameters_json_schema: schema)
-      logical = prepare_tool!(logical)
-      nested = if schema == true, do: %{"type" => "object"}, else: schema
-
-      {definition.name, %{logical: logical, wire: wrap(nested)}}
+        :error ->
+          {definition.name, prepare_definition!(definition)}
+      end
     end)
+  end
+
+  defp prepare_definition!(definition) do
+    # Tool.new/1 uses the unconstrained JSON schema by default. R1.2 already
+    # requires an object in the arguments field, just as for boolean true.
+    schema =
+      case definition.parameters_json_schema do
+        empty when empty == %{} -> true
+        schema -> schema!(schema)
+      end
+
+    logical = Tool.new(name: definition.name, parameters_json_schema: schema)
+    logical = prepare_tool!(logical)
+    nested = if schema == true, do: %{"type" => "object"}, else: schema
+
+    %{logical: logical, wire: wrap(nested)}
   end
 
   def wrap(schema) do

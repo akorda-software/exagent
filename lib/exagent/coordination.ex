@@ -43,18 +43,24 @@ defmodule ExAgent.Coordination do
         }
   @type result :: ExAgent.Coordination.Result.t()
 
-  alias ExAgent.Tool
+  alias ExAgent.{Handoff, Options, RunError, Tool}
+  alias ExAgent.Continuation.Delegation
+  alias ExAgent.Run.Config
+  alias ExAgent.Run.Handoff, as: History
 
-  @child_opts [:permissions, :approve, :estimate_cost, :deadline, :max_concurrent_requests]
-  @delegation_opts [
-    :name,
-    :description,
-    :max_retries,
-    :prompt_arg,
-    :result_schema,
-    :continuation | @child_opts
-  ]
+  @child_only_opts Config.child_only_options()
+  @child_opts [:permissions, :approve, :estimate_cost, :deadline, :max_concurrent_requests] ++
+                @child_only_opts
+  @history_opts [history: :none] ++ Handoff.sharing_options()
+  @history_keys Keyword.keys(@history_opts)
+  @delegation_opts ~w(name description max_retries prompt_arg result_schema continuation)a ++
+                     @child_opts ++ @history_opts
+  @subagent_opts [:description, name: "subagent", max_retries: 1]
+  @specialist_required [:id, :description, :agent]
+  @specialist_opts @specialist_required ++ @child_opts ++ @history_opts
 
+  @doc validated_options: {@delegation_opts, []},
+       candidate_options: @child_only_opts ++ @history_keys
   @doc """
   Build an `ExAgent.Tool` that delegates a sub-task to another agent.
 
@@ -82,6 +88,14 @@ defmodule ExAgent.Coordination do
       child definition; a builder that returns such an agent fails the call
       before the child runs, like any other invalid builder result.
 
+  The candidate options `:max_depth` and `history: :transcript` apply to
+  volatile children. Depth counts the child as the first level. Transcript
+  history passes completed parent messages as bounded text. The subtask prompt
+  has priority over history and stays intact. The attachment grants and
+  `:max_history_bytes` use the same defaults and range as `ExAgent.Handoff`.
+  Grants apply to the latest parent input. The default `history: :none` with
+  all grants disabled passes only the subtask prompt.
+
   ## Example
 
   `chat_model` is an explicitly configured `ExAgent.Models.ReqLLM` instance with
@@ -101,35 +115,30 @@ defmodule ExAgent.Coordination do
   @spec delegation_tool(ExAgent.t() | (map(), map() -> ExAgent.t()), keyword()) :: Tool.t()
   def delegation_tool(delegate, opts \\ []) do
     label = "delegation_tool"
-    ExAgent.Options.validate!(opts, label, @delegation_opts)
-    delegate? = is_struct(delegate, ExAgent) or is_function(delegate, 2)
-
-    unless delegate?,
-      do: raise(ArgumentError, "delegation_tool expects an %ExAgent{} or a function of arity 2")
-
-    # The guard of ExAgent.new/1, for a delegate updated after it was built.
-    if is_struct(delegate, ExAgent), do: ExAgent.Run.Config.capability_package!(delegate)
+    opts = Options.validate!(opts, label, @delegation_opts)
+    validate_delegate!(delegate, label)
 
     name = opts[:name] || "delegate"
     prompt_arg = opts[:prompt_arg] || "prompt"
     prompt_arg? = is_binary(prompt_arg) and prompt_arg != ""
-    ExAgent.Options.check!(prompt_arg?, label, :prompt_arg, "a non-empty string")
-    child_opts = Keyword.take(opts, @child_opts)
-    ExAgent.Run.Config.run_options!(child_opts, label)
+    Options.check!(prompt_arg?, label, :prompt_arg, "a non-empty string")
+    {child_opts, sharing} = child_options!(opts, label)
+    volatile? = sharing != nil or Keyword.has_key?(child_opts, :max_depth)
+
+    if volatile? and Keyword.has_key?(opts, :continuation) do
+      Options.invalid!(
+        label,
+        :continuation,
+        "no :max_depth, transcript history or attachment grants"
+      )
+    end
 
     descriptor =
       if opts[:continuation],
-        do:
-          ExAgent.Continuation.Delegation.new(
-            delegate,
-            prompt_arg,
-            child_opts,
-            opts[:continuation]
-          )
+        do: Delegation.new(delegate, prompt_arg, child_opts, opts[:continuation])
 
-    if descriptor &&
-         not match?({:ok, _}, ExAgent.Continuation.Delegation.descriptor_data(descriptor)) do
-      ExAgent.Options.invalid!(
+    if descriptor && not match?({:ok, _}, Delegation.descriptor_data(descriptor)) do
+      Options.invalid!(
         label,
         :continuation,
         "a map with :definition, :policy and :model_ref references and a :model_codec"
@@ -154,25 +163,142 @@ defmodule ExAgent.Coordination do
         takes_ctx: true,
         max_retries: opts[:max_retries] || 1,
         call: fn ctx, args ->
-          prompt = prompt_string(prompt_value(args, prompt_arg))
-          agent = resolve_delegate(delegate, ctx, args)
+          execute_child(ctx, args, prompt_arg, {delegate, child_opts, sharing})
+        end
+      )
 
-          case ExAgent.run_child(ctx, agent, prompt, child_opts) do
-            {:ok, %{output: output}} ->
-              # The shared ledger already owns all descendant usage, including
-              # failures. Returning contributed usage would count it twice.
-              {:ok, output}
+    %{tool | delegation: descriptor, execution_binding: if(volatile?, do: :volatile_delegation)}
+  end
 
-            {:error, _} = e ->
-              e
+  @doc stability: :candidate, validated_options: {@subagent_opts, []}
+  @doc """
+  Build one volatile tool that routes a subtask to a specialist chosen by ID.
+
+  Provide 1–32 keyword lists or maps with `:id`, `:description` and `:agent`.
+  IDs are unique, with 1–64 lowercase ASCII letters, digits, underscores or
+  hyphens. The agent may be a definition or an arity-two builder that receives
+  the parent's context and the original tool arguments. Each specialist can set
+  its own child restrictions, depth limit, history and attachment grants as in
+  `delegation_tool/2`.
+
+  The tool takes exactly `agent` and `prompt`. Options set its `:name`
+  (default `"subagent"`), `:description` and `:max_retries` (default `1`).
+  The tool description includes each specialist's ID and description.
+  Persisted runs refuse the tool during admission.
+  """
+  @spec subagent_tool([keyword() | map()], keyword()) :: Tool.t()
+  def subagent_tool(specialists, opts \\ []) do
+    label = "subagent_tool"
+    opts = Options.validate!(opts, label, @subagent_opts)
+
+    unless is_list(specialists) and not List.improper?(specialists) and
+             length(specialists) in 1..32,
+           do: raise(ArgumentError, "#{label} expects a list of 1 to 32 specialists")
+
+    entries = Enum.map(specialists, &specialist!/1)
+    ids = Enum.map(entries, &elem(&1, 0))
+
+    unless length(Enum.uniq(ids)) == length(ids),
+      do: raise(ArgumentError, "#{label} expects distinct specialist IDs")
+
+    delegates = Map.new(entries, fn {id, _, child} -> {id, child} end)
+    name = opts[:name]
+    description = opts[:description] || "Delegate a sub-task to a specialist."
+    Options.check!(is_binary(name) and name != "", label, :name, "a non-empty string")
+    Options.check!(description?(description), label, :description, "a non-empty UTF-8 string")
+    listing = Enum.map_join(entries, "\n", fn {id, text, _} -> id <> ": " <> text end)
+
+    tool =
+      Tool.new(
+        name: name,
+        description: description <> "\n\n" <> listing,
+        parameters_json_schema: %{
+          "type" => "object",
+          "properties" => %{
+            "agent" => %{"type" => "string", "enum" => ids},
+            "prompt" => %{"type" => "string"}
+          },
+          "required" => ["agent", "prompt"],
+          "additionalProperties" => false
+        },
+        takes_ctx: true,
+        max_retries: opts[:max_retries],
+        call: fn ctx, args ->
+          case Map.fetch(delegates, prompt_value(args, "agent")) do
+            {:ok, child} -> execute_child(ctx, args, "prompt", child)
+            :error -> {:retry, "Choose a listed specialist ID."}
           end
         end
       )
 
-    %{tool | delegation: descriptor}
+    %{tool | execution_binding: :volatile_delegation}
   end
 
-  # ---------------------------------------------------------------------------
+  defp specialist!(entry) do
+    label = "subagent_tool specialist"
+    entry = if is_map(entry) and not is_struct(entry), do: Map.to_list(entry), else: entry
+    opts = Options.validate!(entry, label, @specialist_opts, @specialist_required)
+    id = opts[:id]
+    description = opts[:description]
+    delegate = opts[:agent]
+    id? = is_binary(id) and byte_size(id) in 1..64 and Regex.match?(~r/\A[a-z0-9_-]+\z/, id)
+    Options.check!(id?, label, :id, "1 to 64 lowercase ASCII identifier characters")
+    Options.check!(description?(description), label, :description, "a non-empty UTF-8 string")
+    validate_delegate!(delegate, label)
+    {child_opts, sharing} = child_options!(opts, label)
+    {id, description, {delegate, child_opts, sharing}}
+  end
+
+  defp description?(text), do: is_binary(text) and text != "" and String.valid?(text)
+
+  defp validate_delegate!(delegate, label) do
+    unless is_struct(delegate, ExAgent) or is_function(delegate, 2),
+      do: raise(ArgumentError, "#{label} expects an %ExAgent{} or a function of arity 2")
+
+    # The guard of ExAgent.new/1 also covers a delegate updated after construction.
+    if is_struct(delegate, ExAgent), do: Config.capability_package!(delegate)
+  end
+
+  defp child_options!(opts, label) do
+    child_opts = Config.child_run_options!(Keyword.take(opts, @child_opts), label)
+    sharing = opts |> Keyword.take(@history_keys) |> Map.new()
+
+    Options.check!(
+      sharing.history in [:none, :transcript],
+      label,
+      :history,
+      ":none or :transcript"
+    )
+
+    Handoff.validate_sharing!(sharing, label)
+
+    {child_opts,
+     if(sharing.history == :transcript or Handoff.shares_attachments?(sharing), do: sharing)}
+  end
+
+  defp execute_child(ctx, args, prompt_arg, {delegate, opts, sharing}) do
+    prompt = prompt_string(prompt_value(args, prompt_arg))
+    agent = resolve_delegate(delegate, ctx, args)
+
+    prompt =
+      if sharing && is_struct(agent, ExAgent),
+        do:
+          History.delegation_prompt(Map.get(ctx, :messages) || [], sharing, agent.model, prompt),
+        else: prompt
+
+    case ExAgent.run_child(ctx, agent, prompt, opts) do
+      {:ok, %{output: output}} ->
+        # The shared ledger already accounts for every child, including failures.
+        {:ok, output}
+
+      {:error, %RunError{reason: {:max_depth_exceeded, limit}}} ->
+        {:tool_error, "The delegation depth limit (#{limit}) has been reached."}
+
+      {:error, _} = error ->
+        error
+    end
+  end
+
   defp resolve_delegate(%ExAgent{} = agent, _ctx, _args), do: agent
 
   defp resolve_delegate(builder, ctx, args) when is_function(builder, 2),

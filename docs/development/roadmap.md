@@ -20,6 +20,68 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
   solo-HexDocs. Todo el trabajo nuevo hacia `3.1.0` entra en la rama `3.1.0`
   bajo política aditiva/SemVer (sin rupturas en APIs estables).
 
+- **F14 — Decodificación restringida para tools de función (2026-11-30, implementado en `3.1.0`, candidato).**
+  `strict_tools: true` comprueba el perfil y la proyección de todas las tools
+  de función. El wire de Responses usa `strict: true` para cada una. Frame 3
+  admite la política en la raíz y los delegados con sus huellas lógicas.
+  Composition y Flow durables la rechazan. Verificación integral F11–F14
+  (`.exagent-local/f11-f14-verify-report.md`): `bin/check --partitions 9` **19/19**
+  (4.644 pruebas + 15 propiedades, 4 Dialyzer 0 sin filtrar / 0 obsoletos, 53/53
+  `documentation_probe.exs`, TAR idéntico y manifiesto 100 % aditivo desde `v3.0.0`),
+  PostgreSQL 17.4 **439 pruebas + 4 propiedades** del núcleo + **4 pruebas** de Dashboard,
+  Kino 15/15, Dashboard 37/37 y `bin/check-livebook`. Revisión final independiente de
+  Claude Fable 5.2 (`xhigh`, `.exagent-local/coordination/REVIEW-f11-f14-final-fable52.md`):
+  **APTO CON AJUSTES** (0 P1, 3 P2, 6 P3); todos los ajustes de código, tests y guías se
+  cerraron en `.exagent-local/f11-f14-polish-report.md` (617 pruebas + 3 propiedades focales,
+  Dialyzer y ExDoc limpios, sin segunda revisión). Cualificación en vivo (2026-11-30,
+  `.exagent-local/f11-f14-live-receipt-2026-11-30.md`): `openai:gpt-6-luna` aprobó
+  `strict_tools: true` con dos llamadas paralelas `deftool` en un mismo turno (incluyendo
+  opcional anulable `{"enum": [null]}`) en buffered y stream (`parallel_per_step=[2, 0]`,
+  `nil` entregado al callback). Quedan pendientes Azure Responses y la salida nativa en
+  Ollama y LM Studio.
+  [Diseño](../architecture/design.md#2026-11-30--decodificación-restringida-para-tools-de-función-f14-310) · [Spec](specs/F11-F14-blocks-a-d.md)
+
+- **F13 — Optimizador reflexivo acotado tipo GEPA (`ExAgent.Optimize`, 2026-11-30, implementado en `3.1.0`, candidato).**
+  Añade `ExAgent.Optimize.reflect/3` y `ExAgent.Optimize.Result` sobre trazas
+  capturadas vía hook privado de `Eval.run/3` (sin tocar `%Eval.Result{}` ni JSON v1),
+  frontera de Pareto acotada con `:rand` funcional determinista, holdout opcional,
+  edición en memoria de `:instructions` (una parte estática) y `{:tool, name}` propias
+  (rechazando capabilities/skills/toolsets/MCP) y presupuesto `requests`/`cost_cents`
+  con parada `:unknown_cost` (`unknown != 0`). Pasaron 320 pruebas focales offline y
+  binding MCP (`.exagent-local/f13-report.md`).
+  El ajuste final valida el tamaño del texto base y los nombres del holdout
+  antes de evaluar y corrige la deduplicación de tools de skills que pasan por
+  `Toolset` (`.exagent-local/f11-f14-polish-report.md`). Cualificación en vivo
+  (2026-11-30, `.exagent-local/f11-f14-live-receipt-2026-11-30.md`): `openai:gpt-6-luna`
+  alcanzó `:perfect_score` en 1 iteración mejorando el holdout de `0.0` (0/2) a `1.0` (2/2)
+  con `diff` estructurado y contabilidad separada `target`/`reflection`.
+  [Diseño](../architecture/design.md#2026-11-30--optimizador-reflexivo-acotado-tipo-gepa-exagentoptimize-f13-310) · [Spec](specs/F11-F14-blocks-a-d.md)
+
+- **F12 — Subagentes declarativos, transcript acotado y profundidad volátil (2026-11-30, implementado en `3.1.0`, candidato).**
+  Añade `:max_depth` relativo y volátil en `ExecutionScope` (sin tocar `%UsageLimits{}`),
+  `history: :none | :transcript` compartiendo la vista acotada de `Handoff` (prompt
+  íntegro garantizado, sin `ToolCall` huérfano ni razonamiento firmado) y
+  `ExAgent.Coordination.subagent_tool/2` (1..32 especialistas con esquema cerrado
+  compatible con strict y rechazo en admisión C7). Pasaron 278 pruebas focales offline
+  (`.exagent-local/f12-report.md`).
+  [Diseño](../architecture/design.md#2026-11-30--subagentes-declarativos-transcript-acotado-y-profundidad-volátil-f12-310) · [Spec](specs/F11-F14-blocks-a-d.md)
+
+- **F11 — Override de salida por ejecución/turno, Kino v2.1 y Dashboard (2026-11-30, implementado en `3.1.0`, candidato).**
+  Añade siete opciones candidatas de override de salida fuera de `@run_options` para
+  `run/3`, `run!/3`, `run_stream/3`, `preview_request/3` y `Server` (`chat/3`,
+  `send_message/3`, `regenerate/2`), con fallo cerrado en continuaciones y Servers de
+  texto no guardados (`:output_override_unguarded`), `KinoExAgent.playground/2` con
+  reparación en `:tool`, `output_strict` y modo `:stream` en `Task`, métricas
+  `exagent.output.checks.*` en `Telemetry.metrics/0` y `cache_hit_ratio` pull-only en
+  `exagent_dashboard`. Pasaron 497 pruebas + 3 propiedades del núcleo, 15 de Kino, 37
+  de Dashboard y Dialyzer de Dashboard (`.exagent-local/f11-report.md`).
+  `Server.regenerate/2` valida el override antes del fork en un origen vivo y
+  descarta una rama sin uso si el destino rechaza el override (`.exagent-local/f11-f14-polish-report.md`).
+  Cualificación en vivo (2026-11-30, `.exagent-local/f11-f14-live-receipt-2026-11-30.md`):
+  `Server.chat/3` con override `:tool` en turno 1 seguido de turno 2 normal sin `final_result`
+  aprobó en `openai:gpt-6-luna` y `anthropic:claude-haiku-5-5`.
+  [Diseño](../architecture/design.md#2026-11-30--override-de-salida-por-ejecuciónturno-kino-v21-y-dashboard-f11-310) · [Spec](specs/F11-F14-blocks-a-d.md)
+
 - **F10 — Medición de salida estructurada: Eval, caché, prefijo estable y `qualify` (2026-11-29, implementado en `3.1.0`, candidato).**
   Añade los evaluadores candidatos `Eval.output_checks/1`, `Eval.tool_sequence/2`
   (`:exact | :in_order | :any_order`) y `Eval.budget/1` (`unknown != 0`), la función

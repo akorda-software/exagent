@@ -34,7 +34,11 @@ defmodule ExAgent.Catalog.Fingerprint do
         _ -> settings
       end
 
-    Map.merge(data, settings)
+    definition = Map.merge(data, settings)
+
+    if Map.get(agent, :strict_tools) == true,
+      do: Map.put(definition, :strict_tools, true),
+      else: definition
   end
 
   def definition(agent, policy) do

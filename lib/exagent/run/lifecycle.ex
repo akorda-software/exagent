@@ -355,6 +355,7 @@ defmodule ExAgent.Run.Lifecycle do
         :approve,
         :estimate_cost,
         :deadline,
+        :max_depth,
         :max_concurrent_requests,
         :permission_floor,
         :fixture

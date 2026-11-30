@@ -25,7 +25,8 @@ defmodule ExAgent.ReqLLMProfilesTest do
   alias ExAgent.Message.Part
   alias ExAgent.Models.ReqLLM, as: Adapter
   alias ExAgent.Models.ReqLLM.HistoryCodec
-  alias ExAgent.Test.MCPHTTPServer
+  alias ExAgent.Models.ReqLLMEnvelope, as: Envelope
+  alias ExAgent.Test.{MCPHTTPServer, StrictFunctionTools}
 
   @prefix_event [:exagent, :model, :reasoning_prefix, :reset]
   @modes [:buffered, :stream, :fragmented]
@@ -800,6 +801,29 @@ defmodule ExAgent.ReqLLMProfilesTest do
     assert replayed(broken) == []
     assert replayed(renewed) == ["fresh"]
     assert replayed(cut) == []
+  end
+
+  @tag :reasoning_prefix
+  test "switching strict function tool policy retires old bound reasoning with identical wire tools" do
+    observe_prefix_resets()
+    profile = :openai_responses_v1
+    url = serve(profile, :buffered, [signed_turn(profile, "old", text: "first"), final()])
+    model = prefix_model(profile, url)
+    params = %ModelRequestParameters{function_tools: [tool()]}
+    first = input("first question")
+    assert {:ok, response, _} = direct(model, [first], params)
+
+    assert {:ok, _, _} =
+             direct(model, [first, response, input("next question")], %{
+               params
+               | strict_tools: true
+             })
+
+    assert [{_, before}, {_, after_switch}] = requests()
+    assert before["tools"] == after_switch["tools"]
+    assert [%{"strict" => true}] = before["tools"]
+    assert replayed(after_switch) == []
+    assert_received {:prefix_reset, %{dropped_blocks: 1}, %{reasons: [:tools_changed]}}
   end
 
   @tag :reasoning_prefix
@@ -2183,8 +2207,6 @@ defmodule ExAgent.ReqLLMProfilesTest do
   end
 
   test "Responses strict limits include the envelope, sibling properties and anyOf branches" do
-    alias ExAgent.Models.ReqLLMEnvelope, as: Envelope
-
     object = fn props ->
       %{
         "type" => "object",
@@ -2359,6 +2381,61 @@ defmodule ExAgent.ReqLLMProfilesTest do
   for mode <- [:buffered, :stream] do
     @strict_mode mode
 
+    test "responses #{@strict_mode}: strict function tools preserve parallel calls and logical validation" do
+      invalid = %{call(~s({"arguments":{"note":"x"}}), "invalid") | name: "describe_note"}
+      note = %{call(~s({"arguments":{"note":null}}), "note") | name: "describe_note"}
+      count = %{call(~s({"arguments":{"count":3}}), "count") | name: "double_count"}
+
+      url =
+        serve(:openai_responses_v1, @strict_mode, [
+          turn(calls: [invalid]),
+          turn(calls: [count, note]),
+          final()
+        ])
+
+      agent =
+        ExAgent.new(
+          model: model(:openai_responses_v1, url, model: "openai:gpt-4o-mini"),
+          tools: StrictFunctionTools.pair(),
+          strict_tools: true
+        )
+
+      assert {:ok, %{output: "done", messages: messages, request_count: 3}} =
+               run(agent, @strict_mode, deps: self())
+
+      refute_received {:strict_tool_called, :describe_note, "x"}
+      assert_received {:strict_tool_called, :double_count, 3}
+      assert_received {:strict_tool_called, :describe_note, nil}
+
+      assert [%{"note" => "x"}, %{"note" => nil}] =
+               for(
+                 %Part.ToolCall{tool_name: "describe_note", args: args} <-
+                   Message.parts(messages),
+                 do: args
+               )
+
+      assert [_, _, _] = wires = requests()
+
+      for {path, body} <- wires do
+        assert path == "/v1/responses"
+        if @strict_mode == :stream, do: assert(body["stream"] == true)
+        assert [describe, double] = Enum.sort_by(body["tools"], & &1["name"])
+
+        for entry <- [double, describe] do
+          assert entry["strict"] == true
+          assert Envelope.strict?(entry["parameters"])
+        end
+
+        assert describe["name"] == "describe_note"
+        assert double["name"] == "double_count"
+
+        assert %{"required" => ["note"], "properties" => %{"note" => note}} =
+                 get_in(describe, ~w(parameters properties arguments))
+
+        assert note == %{"anyOf" => [%{"type" => "string"}, %{"enum" => [nil]}]}
+      end
+    end
+
     test "responses #{@strict_mode}: native strict output preserves nullable branches on the wire" do
       url = serve(:openai_responses_v1, @strict_mode, [final(Jason.encode!(@nullable_output))])
 
@@ -2492,6 +2569,126 @@ defmodule ExAgent.ReqLLMProfilesTest do
                  projected_nullable_schema(["note", "value"])
       end
     end
+  end
+
+  test "responses: default and explicit false preserve the previous function tool wire" do
+    owner = self()
+
+    url =
+      serve(:openai_responses_v1, :buffered, [final(), final()],
+        on_request: &send(owner, {:raw_wire, &1})
+      )
+
+    opts = [
+      model: model(:openai_responses_v1, url, model: "openai:gpt-4o-mini"),
+      tools: StrictFunctionTools.pair()
+    ]
+
+    for agent <- [ExAgent.new(opts), ExAgent.new([strict_tools: false] ++ opts)] do
+      assert {:ok, %{output: "done"}} = run(agent, :buffered)
+    end
+
+    assert [{"/v1/responses", one}, {"/v1/responses", two}] = requests()
+    assert_received {:raw_wire, raw}
+    assert_received {:raw_wire, ^raw}
+
+    golden = %{
+      "double_count" =>
+        {"Double an integer.",
+         %{
+           "type" => "object",
+           "properties" => %{"count" => %{"type" => "integer"}},
+           "required" => ["count"]
+         }},
+      "describe_note" =>
+        {"Return the supplied note.",
+         %{
+           "type" => "object",
+           "properties" => %{
+             "note" => %{
+               "anyOf" => [%{"type" => "string", "minLength" => 2}, %{"enum" => [nil]}]
+             }
+           },
+           "required" => []
+         }}
+    }
+
+    assert one["tools"] == two["tools"]
+    assert length(one["tools"]) == map_size(golden)
+
+    for wire <- one["tools"] do
+      {description, schema} = Map.fetch!(golden, wire["name"])
+
+      assert wire == %{
+               "type" => "function",
+               "name" => wire["name"],
+               "description" => description,
+               "parameters" => Envelope.wrap(schema),
+               "strict" => false
+             }
+    end
+  end
+
+  test "responses: strict function tools leave the output tool policy independent" do
+    result = %{call(Jason.encode!(%{"arguments" => @nullable_output})) | name: "final_result"}
+    url = serve(:openai_responses_v1, :buffered, [turn(calls: [result])])
+
+    agent =
+      ExAgent.new(
+        model: model(:openai_responses_v1, url, model: "openai:gpt-4o-mini"),
+        tools: StrictFunctionTools.pair(),
+        output: @nullable_schema,
+        output_mode: :tool,
+        strict_tools: true
+      )
+
+    assert {:ok, %{output: @nullable_output}} = run(agent, :buffered)
+    assert [{"/v1/responses", body}] = requests()
+    {outputs, functions} = Enum.split_with(body["tools"], &(&1["name"] == "final_result"))
+    assert [%{"strict" => false, "parameters" => output_schema}] = outputs
+    assert output_schema == Envelope.wrap(@nullable_schema)
+    assert length(functions) == 2
+    assert Enum.all?(functions, &(&1["strict"] == true))
+  end
+
+  test "responses: a late schema that cannot project is rejected before either transport" do
+    url = serve(:openai_responses_v1, :buffered, [])
+    model = model(:openai_responses_v1, url)
+    params = %ModelRequestParameters{strict_tools: true, function_tools: [tool(%{})]}
+    messages = [input("go")]
+    reason = {:unsupported, {:strict_tools, "effect", "/"}}
+
+    assert {:error, %RequestError{reason: ^reason}} = direct(model, messages, params)
+
+    assert {:error, %RequestError{reason: ^reason}} =
+             Adapter.request_stream(model, messages, %ModelSettings{}, params)
+
+    assert requests() == []
+  end
+
+  test "local chat providers leave both strict policies disabled before loopback IO" do
+    url = serve(:openai_chat_v1, :buffered, [])
+
+    for provider <- [:ollama, :lmstudio, :vllm] do
+      opts = [model: "#{provider}:fixture-local", base_url: url]
+      model = Adapter.new(if provider == :ollama, do: opts, else: [api_key: "synthetic"] ++ opts)
+
+      assert %{
+               supports_json_schema_output: false,
+               strict_output_modes: [],
+               strict_tools: false
+             } = Model.profile(model)
+
+      assert_raise ArgumentError, ~r/:output_strict/, fn ->
+        ExAgent.new(model: model, output: @object, output_mode: :native, output_strict: true)
+      end
+
+      assert_raise ArgumentError, ~r/:strict_tools/, fn ->
+        ExAgent.new(model: model, tools: [tool()], strict_tools: true)
+      end
+    end
+
+    assert requests() == []
   end
 
   test "responses: a provider refusal is a typed error under strict output" do

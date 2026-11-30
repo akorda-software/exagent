@@ -17,7 +17,8 @@ defmodule ExAgent.Fixture do
   model's system, name and static `ExAgent.Model.continuation_binding/1` (for
   ReqLLM: endpoint, profile, reasoning mode and effort, routing), the messages
   without timestamps, identifiers of the run or usage, the instructions, tool
-  definitions, output configuration and every model setting except `:timeout`.
+  definitions, active function tool constraints, output configuration and
+  every model setting except `:timeout`.
   Stream and buffered requests share recordings. Enable `:stream_events`
   when recording to replay the captured sequence as well as the terminal.
   Each entry also has a path and a 1-based ordinal for that

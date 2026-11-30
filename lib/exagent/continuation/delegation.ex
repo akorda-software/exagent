@@ -2,6 +2,7 @@ defmodule ExAgent.Continuation.Delegation do
   @moduledoc false
   alias ExAgent.Catalog
   alias ExAgent.Continuation.{Capabilities, Record}
+  alias ExAgent.Continuation.Frame.Inventory
 
   @enforce_keys [:delegate, :prompt_arg, :options, :config]
   defstruct [:delegate, :prompt_arg, :options, :config]
@@ -43,7 +44,8 @@ defmodule ExAgent.Continuation.Delegation do
 
     with :ok <- Capabilities.structured_output(agent, frame),
          :ok <- overflow,
-         :ok <- guards do
+         :ok <- guards,
+         :ok <- Inventory.check_volatile_tools(agent.tools) do
       Enum.reduce_while(agent.tools, :ok, fn
         %{delegation: %__MODULE__{delegate: %ExAgent{} = child}}, :ok ->
           case check_agent(child, :agent_delegate) do
