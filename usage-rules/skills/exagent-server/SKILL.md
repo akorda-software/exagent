@@ -1,7 +1,7 @@
 ---
 name: exagent-server
 description: >
-  Use this skill when building an ExAgent 3.0 conversation or Phoenix LiveView,
+  Use this skill when building an ExAgent 3 conversation or Phoenix LiveView,
   recovering asynchronous admission, driving demand events, or exposing a
   persisted human review and exact-reference resume.
 ---

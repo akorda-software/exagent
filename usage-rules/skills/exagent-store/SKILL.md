@@ -1,7 +1,7 @@
 ---
 name: exagent-store
 description: >
-  Use this skill when migrating PostgreSQL, restoring an ExAgent 3.0 Server
+  Use this skill when migrating PostgreSQL, restoring an ExAgent 3 Server
   or Session snapshot, resuming a persisted revision, or reconciling an
   unconfirmed save or write.
 ---

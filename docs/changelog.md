@@ -6,19 +6,21 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
-Target: **3.1.0** (additive minor release in development on branch `3.1.0`; `main` stays on the published `3.0.0` baseline for `3.0.x` hotfixes).
+## [3.1.0] - 2026-11-30
 
-### Maintenance
-
-- Updated the core locks for JSV (0.28.1), OpenTelemetry API (1.5.1) and
-  Igniter (0.9.0), and the Dashboard locks for JSV (0.28.1), lazy_html
-  (0.1.16) and llm_db (2026.11.6). Existing dependency requirements still apply.
-- Retired the local Unicode length workaround. Stock JSV counts codepoints in
-  both supported drafts. Its diagnostic includes the bound and actual length.
-  Use the public `keyword` field to identify `minLength` and `maxLength` errors.
-- Added a weekly and manually triggered maintenance workflow for Hex audits,
-  dependency update reports and the offline ReqLLM main canary.
-  [Maintenance guide](development/maintenance.md) · [Workaround ledger](development/dependencies.md#ledger-de-retirada-de-workarounds)
+ExAgent 3.1.0 is a strictly additive minor release over 3.0.0: all stable 3.0
+APIs and `ExAgent.Store` format level `1` remain unchanged. It adds candidate
+structured-output controls (`output_strict`, lenient repair across all
+structured modes, compact prompted schemas, prompted unions, non-blocking
+`output_checks`, dynamic `OutputSchema.Builder`, semantic `output_stream`
+previews, `preview_request`), structured-output evaluation and optimization
+(`Eval.output_checks/1`, `Eval.tool_sequence/2`, `Eval.budget/1`,
+`Usage.cache_hit_ratio/1`, `Case.assert_stable_prefix/2..3`,
+`mix exagent.qualify --suite structured_output`, `ExAgent.Optimize.reflect/3`),
+per-run and guarded `Server` per-turn output overrides, declarative subagents
+(`Coordination.subagent_tool/2`, bounded `history: :transcript`, volatile
+relative `:max_depth`), and opt-in `strict_tools: true`.
+See [Upgrade from 3.0 to 3.1](guides/migration.md#upgrade-from-30-to-31).
 
 ### Added
 
@@ -218,6 +220,20 @@ Target: **3.1.0** (additive minor release in development on branch `3.1.0`; `mai
     `protocol` keeps exact 3.0.0 behavior and JSON v1 keys) exercising a 5-schema
     matrix across applicable modes, formats, repair and strict decoding with
     explicit `:not_applicable` rows, adjusted consent limits and `--json` receipts.
+
+### Maintenance
+
+- Updated the core locks for JSV (0.28.1), OpenTelemetry API (1.5.1) and
+  Igniter (0.9.0), and the Dashboard locks for JSV (0.28.1), lazy_html
+  (0.1.16) and llm_db (2026.11.6). Existing dependency requirements still apply.
+- Retired the local Unicode length workaround. Stock JSV counts codepoints in
+  both supported drafts. Its diagnostic includes the bound and actual length;
+  match on the public `keyword` string (`"minLength"` / `"maxLength"`), and
+  refresh any 3.0.0 `ExAgent.Fixture` cassette containing a length-rejection
+  retry with `mode: :record_missing`.
+- Added a weekly and manually triggered maintenance workflow for Hex audits,
+  dependency update reports and the offline ReqLLM main canary.
+  [Maintenance guide](https://github.com/akorda-software/exagent/blob/v3.1.0/docs/development/maintenance.md) · [Workaround ledger](https://github.com/akorda-software/exagent/blob/v3.1.0/docs/development/dependencies.md#ledger-de-retirada-de-workarounds)
 
 ## [3.0.0] - 2026-11-28
 

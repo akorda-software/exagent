@@ -41,7 +41,7 @@ call — every OTP, persistence and coordination layer is opt-in.
 
 ```elixir
 def deps do
-  [{:exagent, "~> 3.0.0"}]
+  [{:exagent, "~> 3.1.0"}]
 end
 ```
 
@@ -193,4 +193,4 @@ EXAGENT_OFFLINE=1 MIX_ENV=test mix test --warnings-as-errors
 
 ## License
 
-Copyright (c) 2025 kukapu. Licensed under the MIT License; see [LICENSE](./LICENSE).
+Copyright (c) 2026 akorda. Licensed under the MIT License; see [LICENSE](./LICENSE).

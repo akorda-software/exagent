@@ -53,7 +53,7 @@ elixir -e '
                            String.starts_with?(&1, "lib/")))
 
   %{
-    "exagent" => "~> 3.0",
+    "exagent" => "~> 3.1",
     "phoenix_live_dashboard" => "~> 0.8.7 or ~> 0.9",
     "phoenix_live_view" => "~> 1.0"
   } =

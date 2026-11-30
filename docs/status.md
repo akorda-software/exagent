@@ -1,11 +1,43 @@
 # Support and release status
 
-ExAgent 3.0.0 introduces explicit API stability tiers and a unified
-PostgreSQL migration. See the [changelog](changelog.md) for the changes and
-the [2.x upgrade guide](guides/migration.md#upgrade-from-2x-to-30) before
-switching writers.
+ExAgent 3.1.0 is a strictly additive minor release over 3.0.0, preserving all
+stable 3.0 APIs and `ExAgent.Store` format level `1`. See the
+[changelog](changelog.md) and the
+[3.0 to 3.1 upgrade guide](guides/migration.md#upgrade-from-30-to-31) (or
+[2.x to 3.0](guides/migration.md#upgrade-from-2x-to-30) when upgrading from 2.x).
 
-## 3.0.0 verification
+## 3.1.0 verification
+
+- **Runtime and test suites.** On Elixir 1.20.0 / OTP 29, `bin/check --partitions 9`
+  passed all 19 stages with **4,653 offline tests and 15 properties**, zero
+  unfiltered Dialyzer warnings and zero obsolete filters across all four Mix
+  projects, 53/53 executable documentation examples, and byte-identical Hex TAR
+  verification. Private PostgreSQL 17.4 passed **439 core tests + 4 properties**
+  and **4 Dashboard tests**. The offline `ReqLLM main` canary passed all 4,668
+  cases.
+- **Live structured-output qualification (`mix exagent.qualify --suite structured_output`, 2026-11-29).**
+  `openai:gpt-6-luna` passed **56/56** cells (18/18 strict),
+  `anthropic:claude-haiku-5-5` passed **46/46** (8/8 strict), and
+  `google:gemini-3.5-flash-lite` passed **19/19** non-rate-limited cells (11 hit
+  HTTP 429, concentrated in `union_*` and `object_list_*`, leaving those two
+  shapes largely unmeasured on Gemini; native mode is not applicable on Gemini).
+  OpenAI Chat strict native output and local server native output remain
+  unqualified live.
+- **Live 3.1 feature proofs (2026-11-30).** `strict_tools: true` with parallel
+  `deftool` calls (including an optional nullable parameter) passed buffered and
+  streamed on `openai:gpt-6-luna`; guarded `Server` `:tool` override turn 1
+  followed by a plain-text turn 2 passed on `openai:gpt-6-luna` and
+  `anthropic:claude-haiku-5-5` (Gemini, Chat Completions and Bedrock remain
+  unmeasured for this history pattern); and `ExAgent.Optimize.reflect/3`
+  improved an unseen holdout from `0.0` to `1.0` in 1 iteration on
+  `openai:gpt-6-luna`. Azure Responses `strict_tools: true` awaits live
+  qualification.
+- **Companion releases.** `exagent_dashboard` (`0.1.0`, `exagent ~> 3.1`),
+  `kino_exagent` (`0.2.0`, `exagent ~> 3.1`), and `exagent_ash` (`0.1.0`,
+  `exagent ~> 3.0`) are candidates pending independent publication.
+  [Try the companion packages](guides/getting-started.md#try-local-release-candidates-together)
+
+## 3.0.0 baseline verification
 
 - **Runtime and test suites.** Elixir 1.18.4 / OTP 28 and Elixir 1.20.0 /
   OTP 29 each passed 4,381 offline and 427 PostgreSQL tests in the runtime
@@ -37,14 +69,12 @@ switching writers.
   a parallel batch when asked to reissue both calls. With zero retries,
   `mix exagent.qualify` passed 4/7 cases and exited 1.
   [Tool argument envelope](guides/models-and-limits.md#tool-argument-envelope)
-- **Companion releases.** `exagent_dashboard`, `exagent_ash` and `kino_exagent`
-  are 0.1.0 candidates pending independent publication.
-  [Try the companion packages](guides/getting-started.md#try-local-release-candidates-together)
 
 ## Published releases
 
 | Version | Date | Kind |
 |---|---|---|
+| [3.1.0](https://hex.pm/packages/exagent/3.1.0) | 2026-11-30 | Additive minor release: strict/lenient/compact output, overrides, subagents, Optimize, strict_tools |
 | [3.0.0](https://hex.pm/packages/exagent/3.0.0) | 2026-11-28 | Major release with durable OTP execution and API stability tiers |
 | [2.3.0](https://hex.pm/packages/exagent/2.3.0) | 2026-11-17 | Features: memory, jobs, reviewers, tool controls, evals |
 | [2.2.4](https://hex.pm/packages/exagent/2.2.4) | 2026-11-16 | Dependency security and catalogue updates |

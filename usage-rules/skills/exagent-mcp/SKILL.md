@@ -1,7 +1,7 @@
 ---
 name: exagent-mcp
 description: >
-  Use this skill when importing or publishing an ExAgent 3.0 MCP tool over
+  Use this skill when importing or publishing an ExAgent 3 MCP tool over
   stdio or HTTP, negotiating a session, validating structuredContent, or
   binding a remote write to a persisted continuation.
 ---

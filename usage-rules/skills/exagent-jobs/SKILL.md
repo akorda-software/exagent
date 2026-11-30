@@ -1,7 +1,7 @@
 ---
 name: exagent-jobs
 description: >
-  Use this skill when running a long tool or background agent in ExAgent 3.0,
+  Use this skill when running a long tool or background agent in ExAgent 3,
   retrieving a job result, routing completion notices, or choosing a durable
   job with Oban and continuation recovery.
 ---

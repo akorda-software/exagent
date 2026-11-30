@@ -1,6 +1,6 @@
 # KinoExAgent
 
-Candidate Livebook integration for ExAgent 3.0. Open the approval notebook
+Candidate Livebook integration for ExAgent 3.1. Open the approval notebook
 from the checkout and evaluate it to see a pause, a crashed owner and a
 resumed run with one publication. It runs without provider credentials.
 [Approval notebook](https://github.com/akorda-software/exagent/blob/main/examples/durable_approval.livemd)
@@ -16,11 +16,11 @@ Mix.install(
 )
 ```
 
-Once ExAgent 3.0 and KinoExAgent 0.1 are available on Hex, the setup cell can
+Once ExAgent 3.1 and KinoExAgent 0.2 are available on Hex, the setup cell can
 install the published package.
 
 ```elixir
-Mix.install([{:kino_exagent, "~> 0.1.0"}], config: [req_llm: [load_dotenv: false]])
+Mix.install([{:kino_exagent, "~> 0.2.0"}], config: [req_llm: [load_dotenv: false]])
 ```
 
 Evaluate an `ExAgent.Result`, `ExAgent.Message.Response` or `ExAgent.Event`

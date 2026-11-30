@@ -1,7 +1,7 @@
 ---
 name: exagent-observability
 description: >
-  Use this skill when instrumenting ExAgent 3.0, correlating Telemetry and
+  Use this skill when instrumenting ExAgent 3, correlating Telemetry and
   OpenTelemetry traces, bounding exporters, combining ReqLLM traces, or
   evaluating confirmed production terminals.
 ---

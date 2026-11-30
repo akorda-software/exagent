@@ -53,7 +53,7 @@ defmodule ExAgent.Dashboard.MixProject do
     if System.get_env("EXAGENT_DASHBOARD_HEX") != "1" and
          File.regular?(Path.expand("../lib/exagent.ex", __DIR__)),
        do: {:exagent, path: Path.expand("..", __DIR__)},
-       else: {:exagent, "~> 3.0"}
+       else: {:exagent, "~> 3.1"}
   end
 
   defp package do

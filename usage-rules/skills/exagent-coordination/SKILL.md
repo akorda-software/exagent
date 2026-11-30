@@ -1,7 +1,7 @@
 ---
 name: exagent-coordination
 description: >
-  Use this skill when an ExAgent 3.0 agent calls a specialist, runs a scoped
+  Use this skill when an ExAgent 3 agent calls a specialist, runs a scoped
   child from a tool, transfers the answer, or orchestrates durable serial,
   routed, parallel or manifest-based work.
 ---

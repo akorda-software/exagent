@@ -9,7 +9,7 @@ unless Code.ensure_loaded?(KinoExAgent) do
     if File.regular?(Path.join(kino, "mix.exs")) do
       [{:exagent, path: checkout, override: true}, {:kino_exagent, path: kino}]
     else
-      [{:kino_exagent, "~> 0.1.0"}]
+      [{:kino_exagent, "~> 0.2.0"}]
     end
 
   Mix.install(deps, config: [req_llm: [load_dotenv: false]])
@@ -21,8 +21,8 @@ end
 Open this file from the checkout in a standalone Livebook runtime. Click
 **Evaluate** under **Verify the publication and spend** to run the demo.
 If the runtime sees the checkout at a different location, set
-`EXAGENT_PATH` to its absolute path. The setup can use Hex once ExAgent 3.0
-and KinoExAgent 0.1 are published.
+`EXAGENT_PATH` to its absolute path. The setup can use Hex once ExAgent 3.1
+and KinoExAgent 0.2 are published.
 
 A scripted model proposes publishing a release note. The notebook acts as
 the trusted reviewer and edits the proposed title. It kills the Server after

@@ -6,8 +6,10 @@
   inspecting raw and validated outputs, and exporting evaluation cases with an
   optional cassette recording.
 - Compare JSON Schema and compact previews for prompted unions and schemas
-  built with `ExAgent.OutputSchema.Builder`. Show the selected output branch
-  and the status and message of each output check.
+  built with `ExAgent.OutputSchema.Builder`, toggle `:tool` repair and
+  `output_strict` with `wire_schema` previews, run non-blocking `:stream`
+  previews in a background `Task` (when `:cassette_path` is unset), and show
+  the selected output branch and the status and message of each output check.
 - The Hex release requires `exagent ~> 3.1`.
 
 ## 0.1.0

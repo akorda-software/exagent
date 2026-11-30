@@ -1,7 +1,7 @@
 ---
 name: exagent-models
 description: >
-  Use this skill when selecting an ExAgent 3.0 cloud or local model,
+  Use this skill when selecting an ExAgent 3 cloud or local model,
   connecting stock ReqLLM, diagnosing tool argument rejections, or configuring
   fallback, quotas, spend budgets and context handling.
 ---

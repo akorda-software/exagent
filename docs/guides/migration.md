@@ -3,6 +3,38 @@
 Upgrade one major version at a time. Each section lists the changes an
 application makes; the task guides describe the resulting behavior.
 
+## Upgrade from 3.0 to 3.1
+
+ExAgent `3.1.0` is strictly additive over `3.0.0`:
+
+- Update your dependency to `{:exagent, "~> 3.1.0"}`. All stable `3.0.0` APIs,
+  default fingerprints and wire projections remain unchanged (except for the
+  stock JSV length diagnostic text noted below).
+- `ExAgent.Store` remains at format level `1`. No PostgreSQL schema migration
+  or Store format rollout is required.
+- **Rolling back Frame 3 runs with new candidate output policies:** if a paused
+  Frame 3 continuation opted into non-default 3.1 output policies
+  (`output_strict: true`, `output_repair: :lenient`,
+  `output_schema_format: :compact`, or lenient Ecto field aliases), a `3.0.0`
+  worker fails closed on resume with `{:error, :continuation_output_changed}`
+  without mutating the stored record. Redeploying `3.1.0` resumes cleanly.
+  Default `3.0.0` runs resume normally across both versions.
+- **Catalogue locks and cassettes when opting in:** enabling `strict_tools: true`,
+  `output_checks`, `exagent_field_descriptions/0` or lenient
+  `exagent_field_aliases/0` updates derived `ExAgent.Catalog` /
+  `mix exagent.catalog.lock` fingerprints and `ExAgent.Fixture` keys for those
+  agents; leave them at their defaults to preserve exact `3.0.0` identities.
+- **JSV length diagnostics:** ExAgent retired its local Unicode
+  `minLength`/`maxLength` override now that stock JSV counts codepoints in both
+  drafts. Match errors on the public `keyword` field (`"minLength"` /
+  `"maxLength"`) rather than exact message text. Because the diagnostic string
+  also travels in retry messages, any `3.0.0` `ExAgent.Fixture` cassette that
+  records a `minLength`/`maxLength` rejection followed by another model request
+  should be refreshed with `mode: :record_missing`.
+- **Companion packages:** in their Hex profiles, `exagent_dashboard 0.1.0` and
+  `kino_exagent 0.2.0` require `{:exagent, "~> 3.1"}`; `exagent_ash 0.1.0`
+  remains `{:exagent, "~> 3.0"}`.
+
 ## Upgrade from 2.x to 3.0
 
 Update the dependency to `{:exagent, "~> 3.0.0"}`. Before switching writers,
@@ -229,7 +261,7 @@ path. The catalogue's worker definition and queue callbacks are candidate.
 
 Stable APIs follow strict SemVer from 3.0. Candidate APIs can break in a minor
 release with migration instructions. Keep a patch-only constraint such as
-`~> 3.0.0` while you adopt a candidate API and rehearse the upgrade to each
+`~> 3.1.0` while you adopt a candidate API and rehearse the upgrade to each
 new minor. Keep compatible readers for saved records. Replace calls to
 internal modules or hidden functions with a documented public API.
 [Support policy](support.md#api-stability)

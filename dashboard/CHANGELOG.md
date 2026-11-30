@@ -2,12 +2,15 @@
 
 ## 0.1.0 (unreleased)
 
-First version, for Elixir `~> 1.18`, `exagent ~> 3.0`, LiveDashboard
+First version, for Elixir `~> 1.18`, `exagent ~> 3.1`, LiveDashboard
 `~> 0.8.7 or ~> 0.9` and Phoenix LiveView 1.x. The LiveDashboard range
 resolves in a fresh Phoenix 1.8 app with its generated dependency.
 
 - `ExAgent.Dashboard`, a LiveDashboard page with tabs for live conversations,
-  Sessions, Jobs and Usage. The default page is read-only.
+  Sessions, Jobs and Usage (including pull-only per-conversation prompt-cache
+  hit ratios via `ExAgent.Message.Usage.cache_hit_ratio/1`, showing `"unknown"`
+  when unavailable and never averaging across conversations). The default page
+  is read-only.
 - Optional Saved conversations and Continuations tabs with server-side Store
   cursors. Saved conversations page IDs, revisions and update times through
   `Store.list_agent_headers/2`. The Continuations tab distinguishes executing

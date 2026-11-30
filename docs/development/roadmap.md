@@ -15,10 +15,13 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
 
 ## Estado
 
-- **Ciclo actual (`3.1.0`, rama `3.1.0`, abierto el 2026-11-29).** `main` queda
-  congelada en `v3.0.0` (`f1b8ba8f`) para hotfixes `3.0.x` y parches
-  solo-HexDocs. Todo el trabajo nuevo hacia `3.1.0` entra en la rama `3.1.0`
-  bajo política aditiva/SemVer (sin rupturas en APIs estables).
+- **Ciclo actual (`3.1.0`, rama `3.1.0`, preparación de release lista el 2026-11-30).**
+  `main` permanece en `v3.0.0` (`f1b8ba8f`) hasta integrar `3.1.0` y publicar.
+  La rama `3.1.0` incluye F6–F14, gobernanza de mantenimiento (`maintenance.md`
+  y cron semanal), actualización de dependencias, retirada de `W-01a` y metadatos
+  de release (`@version "3.1.0"`, `kino_exagent 0.2.0` / `exagent_dashboard 0.1.0`
+  en `~> 3.1`, `.github/release-notes-v3.1.0.md`). Verificado `bin/release-check
+  v3.1.0 --prepare`. Tras `3.1.0`, la evolución sigue [maintenance.md](maintenance.md).
 
 - **Mantenimiento de dependencias (2026-11-30).** El núcleo delega las cotas de
   longitud a JSV. Las pruebas directas con JSV 0.28.1 y la inspección de ReqLLM

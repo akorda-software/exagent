@@ -1,7 +1,7 @@
 ---
 name: exagent-session
 description: >
-  Use this skill when several ExAgent 3.0 participants need one shared-state
+  Use this skill when several ExAgent 3 participants need one shared-state
   owner, a turn policy, or an authorized SharedState handle. Covers pure
   changes, supervised Session turns and snapshot restoration.
 ---

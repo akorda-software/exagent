@@ -945,7 +945,7 @@ defmodule DocumentationProbe do
     assert %ExAgent.Optimize.Result{
              stop_reason: :perfect_score,
              diff: [%{after: ^improved}],
-             baseline_report: %{summary: %{pass_rate: 0.0}},
+             baseline_report: %{summary: %{pass_rate: +0.0}},
              best_report: %{summary: %{pass_rate: 1.0}}
            } = bindings[:opt]
 

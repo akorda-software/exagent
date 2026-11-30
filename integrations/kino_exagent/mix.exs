@@ -40,9 +40,7 @@ defmodule KinoExAgent.MixProject do
          File.regular?(Path.join(__DIR__, "test/test_helper.exs")) do
       {:exagent, path: "../.."}
     else
-      # Raise to ~> 3.1 with the root 3.1.0 release-prep bump so the
-      # development TAR consumer can still check both packages together.
-      {:exagent, "~> 3.0"}
+      {:exagent, "~> 3.1"}
     end
   end
 end

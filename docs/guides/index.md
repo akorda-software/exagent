@@ -1,11 +1,11 @@
 # Documentation index
 
-ExAgent 3.0 provides two complementary documentation tracks built from the same
+ExAgent 3.1 provides two complementary documentation tracks built from the same
 release: **human-first guides** that explain what each feature simplifies with
 clear working examples, and **LLM-optimized references** packed with exact
 contracts, invariants and schemas for coding agents.
 
-Upgrading from 1.x or 2.x? Start with [Migration](migration.md).
+Upgrading from 1.x, 2.x or 3.0? Start with [Migration](migration.md).
 
 ## Start here (human track)
 
@@ -66,5 +66,5 @@ high-density, machine-oriented pages or sync them via `mix usage_rules.sync`:
 
 - [Supported features and limits](support.md) — verified provider profiles, runtimes and deployment requirements.
 - [Known limits](known-limits.md) — explicit production boundaries and guarantees.
-- [Migration](migration.md) — upgrading from ExAgent 1.x or 2.x to 3.0.
+- [Migration](migration.md) — upgrading from ExAgent 1.x or 2.x to 3.0 and from 3.0 to 3.1.
 - Browse the **Modules** tab or press **/** for the complete generated API documentation.
