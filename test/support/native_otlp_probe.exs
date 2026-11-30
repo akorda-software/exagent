@@ -40,7 +40,7 @@ defmodule ExAgent.Test.NativeOTLPProbe do
     :ok = Application.load(:opentelemetry_exporter)
     assert to_string(Application.spec(:opentelemetry_exporter, :vsn)) == "1.11.0"
     assert to_string(Application.spec(:opentelemetry, :vsn)) == "1.7.0"
-    assert to_string(Application.spec(:opentelemetry_api, :vsn)) == "1.5.0"
+    assert to_string(Application.spec(:opentelemetry_api, :vsn)) == "1.5.1"
   end
 
   def wire(generic?) do

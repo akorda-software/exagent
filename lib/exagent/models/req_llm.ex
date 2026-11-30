@@ -1564,9 +1564,10 @@ defmodule ExAgent.Models.ReqLLM do
     if Backend.ModelHelpers.adaptive_thinking_required?(resolved), do: :default, else: :medium
   end
 
-  # ReqLLM 1.29 merges these defaults after this adapter has validated its
-  # explicit options. Inheriting them would bypass the allowlist and the C7
-  # routing binding. Read both key forms without reflecting their values.
+  # In ReqLLM 1.31.0, Provider.Options.Namespace.normalize/4 calls Defaults.merge/4
+  # after explicit normalization. It fills unset options from the provider's
+  # application config and model.extra, bypassing our allowlist and C7 binding.
+  # Reject both sources without reflecting their values.
   defp validate_provider_defaults!(resolved) do
     config = Application.get_env(:req_llm, resolved.provider, [])
 

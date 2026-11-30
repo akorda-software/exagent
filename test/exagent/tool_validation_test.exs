@@ -384,6 +384,21 @@ defmodule ExAgent.ToolValidationTest do
     assert original === args
   end
 
+  test "stock JSV counts Unicode codepoints for both string bounds in both drafts" do
+    for draft <- [
+          "https://json-schema.org/draft/2020-12/schema",
+          "http://json-schema.org/draft-07/schema#"
+        ] do
+      min_two = JSV.build!(%{"$schema" => draft, "minLength" => 2}, resolver: [])
+      max_one = JSV.build!(%{"$schema" => draft, "maxLength" => 1}, resolver: [])
+
+      assert {:ok, "e\u0301"} = JSV.validate("e\u0301", min_two)
+      assert {:error, %JSV.ValidationError{}} = JSV.validate("e\u0301", max_one)
+      assert {:error, %JSV.ValidationError{}} = JSV.validate("😀", min_two)
+      assert {:ok, "😀"} = JSV.validate("😀", max_one)
+    end
+  end
+
   test "string lengths count Unicode codepoints in both dialects and compositions" do
     for draft <- [
           "https://json-schema.org/draft/2020-12/schema",
@@ -394,7 +409,19 @@ defmodule ExAgent.ToolValidationTest do
       end
 
       assert {:error, errors} = invoke(mk.(%{"maxLength" => 1}), %{s: "e\u0301"})
-      assert Enum.any?(errors, &(&1.keyword == "maxLength" and &1.path == "/s"))
+
+      assert Enum.any?(
+               errors,
+               &match?(%{keyword: "maxLength", path: "/s", message: m} when is_binary(m), &1)
+             )
+
+      assert {:error, errors} = invoke(mk.(%{"minLength" => 2}), %{s: "😀"})
+
+      assert Enum.any?(
+               errors,
+               &match?(%{keyword: "minLength", path: "/s", message: m} when is_binary(m), &1)
+             )
+
       assert {:ok, %{s: "e\u0301"}} = invoke(mk.(%{"minLength" => 2}), %{s: "e\u0301"})
       assert {:ok, %{s: "😀"}} = invoke(mk.(%{"maxLength" => 1}), %{s: "😀"})
     end

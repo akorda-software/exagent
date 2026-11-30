@@ -1,0 +1,98 @@
+name: Dependency maintenance
+
+on:
+  schedule:
+    - cron: '15 6 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: maintenance-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  EXAGENT_OFFLINE: "1"
+  MIX_ENV: test
+
+jobs:
+  audit-and-outdated:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: erlef/setup-beam@v1
+        with:
+          otp-version: "29.0.5"
+          elixir-version: "1.20.0"
+
+      - name: Audit locked dependencies and report available updates
+        shell: bash
+        run: |
+          report="$RUNNER_TEMP/outdated.txt"
+          status=0
+          for project in . dashboard integrations/kino_exagent integrations/exagent_ash; do
+            echo "::group::$project"
+            echo "## $project" >> "$report"
+            if (cd "$project" && mix deps.get --check-locked); then
+              (cd "$project" && mix hex.audit) || status=1
+              (cd "$project" && mix hex.outdated --all) >> "$report" 2>&1 || true
+            else
+              echo "Failed to fetch the locked dependencies." >> "$report"
+              status=1
+            fi
+            echo "::endgroup::"
+          done
+          {
+            echo '### Available dependency updates'
+            echo '~~~text'
+            cat "$report"
+            echo '~~~'
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit "$status"
+
+      - name: Audit the frozen Phoenix generator lock
+        if: ${{ !cancelled() }}
+        run: |
+          fixture="$RUNNER_TEMP/phx-skeleton"
+          mkdir "$fixture"
+          cp test/fixtures/phx_skeleton/mix.lock.source "$fixture/mix.lock"
+          cd "$fixture"
+          mix hex.audit
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: outdated
+          path: ${{ runner.temp }}/outdated.txt
+
+  req-llm-main-canary:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: erlef/setup-beam@v1
+        with:
+          otp-version: "29.0.5"
+          elixir-version: "1.20.0"
+
+      - name: Test ReqLLM main in a temporary checkout
+        id: canary
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/canary-tmp"
+          TMPDIR="$RUNNER_TEMP/canary-tmp" bin/check-req-llm-main 2>&1 | tee "$RUNNER_TEMP/canary-tmp/canary.log"
+
+      - name: Summarize canary result
+        if: always()
+        run: |
+          echo 'ReqLLM main offline canary: **${{ steps.canary.outcome }}**. See the canary logs for stage results.' >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: req-llm-main-canary
+          path: |
+            ${{ runner.temp }}/canary-tmp/canary.log
+            ${{ runner.temp }}/canary-tmp/exagent-req-llm-main.*/logs/

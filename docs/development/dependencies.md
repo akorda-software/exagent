@@ -17,19 +17,20 @@ paquetes Hex, sin dependencias Git o de path ni overrides.
 | finch | `~> 0.24` | 0.25.0 | runtime | Cierra la conexión HTTP/1 tras un error antes de devolverla al pool. |
 | mint / hpax | `~> 1.11` / `~> 1.1` | 1.11.0 / 1.1.0 | runtime | Tratamiento del receive timeout; se adoptan junto con Finch. El lock de una biblioteca no protege a sus consumidores. |
 | jason | `~> 1.4` | 1.4.5 | runtime | — |
-| jsv | `~> 0.28.0` | 0.28.0 | runtime | Incluye la corrección GHSA-cvmg-hgv6-jqcp y admite IDNA 8. |
+| jsv | `~> 0.28.0` | 0.28.1 | runtime | Incluye la corrección GHSA-cvmg-hgv6-jqcp, admite IDNA 8 y ya cuenta la longitud en codepoints. |
 | idna | `~> 8.0`, opcional | 8.0.0 | transitiva vía JSV | CVE-2026-117678. JSV acepta versiones anteriores; el requisito opcional fija la resolución del consumidor cuando IDNA está en el grafo. |
 | ecto | `~> 3.14 and >= 3.14.3`, opcional | 3.14.3 | host | Reflexión, changesets y serialización de schemas de salida. Excluye las versiones afectadas por GHSA-cxjx-vmm2-qr8r. |
 | nx | `~> 0.5 or ~> 1.0`, opcional | 1.1.0 | host | Nx 0.5 incorpora los destinos explícitos `{:local, name}` y `{:distributed, name}` de `Nx.Serving.batched_run/2`. |
 | telemetry | `~> 1.0` | 1.4.3 | runtime | — |
 | plug | `~> 1.18`, opcional | 1.20.4 | host | Servidor MCP como Plug (Streamable HTTP); sólo compila si la aplicación trae Plug. |
 | telemetry_metrics | `~> 1.1`, opcional | 1.2.0 | host | Definiciones de `ExAgent.Telemetry.metrics/0`; sólo compila si la aplicación lo trae. |
-| opentelemetry_api | `~> 1.5`, opcional | 1.5.0 | host | Instrumentación opt-in. |
+| opentelemetry_api | `~> 1.5`, opcional | 1.5.1 | host | Instrumentación opt-in. |
 | opentelemetry | `~> 1.7`, opcional, `runtime: false` | 1.7.0 | host | Orden de compilación cuando el host aporta el SDK. |
 | opentelemetry_api_experimental | `~> 0.6.0`, opcional, `runtime: false` | 0.6.0 | host | Adapter de métricas con las aridades públicas 0.6. |
 | opentelemetry_experimental | `~> 0.6.0` | 0.6.0 | test | SDK de métricas para las pruebas. |
 | opentelemetry_exporter | `~> 1.11.0` | 1.11.0 | test | OTLP nativo local; 1.11 corrige booleanos de spans/resources. |
 | oban | `~> 2.24`, opcional | 2.24.2 | host | Cola PostgreSQL para `Jobs.Durable`. |
+| igniter | `~> 0.8`, opcional, `runtime: false` | 0.9.0 | generadores | Instalador y generadores de chat, agentes y aprobaciones. |
 | ecto_sql / postgrex | `~> 3.12` opcional / `~> 0.23.0` | 3.14.0 / 0.23.0 | host / test | Oban depende de Ecto SQL. El host aporta el Repo y su driver. |
 | stream_data | `~> 1.4` | 1.4.0 | test | Generación y reducción de secuencias de comandos para las propiedades de C7. |
 | ex_doc | `~> 0.40.4` | 0.40.5 | dev | Tooling de documentación. |
@@ -60,6 +61,7 @@ en consumidores del TAR.
 
 Aplicaciones del repositorio con su propio grafo:
 
+- Dashboard fija JSV 0.28.1, llm_db 2026.11.6 y lazy_html 0.1.16 en pruebas.
 - `examples/approval_demo/start.exs` pide `phoenix_live_view ~> 1.2.14`, que
   incluye la corrección de autorización
   [GHSA-v4p7-3pm2-wq6c](https://github.com/phoenixframework/phoenix_live_view/security/advisories/GHSA-v4p7-3pm2-wq6c).
@@ -90,31 +92,65 @@ Aplicaciones del repositorio con su propio grafo:
 
 ## Cómo revisar una actualización
 
-1. Con el tooling aislado de [entorno](environment.md): `mix hex.outdated --all`
-   y `mix hex.audit`. `hex.outdated` sale 1 mientras gproc siga bloqueado.
-2. Leer changelog y requisitos de cada release candidata
+1. **Paso 0 (retirada primero):** revisar el [ledger de retirada de workarounds](#ledger-de-retirada-de-workarounds)
+   para los paquetes que vayan a subir y comprobar si alguna adaptación local ya
+   puede **borrarse** antes de añadir ningún shim nuevo.
+2. Con el tooling aislado de [entorno](environment.md): `mix hex.outdated --all`
+   y `mix hex.audit` en los cuatro grafos (`exagent`, `dashboard`,
+   `integrations/kino_exagent`, `integrations/exagent_ash`) y revisar
+   `test/fixtures/phx_skeleton/mix.lock.source`. `hex.outdated` sale 1 mientras
+   `gproc` siga bloqueado.
+3. Leer changelog y requisitos de cada release candidata
    (`https://hex.pm/api/packages/<paquete>/releases/<versión>`) y decidir si
    cambia un mínimo publicado.
-3. `mix deps.update <paquetes>` y revisar el diff del lock, incluidas las
+4. `mix deps.update <paquetes>` y revisar el diff del lock, incluidas las
    transitivas.
-4. Probar nuestras fronteras afectadas: adapter, streaming, contabilidad,
+5. Probar nuestras fronteras afectadas: adapter, streaming, contabilidad,
    fallback y observabilidad para ReqLLM; validación de tools para JSV; probes
    OTLP para el exporter; resolución de modelos para llm_db.
-5. Si cambia ReqLLM, actualizar la versión exacta que exige
+6. Si cambia ReqLLM, actualizar la versión exacta que exige
    `test/support/live_qualification/entry.exs` y valorar una ola real.
-6. `./bin/check --package-consumers`: los consumidores sin lock comprueban que
+7. `./bin/check --package-consumers`: los consumidores sin lock comprueban que
    Hex resuelve los mínimos declarados.
-7. Registrar en el changelog (sección de dependencias) y en el
-   [roadmap](roadmap.md); los contratos afectados, en el
-   [diseño](../architecture/design.md).
+8. Registrar en el changelog (sección de dependencias), actualizar el estado
+   del ledger abajo y anotar los contratos afectados en el
+   [diseño](../architecture/design.md) y el [roadmap](roadmap.md).
 
-## Pendientes upstream
+## Ledger de retirada de workarounds
 
-| Tema | Situación | Qué esperar o comprobar |
-|---|---|---|
-| gproc 1.3 | grpcbox 0.18.0 exige `~> 1.2.0`; gproc 1.2 emite avisos con OTP 29. Sólo grafo exporter. | Un grpcbox que admita 1.3, sin override. |
-| TOML 0.7.0 | El arreglo de charlists está mergeado pero sin release; llega vía llm_db. | Una release publicada que lo incluya. |
-| WebSockex 0.5.1 | Avisos de bitstrings; llega vía ReqLLM. ExAgent no usa sus sesiones WebSocket. | Una release compatible. |
-| Retry-After en peticiones buffered | `handle_generation_response/2` de ReqLLM 1.31 crea el error HTTP sin cabeceras, así que `RequestError.retry_after_ms` queda nil en esa ruta. | Una release que conserve las cabeceras; comprobar Fallback. |
-| Jido Action / Jido Signal | Hex rechaza `jido_action 2.4.0` (pide `zoi ~> 0.18.11`) y `jido_signal 2.3.2` junto a ReqLLM 1.31 (`zoi ~> 0.19.0`). Con `jido_action ~> 2.0` resuelve 2.3.2. | Una versión estable de Jido que comparta el rango de Zoi. |
-| Métricas ReqLLM y exporter HTTP | Ver [límites conocidos](known-limits.md). | — |
+Sustituye la lista informal de pendientes upstream por un registro accionable.
+Cada fila vincula una adaptación o límite actual a su **señal de retirada** y a
+la comprobación exacta (**tripwire**) que demuestra cuándo podemos borrarla sin
+perder garantías. El objetivo de cada actualización de dependencias es encoger
+este ledger.
+
+Estados: `revisar ya` (sospecha o evidencia de que upstream ya lo corrigió),
+`abierta` (pendiente upstream), `retenida` (comprobada en el lock vigente y aún
+necesaria), `vigilada` (automática o solo avisos), `retirada` (borrada en
+versión/commit).
+
+| ID | Upstream / dueño | Comprobado en | Qué cargamos en ExAgent | Señal y tripwire de retirada | Estado |
+|---|---|---|---|---|---|
+| **W-01a** | `jsv` · Tools | `0.28.1` (2026-11-30) | Se delegan `minLength` y `maxLength` a JSV. | `tool_validation_test.exs` prueba directamente JSV stock y el error público de la tool en draft-07 y 2020-12 con un acento combinante y un emoji. El mínimo publicado 0.28.0 ya cumple ambas cotas. | Retirada en 3.1.0 |
+| **W-01b** | `jsv` · Tools | `0.28.1` (2026-11-30) | Override de `uniqueItems` con equivalencia numérica en `lib/exagent/tool/validation_vocabulary.ex`. | En ambos drafts stock acepta `[1, 1.0]`, `[{"n":1}, {"n":1.0}]`, listas anidadas equivalentes y `[0, -0.0]`. Retirar `number_key/1` cuando JSV rechace los duplicados y conserve los enteros grandes distintos de la regresión. | Retenida |
+| **W-02** | Elixir `#14576` · Toolchain | Elixir `1.20` / OTP `29` | 18 filtros `MapSet` en `.dialyzer_ignore.exs` + 1 en `dashboard/.dialyzer_ignore.exs` | Automático: `bin/check-dialyzer` falla si un filtro queda sin uso al subir Elixir/OTP. | Vigilada |
+| **W-03** | OTP 28 · Toolchain | Elixir `1.18.4` / OTP `28` | 6 filtros exclusivos de `System.otp_release() == "28"` en `.dialyzer_ignore.exs` | Borrar el bloque `if` entero en cuanto `1.18`/OTP `28` salga de la matriz soportada. | Abierta |
+| **W-04** | Propio · Toolchain | `3.1.0` | 9 filtros de ramas defensivas (`eval/scenario.ex`, `eval/simulator.ex`, `run/model_request.ex`, etc.) en `.dialyzer_ignore.exs` | Decidir una vez por filtro: eliminar rama inalcanzable o documentar como defensa deliberada. *(Los 3 `unknown_function` de `pubsub.ex` son diseño de dep opcional, no workaround.)* | Abierta |
+| **W-05** | `req_llm` · Modelos | `1.31.0` | `Retry-After` ausente en errores HTTP buffered (`run/buffered_request.ex:217`); backoff de reserva en `Fallback` | Cuando `handle_generation_response/2` conserve cabeceras HTTP, comparar 429/503 buffered vs stream en loopback y retirar la salvedad buffered. | Abierta |
+| **W-06** | `req_llm` + OTel `0.6` · Obs | `1.31.0` / `0.6.0` | `Observability.ReqLLM.Metrics` (adaptador de aridades y dimensiones acotadas) | Cuando el detector stock acepte el API OTel publicado, verificar `req_llm_metrics_test.exs` (con/sin SDK, cardinalidad, desconocidos) y retirar emisión duplicada con migración de candidata. | Abierta |
+| **W-07** | `req_llm` · Obs | `1.31.0` | `Observability.ReqLLM.Maintenance` (pruning TTL de tabla ETS de spans abandonados; **no promover a estable**) | Cuando stock limpie spans por vivacidad del proceso, verificar `req_llm_maintenance_test.exs` matando owner con otra petición activa y retirar el child opcional. | Abierta |
+| **W-08** | `req_llm` · Modelos | `1.31.0` | Cierre ordenado del `StreamServer` en `lib/exagent/models/req_llm_stream.ex:280` | Cuando matar/detener un stream stock no emita crash reports OTP, validar cancelación en streaming y simplificar el cierre. | Abierta |
+| **W-09** | `req_llm` · Modelos | `1.31.0` | `lib/exagent/models/req_llm/citations.ex` (citas Anthropic descartadas y rangos Responses aplanados) | Cuando stock preserve citas por bloque y procedencia sin aplanar, verificar fixtures buffered/stream y simplificar el extractor. | Abierta |
+| **W-10** | `req_llm` · Modelos | `1.31.0` | Reconstrucción de fases en `lib/exagent/models/req_llm/responses_phase.ex` y procedencia de uso en `models/req_llm.ex:2319–2400` | Cuando stock preserve límites/fases e indique procedencia real de contadores ausentes (sin rellenar con 0), comparar paridad buffered/SSE antes de retirar. | Abierta |
+| **W-11** | `req_llm` · Modelos | `1.31.0` (2026-11-30) | El adaptador rechaza defaults que eludirían la lista permitida y el binding de rutas C7. | En `req_llm/provider/options/namespace.ex:14`, `normalize/4` llama a `Defaults.merge/4`. En `options/defaults.ex:10–11,33–35` se leen `Application.get_env(:req_llm, model.provider, [])` y `model.extra`, y se combinan sus `provider_options` con los explícitos. Retirar cuando desaparezca esa herencia y pasen las pruebas de admisión y binding de `req_llm_provider_defaults_test.exs`. | Retenida |
+| **W-12** | `req_llm` · Modelos | `1.31.0` | Gemini: firma placeholder y borrado de `additionalProperties` (`models/req_llm/history_codec.ex:284,504`) | Cuando stock reenvíe IDs de llamada y conserve `additionalProperties` en Gemini, verificar loopback y live antes de retirar la salvedad. | Abierta |
+| **W-13** | `req_llm` · Modelos | `1.31.0` | Bedrock Converse limitado a `:text_v1` (colapsa claves y llamadas paralelas duplicadas); `:vllm` rechaza `:response_format` | Cuando stock conserve claves/llamadas distintas en Converse o admita `response_format` en `:vllm`, pasar loopback + P1/P2/P3 live antes de habilitar. | Abierta |
+| **W-14** | `opentelemetry_exporter` · Obs | `1.11.0` | `max_exporter_restarts`, recetas aisladas y `examples/otlp_transport/*` (retención de perfiles `httpc`/sockets) | Tras cambios de lifecycle upstream, repetir POST bloqueado + deadline + muerte del owner y medir perfiles/sockets/átomos; simplificar recetas si cierra limpio. | Abierta |
+| **W-15** | `jsv`/`finch` · Deps | `mix.exs` | Suelos defensivos directos en `mix.exs`: `idna ~> 8.0` (opcional), `mint ~> 1.11`, `hpax ~> 1.1` | Retirar cada suelo cuando el paquete intermedio (`jsv` o `finch`) declare ya ese mínimo seguro en Hex. | Vigilada |
+| **W-16** | `toml`, `websockex`, `gproc`, `jido_*` · Avisos/compat | `0.7.0` / `0.5.1` / `1.2.0` | Solo vigilancia (sin parches ni overrides en código; `grpcbox 0.18.0` fija `gproc ~> 1.2.0`; `jido_action 2.4.0` fija `zoi ~> 0.18.11`) | Adoptar release compatible en Hex cuando salga, pasar consumidores del TAR y borrar la nota resuelta. | Vigilada |
+
+Los contratos propios de ExAgent (puerta R1.2 de sobre de argumentos,
+validación local JSV/Ecto, límites de retención posdecodificación y
+reconciliación explícita de efectos inciertos) **no son workarounds**: sobreviven
+a cualquier actualización de dependencias y solo pueden cambiar mediante
+[design.md §2.2](../architecture/design.md#22-qué-justifica-un-cambio-de-contrato).

@@ -1,9 +1,9 @@
 defmodule ExAgent.Tool.ValidationVocabulary do
   @moduledoc false
 
-  # JSV 0.25 still counts graphemes and distinguishes integer/float map keys.
-  # Override only these three keywords through its vocabulary extension point.
-  # Retire this adapter when upstream passes the corresponding Tool regressions.
+  # JSV 0.28.1 treats 1 and 1.0 as distinct array items, including inside
+  # objects. Delegate everything except uniqueItems until stock JSV passes
+  # the numeric equality cases in ToolValidationTest.
   alias JSV.Vocabulary.V202012.Validation, as: Upstream
   use JSV.Vocabulary, priority: 300
 
@@ -19,18 +19,6 @@ defmodule ExAgent.Tool.ValidationVocabulary do
     JSV.Validator.reduce(validators, data, context, &validate_keyword/3)
   end
 
-  defp validate_keyword({keyword, bound}, data, context)
-       when keyword in [:minLength, :maxLength] and is_binary(data) do
-    length = codepoint_length(data, 0)
-    valid = if keyword == :minLength, do: length >= bound, else: length <= bound
-
-    if valid do
-      {:ok, data, context}
-    else
-      {:error, JSV.Validator.with_error(context, keyword, data, [])}
-    end
-  end
-
   defp validate_keyword({:uniqueItems, true}, data, context) when is_list(data) do
     keys = Enum.map(data, &number_key/1)
 
@@ -42,9 +30,6 @@ defmodule ExAgent.Tool.ValidationVocabulary do
   end
 
   defp validate_keyword(keyword, data, context), do: Upstream.validate(data, [keyword], context)
-
-  defp codepoint_length(<<_::utf8, rest::binary>>, n), do: codepoint_length(rest, n + 1)
-  defp codepoint_length(<<>>, n), do: n
 
   defp number_key(value) when is_float(value) do
     integer = trunc(value)
@@ -60,6 +45,4 @@ defmodule ExAgent.Tool.ValidationVocabulary do
 
   @impl true
   def format_error(:uniqueItems, _, _), do: "Array items must be unique JSON values"
-  def format_error(:minLength, _, _), do: "String has fewer Unicode codepoints than minLength"
-  def format_error(:maxLength, _, _), do: "String has more Unicode codepoints than maxLength"
 end

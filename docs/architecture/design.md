@@ -900,7 +900,7 @@ piezas opt-in: recorte de resultados, aviso de repetición, catálogo diferido, 
 - RepeatGuard añade su nota solo a la proyección, en la misma posición en cada petición. Motivo: la caché de prompts y el reasoning firmado dependen de ese prefijo.
 - Search deriva las tools cargadas del historial, sin estado propio, y en orden estable. Ocultar una tool no es una frontera de seguridad.
 - OutputLimit corta en límites UTF-8. El hint aparece entero o no aparece. La reserva de retención (`max_payload_bytes`) se aplica antes de los hooks.
-- `ValidationVocabulary` cuenta la longitud en codepoints y aplica `uniqueItems` con igualdad numérica. Retirar solo cuando JSV upstream pase las mismas regresiones.
+- JSV cuenta la longitud en codepoints en draft-07 y 2020-12. `ValidationVocabulary` aplica la igualdad numérica de `uniqueItems` hasta que JSV pase las regresiones con enteros, floats y valores anidados.
 
 **Decisiones vigentes.**
 - JSV como validador privado: sus structs y errores no son contrato. Un validador propio dejaría semánticas incompletas.
@@ -4364,6 +4364,10 @@ Reabrir uno exige una entrada en el registro de decisiones.
   la aplicación.
 - **Sin RAG, embeddings ni vectores en el núcleo.** La recuperación externa es
   una tool o una capability ([receta](../guides/recipes/external-retrieval.md)).
+  *(Nota 2026-11-30: `ExAgent.Embeddings` entró como módulo candidato en 3.0
+  para compartir reserva de cuota/gasto; queda congelado en `3.1.x` y marcado
+  para extracción a paquete compañero en `3.2` según
+  [maintenance.md](../development/maintenance.md).)*
 - **Sin plataforma ni UI propia de evaluaciones** y sin acoplarse a un vendor:
   `Eval` produce datos y OTel/JSON los exporta.
 - **Sin persistir credenciales, pids, refs ni funciones capturadas** en Store o
@@ -4377,6 +4381,14 @@ Reabrir uno exige una entrada en el registro de decisiones.
   [Roadmap](../development/roadmap.md)
 
 ## 12. Registro de decisiones
+
+### 2026-11-30 — Longitudes Unicode en JSV
+
+El mínimo JSV 0.28.0 ya aplica `minLength` y `maxLength` por codepoints.
+El núcleo delega ambas cotas a JSV y conserva el ajuste de `uniqueItems`.
+El mapa público mantiene `path`, `keyword` y `message`. El diagnóstico de JSV
+incluye el límite y la longitud observada. El consumidor que clasifique errores
+debe usar `keyword`. La regresión con JSV stock cubre ambos dialectos.
 
 ### 2026-11-30 — Admisión de regeneraciones y validación del optimizador (3.1.0)
 

@@ -8,6 +8,18 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 Target: **3.1.0** (additive minor release in development on branch `3.1.0`; `main` stays on the published `3.0.0` baseline for `3.0.x` hotfixes).
 
+### Maintenance
+
+- Updated the core locks for JSV (0.28.1), OpenTelemetry API (1.5.1) and
+  Igniter (0.9.0), and the Dashboard locks for JSV (0.28.1), lazy_html
+  (0.1.16) and llm_db (2026.11.6). Existing dependency requirements still apply.
+- Retired the local Unicode length workaround. Stock JSV counts codepoints in
+  both supported drafts. Its diagnostic includes the bound and actual length.
+  Use the public `keyword` field to identify `minLength` and `maxLength` errors.
+- Added a weekly and manually triggered maintenance workflow for Hex audits,
+  dependency update reports and the offline ReqLLM main canary.
+  [Maintenance guide](development/maintenance.md) · [Workaround ledger](development/dependencies.md#ledger-de-retirada-de-workarounds)
+
 ### Added
 
 - **Provider-constrained function tools (candidate).** Opt in with

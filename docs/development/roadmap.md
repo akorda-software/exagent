@@ -20,6 +20,11 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
   solo-HexDocs. Todo el trabajo nuevo hacia `3.1.0` entra en la rama `3.1.0`
   bajo política aditiva/SemVer (sin rupturas en APIs estables).
 
+- **Mantenimiento de dependencias (2026-11-30).** El núcleo delega las cotas de
+  longitud a JSV. Las pruebas directas con JSV 0.28.1 y la inspección de ReqLLM
+  1.31.0 justifican conservar W-01b y W-11. El workflow semanal audita los locks
+  y prueba ReqLLM main sin llamadas a modelos. [Ledger y regresiones](dependencies.md#ledger-de-retirada-de-workarounds)
+
 - **F14 — Decodificación restringida para tools de función (2026-11-30, implementado en `3.1.0`, candidato).**
   `strict_tools: true` comprueba el perfil y la proyección de todas las tools
   de función. El wire de Responses usa `strict: true` para cada una. Frame 3
