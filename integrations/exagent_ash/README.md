@@ -1,7 +1,7 @@
 # ExAgentAsh
 
 ExAgentAsh lets an ExAgent run call public Ash actions with the host's actor
-and tenant. It targets Ash 3.38.1+ and ExAgent 3.0 as a candidate integration.
+and tenant. It targets Ash 3.39.1+ and ExAgent 3.0 as a candidate integration.
 
 ## Install in an Ash application
 

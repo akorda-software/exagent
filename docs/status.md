@@ -74,7 +74,7 @@ stable 3.0 APIs and `ExAgent.Store` format level `1`. See the
 
 | Version | Date | Kind |
 |---|---|---|
-| [3.1.0](https://hex.pm/packages/exagent/3.1.0) | 2026-11-30 | Additive minor release: strict/lenient/compact output, overrides, subagents, Optimize, strict_tools |
+| [3.1.0](https://hex.pm/packages/exagent/3.1.0) | 2026-12-04 | Additive minor release: strict/lenient/compact output, overrides, subagents, Optimize, strict_tools |
 | [3.0.0](https://hex.pm/packages/exagent/3.0.0) | 2026-11-28 | Major release with durable OTP execution and API stability tiers |
 | [2.3.0](https://hex.pm/packages/exagent/2.3.0) | 2026-11-17 | Features: memory, jobs, reviewers, tool controls, evals |
 | [2.2.4](https://hex.pm/packages/exagent/2.2.4) | 2026-11-16 | Dependency security and catalogue updates |

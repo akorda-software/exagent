@@ -57,10 +57,10 @@ migration required.
 
 ## Dependencies and maintenance
 
-- Updated locked dependencies across the checkout (`jsv 0.28.1`,
-  `opentelemetry_api 1.5.1`, `igniter 0.9.0`, plus Dashboard lock alignment with
-  `llm_db 2026.11.6` and `lazy_html 0.1.16`) while keeping published minimum
-  requirements unchanged.
+- Updated locked dependencies across the checkout, including JSV 0.28.3,
+  Ecto and Ecto SQL 3.15.0, ex_aws_auth 1.7.0 and tls_certificate_check 1.37.0.
+  The Ash candidate requires Ash 3.39.1 for upstream authorization fixes.
+  The core keeps its existing dependency ranges.
 - Retired the local Unicode `minLength`/`maxLength` length override now handled
   natively by stock JSV in both supported JSON Schema drafts.
 - Added a weekly automated maintenance workflow for `mix hex.audit`, outdated
@@ -75,9 +75,9 @@ migration required.
   projects, 53/53 executable documentation examples, strict ExDoc/link checks,
   and deterministic Hex TAR checks). Private PostgreSQL 17.4 passed **439 core
   tests + 4 properties** and **4 Dashboard tests**. The offline canary passed
-  against upstream `ReqLLM main` (4,668 cases). Elixir 1.18.4 / OTP 28 compiled
-  cleanly with `--warnings-as-errors`; full 1.18.4 / OTP 28 runtime matrix and
-  unbundled TAR consumer verification run via `ci.yml` on the release commit.
+  against upstream `ReqLLM main` (4,668 cases). After the dependency update,
+  Elixir 1.18.4 / OTP 28 passed **92 focused tests**, and the Phoenix
+  `gen-live` profile passed **62 checks** against its updated lock.
 - **Live provider qualification (2026-11-29 / 2026-11-30):**
   - `mix exagent.qualify --suite structured_output`: `openai:gpt-6-luna` passed
     **56/56** cells (18/18 strict), `anthropic:claude-haiku-5-5` passed

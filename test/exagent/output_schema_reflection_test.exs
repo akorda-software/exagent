@@ -616,7 +616,7 @@ defmodule ExAgent.OutputSchemaReflectionTest do
     def changeset(s, a) do
       s
       |> cast(a, [:graphemes, :bytes])
-      |> validate_length(:graphemes, is: 1)
+      |> validate_length(:graphemes, is: 1, count: :graphemes)
       |> validate_length(:bytes, is: 2, count: :bytes)
     end
   end

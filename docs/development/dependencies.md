@@ -17,9 +17,9 @@ paquetes Hex, sin dependencias Git o de path ni overrides.
 | finch | `~> 0.24` | 0.25.0 | runtime | Cierra la conexión HTTP/1 tras un error antes de devolverla al pool. |
 | mint / hpax | `~> 1.11` / `~> 1.1` | 1.11.0 / 1.1.0 | runtime | Tratamiento del receive timeout; se adoptan junto con Finch. El lock de una biblioteca no protege a sus consumidores. |
 | jason | `~> 1.4` | 1.4.5 | runtime | — |
-| jsv | `~> 0.28.0` | 0.28.1 | runtime | Incluye la corrección GHSA-cvmg-hgv6-jqcp, admite IDNA 8 y ya cuenta la longitud en codepoints. |
+| jsv | `~> 0.28.0` | 0.28.3 | runtime | Incluye la corrección GHSA-cvmg-hgv6-jqcp, admite IDNA 8 y ya cuenta la longitud en codepoints. |
 | idna | `~> 8.0`, opcional | 8.0.0 | transitiva vía JSV | CVE-2026-117678. JSV acepta versiones anteriores; el requisito opcional fija la resolución del consumidor cuando IDNA está en el grafo. |
-| ecto | `~> 3.14 and >= 3.14.3`, opcional | 3.14.3 | host | Reflexión, changesets y serialización de schemas de salida. Excluye las versiones afectadas por GHSA-cxjx-vmm2-qr8r. |
+| ecto | `~> 3.14 and >= 3.14.3`, opcional | 3.15.0 | host | Reflexión, changesets y serialización de schemas de salida. Excluye las versiones afectadas por GHSA-cxjx-vmm2-qr8r. |
 | nx | `~> 0.5 or ~> 1.0`, opcional | 1.1.0 | host | Nx 0.5 incorpora los destinos explícitos `{:local, name}` y `{:distributed, name}` de `Nx.Serving.batched_run/2`. |
 | telemetry | `~> 1.0` | 1.4.3 | runtime | — |
 | plug | `~> 1.18`, opcional | 1.20.4 | host | Servidor MCP como Plug (Streamable HTTP); sólo compila si la aplicación trae Plug. |
@@ -31,14 +31,14 @@ paquetes Hex, sin dependencias Git o de path ni overrides.
 | opentelemetry_exporter | `~> 1.11.0` | 1.11.0 | test | OTLP nativo local; 1.11 corrige booleanos de spans/resources. |
 | oban | `~> 2.24`, opcional | 2.24.2 | host | Cola PostgreSQL para `Jobs.Durable`. |
 | igniter | `~> 0.8`, opcional, `runtime: false` | 0.9.0 | generadores | Instalador y generadores de chat, agentes y aprobaciones. |
-| ecto_sql / postgrex | `~> 3.12` opcional / `~> 0.23.0` | 3.14.0 / 0.23.0 | host / test | Oban depende de Ecto SQL. El host aporta el Repo y su driver. |
+| ecto_sql / postgrex | `~> 3.12` opcional / `~> 0.23.0` | 3.15.0 / 0.23.0 | host / test | Oban depende de Ecto SQL. El host aporta el Repo y su driver. |
 | stream_data | `~> 1.4` | 1.4.0 | test | Generación y reducción de secuencias de comandos para las propiedades de C7. |
 | ex_doc | `~> 0.40.4` | 0.40.5 | dev | Tooling de documentación. |
 
 Transitivas relevantes: llm_db 2026.11.6 (catálogo empaquetado, exigido por
 ReqLLM 1.31), zoi 0.19.0, nimble_options 1.2.0, splode 0.3.3, toml 0.7.0,
 websockex 0.5.1, gproc 1.2.0 (vía grpcbox 0.18.0, sólo con el exporter de test),
-tls_certificate_check 1.36.0 y complex 1.0.1 (vía Nx).
+tls_certificate_check 1.37.0 y complex 1.0.1 (vía Nx).
 
 Con las dependencias de test ya compiladas, ejecuta desde la raíz
 `elixir test/support/without_ecto.exs`. En una VM nueva, la sonda compila
@@ -61,7 +61,9 @@ en consumidores del TAR.
 
 Aplicaciones del repositorio con su propio grafo:
 
-- Dashboard fija JSV 0.28.1, llm_db 2026.11.6 y lazy_html 0.1.16 en pruebas.
+- Dashboard fija JSV 0.28.3, llm_db 2026.11.6 y lazy_html 0.1.16 en pruebas.
+- Ash requiere 3.39.1 por las correcciones de autorización. Su lock resuelve
+  yaml_elixir 2.13.0.
 - `examples/approval_demo/start.exs` pide `phoenix_live_view ~> 1.2.14`, que
   incluye la corrección de autorización
   [GHSA-v4p7-3pm2-wq6c](https://github.com/phoenixframework/phoenix_live_view/security/advisories/GHSA-v4p7-3pm2-wq6c).

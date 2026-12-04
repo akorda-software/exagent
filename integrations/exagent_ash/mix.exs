@@ -30,7 +30,7 @@ defmodule ExAgentAsh.MixProject do
       ],
       deps: [
         exagent(),
-        {:ash, "~> 3.38 and >= 3.38.1"},
+        {:ash, "~> 3.39 and >= 3.39.1"},
         {:igniter, "~> 0.8", optional: true, runtime: false},
         {:jason, "~> 1.4"},
         {:simple_sat, "~> 0.1", only: :test},

@@ -1,8 +1,8 @@
 # Roadmap de ExAgent
 
-Tablero vivo de ExAgent tras la publicación de `3.0.0`, en preparación del
-ciclo aditivo **`3.1.0`** (rama `3.1.0`; `main` permanece en `3.0.0` / tag
-`v3.0.0` para hotfixes `3.0.x`). Cada unidad es un objetivo funcional con un
+Tablero de ExAgent para el ciclo aditivo **`3.1.0`** sobre `3.0.0`. La rama
+`3.1.0` reúne los cambios integrados en `main` para la publicación.
+Cada unidad es un objetivo funcional con un
 criterio de cierre comprobable, y se ejecuta según
 [el flujo de trabajo](execution-flow.md). Al cerrar una unidad, actualiza su
 estado y su evidencia aquí, la sección afectada del
@@ -15,13 +15,24 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
 
 ## Estado
 
-- **Ciclo actual (`3.1.0`, rama `3.1.0`, preparación de release lista el 2026-11-30).**
-  `main` permanece en `v3.0.0` (`f1b8ba8f`) hasta integrar `3.1.0` y publicar.
-  La rama `3.1.0` incluye F6–F14, gobernanza de mantenimiento (`maintenance.md`
-  y cron semanal), actualización de dependencias, retirada de `W-01a` y metadatos
-  de release (`@version "3.1.0"`, `kino_exagent 0.2.0` / `exagent_dashboard 0.1.0`
-  en `~> 3.1`, `.github/release-notes-v3.1.0.md`). Verificado `bin/release-check
-  v3.1.0 --prepare`. Tras `3.1.0`, la evolución sigue [maintenance.md](maintenance.md).
+- **Publicación de `3.1.0` (2026-12-04).** Incluye F6–F14, el workflow semanal
+  de mantenimiento y la retirada de `W-01a`. Los paquetes compañeros conservan
+  su ciclo de publicación independiente.
+  [Release](https://github.com/akorda-software/exagent/releases/tag/v3.1.0) ·
+  [Hex](https://hex.pm/packages/exagent/3.1.0) · [HexDocs](https://hexdocs.pm/exagent/3.1.0/).
+
+- **Revisión de dependencias para `3.1.0` (2026-12-04).** Los cinco locks pasan
+  `mix hex.audit`. Se adoptan JSV 0.28.3 y Ecto/Ecto SQL 3.15.0 en los grafos
+  correspondientes. La integración candidata Ash requiere 3.39.1 por las
+  correcciones upstream y su lock resuelve yaml_elixir 2.13.0. ReqLLM stock
+  1.31.0 y llm_db 2026.11.6 siguen siendo las últimas versiones disponibles.
+  Elixir 1.18.4/OTP 28 pasa 92 pruebas focales. PostgreSQL 17.4 privado pasa
+  439 pruebas y 4 propiedades del núcleo, más 4 pruebas de Dashboard.
+  La suite offline en nueve particiones pasa 4.653 pruebas y 15 propiedades.
+  Dialyzer pasa en los cuatro proyectos y el TAR coincide con el de la suite.
+  El perfil `gen-live` pasa sus 62 comprobaciones con el lock de Phoenix
+  actualizado.
+  [Dependencias](dependencies.md) · [Cambios de validación](../changelog.md#maintenance).
 
 - **Mantenimiento de dependencias (2026-11-30).** El núcleo delega las cotas de
   longitud a JSV. Las pruebas directas con JSV 0.28.1 y la inspección de ReqLLM

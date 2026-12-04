@@ -901,6 +901,10 @@ piezas opt-in: recorte de resultados, aviso de repetición, catálogo diferido, 
 - Search deriva las tools cargadas del historial, sin estado propio, y en orden estable. Ocultar una tool no es una frontera de seguridad.
 - OutputLimit corta en límites UTF-8. El hint aparece entero o no aparece. La reserva de retención (`max_payload_bytes`) se aplica antes de los hooks.
 - JSV cuenta la longitud en codepoints en draft-07 y 2020-12. `ValidationVocabulary` aplica la igualdad numérica de `uniqueItems` hasta que JSV pase las regresiones con enteros, floats y valores anidados.
+- JSV aplica las expresiones regulares del esquema. Desde JSV 0.28.2,
+  `\d`, `\w` y `\b` en patrones siguen la semántica ASCII de ECMA-262 en OTP 28+.
+  Ecto 3.15 cuenta codepoints en `validate_length/3` salvo que el changeset
+  indique otro recuento.
 
 **Decisiones vigentes.**
 - JSV como validador privado: sus structs y errores no son contrato. Un validador propio dejaría semánticas incompletas.
@@ -4381,6 +4385,15 @@ Reabrir uno exige una entrada en el registro de decisiones.
   [Roadmap](../development/roadmap.md)
 
 ## 12. Registro de decisiones
+
+### 2026-12-04 — Dependencias de la publicación 3.1.0
+
+Se actualizan los locks con JSV 0.28.3 y Ecto/Ecto SQL 3.15.0 donde
+corresponden. ExAgent conserva los rangos del manifiesto. Los cambios de
+semántica de expresiones regulares y longitud de los validadores upstream
+figuran en el changelog. La integración candidata eleva su mínimo a Ash
+3.39.1 por las correcciones de autorización y actualiza yaml_elixir a
+2.13.0 en su lock.
 
 ### 2026-11-30 — Longitudes Unicode en JSV
 

@@ -15,3 +15,5 @@
 - Install with `mix igniter.install exagent_ash`. In an AshPostgres host, the
   installer generates the ExAgent Store migration through `exagent.upgrade`.
   The TAR consumer check covers C7 across a VM restart and Ash policy denial.
+- Require Ash 3.39.1 or later in the 3.x series for the upstream authorization
+  fixes. Hosts that pin Ash need to update that dependency before installation.

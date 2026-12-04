@@ -6,7 +6,7 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
-## [3.1.0] - 2026-11-30
+## [3.1.0] - 2026-12-04
 
 ExAgent 3.1.0 is a strictly additive minor release over 3.0.0: all stable 3.0
 APIs and `ExAgent.Store` format level `1` remain unchanged. It adds candidate
@@ -223,9 +223,17 @@ See [Upgrade from 3.0 to 3.1](guides/migration.md#upgrade-from-30-to-31).
 
 ### Maintenance
 
-- Updated the core locks for JSV (0.28.1), OpenTelemetry API (1.5.1) and
-  Igniter (0.9.0), and the Dashboard locks for JSV (0.28.1), lazy_html
-  (0.1.16) and llm_db (2026.11.6). Existing dependency requirements still apply.
+- Updated the checkout locks to JSV 0.28.3 and, where used, Ecto and Ecto SQL
+  3.15.0, Igniter 0.9.0, OpenTelemetry API 1.5.1, llm_db 2026.11.6,
+  lazy_html 0.1.16, ex_aws_auth 1.7.0 and tls_certificate_check 1.37.0.
+  The ExAgent dependency requirements are unchanged.
+- When resolving JSV 0.28.2 or newer on OTP 28+, review JSON Schema patterns
+  that relied on `\d`, `\w` or `\b` matching Unicode. Use explicit Unicode
+  properties when needed. Ecto 3.15 counts codepoints by default in
+  `validate_length/3`. Pass `count: :graphemes` to retain the earlier behavior.
+- The candidate Ash integration requires Ash 3.39.1 or later in the 3.x
+  series for upstream authorization fixes. Its checkout locks yaml_elixir
+  at 2.13.0 for the upstream YAML fix.
 - Retired the local Unicode length workaround. Stock JSV counts codepoints in
   both supported drafts. Its diagnostic includes the bound and actual length;
   match on the public `keyword` string (`"minLength"` / `"maxLength"`), and

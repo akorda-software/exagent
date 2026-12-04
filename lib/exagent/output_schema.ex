@@ -80,9 +80,10 @@ defmodule ExAgent.OutputSchema do
   `minItems`/`maxItems`, while string lengths use `minLength`/`maxLength`, including
   exact (`:is`) bounds. Length bounds intersect across options and validation calls;
   contradictory bounds remain unsatisfiable, as in the changeset. JSON string
-  lengths count Unicode codepoints. Ecto's default grapheme counting and optional
-  byte counting can differ; use `count: :codepoints` when exact alignment is
-  required. The real changeset remains authoritative for those count modes.
+  lengths count Unicode codepoints. Ecto 3.15 uses the same default, while Ecto
+  3.14 defaults to graphemes. Use `count: :codepoints` for alignment across
+  both versions. The changeset applies its configured grapheme or byte counts
+  when those modes are used.
   For a `:map` field, Ecto checks the number of keys when it validates the
   response. The generated schema omits those bounds, so the model may need a retry.
 

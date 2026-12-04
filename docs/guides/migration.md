@@ -111,7 +111,7 @@ until the next confirmed turn or subject erasure.
 
 ### Offer Ash actions with durable approval
 
-Install the candidate `exagent_ash` 0.1.0 in an Ash 3.38.1+ app.
+Install the candidate `exagent_ash` 0.1.0 in an Ash 3.39.1+ app.
 In an AshPostgres host, `mix igniter.install exagent_ash` generates
 the ExAgent Store migration. Apply it with `mix ecto.migrate`
 and configure `ExAgent.Store.Postgres` for C7.
