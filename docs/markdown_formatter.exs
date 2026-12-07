@@ -90,7 +90,7 @@ defmodule ExAgent.Docs.Markdown do
 
     Stable APIs follow the published compatibility contract. Candidate APIs and options can change in minor releases. Check the member and option tier as well as the module tier.
 
-    This single-fetch bundle includes the coding-agent manual, usage rules, all 11 skills, both detailed contract sheets, and the support/limits contract sections. It does not inline per-function module documentation or full human tutorials — use [llms.txt](llms.txt) to locate and fetch individual `<Module>.md` or guide `.md` pages.
+    This single-fetch bundle includes the coding-agent manual, usage rules, all #{length(skills)} skills, both detailed contract sheets, and the support/limits contract sections. It does not inline per-function module documentation or full human tutorials — use [llms.txt](llms.txt) to locate and fetch individual `<Module>.md` or guide `.md` pages.
 
     ## Contents
     """

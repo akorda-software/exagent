@@ -1,8 +1,8 @@
 defmodule ExAgent.MCP.StreamableHTTP do
   @moduledoc false
-  alias ExAgent.Continuation.Record
+  alias ExAgent.{Continuation.Record, HTTP.Direct}
   alias ExAgent.MCP.{Authorization, Modern, Protocol, Routing, Trace}
-  alias __MODULE__.{Direct, Message, SSE}
+  alias __MODULE__.{Message, SSE}
   import ExAgent.CallTimeout, only: [is_finite_timeout: 1]
 
   @approval_capacity_code Modern.approval_capacity_code()

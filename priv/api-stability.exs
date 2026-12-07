@@ -1185,7 +1185,21 @@
          {:function, :notification_key, 1, [stability: :stable, arities: [1]]},
          {:function, :notify_server, 2, [stability: :stable, arities: [2]]},
          {:function, :start, 4, [stability: :stable, arities: [3, 4]]},
-         {:function, :start_link, 1, [stability: :stable, arities: [0, 1]]},
+         {:function, :start_link, 1,
+          [
+            stability: :stable,
+            arities: [0, 1],
+            validated_options: [
+              {:max_finished, :optional, {:default, 256}, :stable},
+              {:max_queued, :optional, {:default, 0}, :stable},
+              {:max_result_bytes, :optional, {:default, 65536}, :stable},
+              {:max_running, :optional, {:default, 8}, :stable},
+              {:name, :optional, :no_validator_default, :stable},
+              {:namespace, :optional, :no_validator_default, :stable},
+              {:store_label, :optional, :no_validator_default, :stable},
+              {:timeout, :optional, {:default, 900000}, :stable}
+            ]
+          ]},
          {:function, :status, 2, [stability: :stable, arities: [2]]},
          {:function, :tools, 2, [stability: :stable, arities: [1, 2]]},
          {:function, :wait, 3, [stability: :stable, arities: [3]]},
@@ -1710,6 +1724,7 @@
        fields: [
          {:accounting_quality, :unknown, :optional, :stable},
          {:file_references, [], :optional, :candidate},
+         {:forced_tool_choice, false, :optional, :candidate},
          {:reasoning_binding, :none, :optional, :candidate},
          {:strict_output_modes, [], :optional, :candidate},
          {:strict_tools, false, :optional, :candidate},
@@ -2698,6 +2713,12 @@
             optional: true,
             signatures: ["capabilities(term()) :: %{\n  optional(:snapshot_cas) => boolean(),\n  continuation: :atomic | :none,\n  durability: :ephemeral | :durable\n}"]
           ]},
+         {:callback, :cas_actor_checkpoint, 5,
+          [
+            stability: :candidate,
+            optional: true,
+            signatures: ["cas_actor_checkpoint(\n  term(),\n  binary(),\n  :absent | {pos_integer(), binary()},\n  binary(),\n  binary() | :claim\n) :: :ok | {:error, term()}"]
+          ]},
          {:callback, :delete_agent_snapshot, 2,
           [
             stability: :stable,
@@ -2721,6 +2742,12 @@
             stability: :stable,
             optional: false,
             signatures: ["list_agent_snapshots(config :: term()) :: {:ok, [agent_snapshot()]} | {:error, term()}"]
+          ]},
+         {:callback, :load_actor_checkpoint, 2,
+          [
+            stability: :candidate,
+            optional: true,
+            signatures: ["load_actor_checkpoint(term(), binary()) ::\n  {:ok, pos_integer(), binary(), binary()} | :not_found | {:error, term()}"]
           ]},
          {:callback, :load_agent_snapshot, 2,
           [
@@ -2828,21 +2855,40 @@
     {ExAgent.Telemetry,
      [
        api: [{:function, :metrics, 0, [stability: :stable, arities: [0]]}],
-       candidate_variants: [:genai_attempt_metadata, :tool_program_step_metadata],
+       candidate_variants: [:genai_attempt_metadata, :standalone_metadata,
+        :tool_program_step_metadata],
        events: [
+         {[:exagent, :actor, :checkpoint], :candidate},
+         {[:exagent, :actor, :directive_failed], :candidate},
+         {[:exagent, :actor, :job_start], :candidate},
+         {[:exagent, :actor, :job_stop], :candidate},
+         {[:exagent, :actor, :process_exit], :candidate},
+         {[:exagent, :actor, :signal], :candidate},
+         {[:exagent, :actor, :stop], :candidate},
+         {[:exagent, :actor, :terminate], :candidate},
+         {[:exagent, :actor, :topology, :reconcile], :candidate},
          {[:exagent, :chat, :checkpoint_wait_expired], :candidate},
          {[:exagent, :compaction, :stop], :stable},
+         {[:exagent, :continuation, :recovery], :stable},
          {[:exagent, :conversations, :activation], :stable},
+         {[:exagent, :coordination, :bus, :delivery], :candidate},
+         {[:exagent, :coordination, :bus, :publish], :candidate},
+         {[:exagent, :coordination, :journal, :append], :candidate},
+         {[:exagent, :coordination, :router, :predicate_error], :candidate},
          {[:exagent, :embeddings, :request, :start], :candidate},
          {[:exagent, :embeddings, :request, :stop], :candidate},
          {[:exagent, :eval, :online, :delivery], :stable},
          {[:exagent, :eval, :online, :discard], :stable},
          {[:exagent, :eval, :online, :result], :stable},
          {[:exagent, :guardrail, :tripped], :stable},
+         {[:exagent, :job, :dequeue], :stable},
+         {[:exagent, :job, :enqueue], :stable},
+         {[:exagent, :job, :queue_depth], :stable},
          {[:exagent, :job, :start], :stable},
          {[:exagent, :job, :stop], :stable},
          {[:exagent, :judge, :verdict], :stable},
          {[:exagent, :mcp, :catalogue, :drift], :candidate},
+         {[:exagent, :mcp, :validation_error], :stable},
          {[:exagent, :media, :request, :start], :candidate},
          {[:exagent, :media, :request, :stop], :candidate},
          {[:exagent, :memory, :command], :stable},
@@ -2867,7 +2913,9 @@
          {[:exagent, :tool, :stop], :stable},
          {[:exagent, :usage_limits, :budget, :settlement], :candidate},
          {[:exagent, :usage_limits, :budget, :settlement, :unconfirmed], :candidate},
-         {[:exagent, :usage_limits, :budget, :threshold], :candidate}
+         {[:exagent, :usage_limits, :budget, :threshold], :candidate},
+         {[:exagent, :usage_limits, :wrap_up], :candidate},
+         {[:exagent, :webhook, :deliver], :candidate}
        ],
        errors: [
          {"accounting_unavailable", :stable},
@@ -2970,7 +3018,48 @@
     {ExAgent.Tool,
      [
        api: [
+         {:function, :chain, 3,
+          [
+            stability: :candidate,
+            arities: [2, 3],
+            validated_options: [
+              {:approve, :optional, :no_validator_default, :candidate},
+              {:attempts, :optional, :no_validator_default, :candidate},
+              {:deadline, :optional, :no_validator_default, :candidate},
+              {:deps, :optional, :no_validator_default, :candidate},
+              {:permissions, :optional, :no_validator_default, :candidate},
+              {:timeout, :optional, :no_validator_default, :candidate}
+            ]
+          ]},
          {:function, :definition, 1, [stability: :stable, arities: [1]]},
+         {:function, :execute, 3,
+          [
+            stability: :candidate,
+            arities: [2, 3],
+            validated_options: [
+              {:approve, :optional, :no_validator_default, :candidate},
+              {:attempts, :optional, :no_validator_default, :candidate},
+              {:deadline, :optional, :no_validator_default, :candidate},
+              {:deps, :optional, :no_validator_default, :candidate},
+              {:permissions, :optional, :no_validator_default, :candidate},
+              {:timeout, :optional, :no_validator_default, :candidate}
+            ]
+          ]},
+         {:function, :execute_many, 2,
+          [
+            stability: :candidate,
+            arities: [1, 2],
+            validated_options: [
+              {:approve, :optional, :no_validator_default, :candidate},
+              {:attempts, :optional, :no_validator_default, :candidate},
+              {:deadline, :optional, :no_validator_default, :candidate},
+              {:deps, :optional, :no_validator_default, :candidate},
+              {:failure_policy, :optional, {:default, :collect}, :candidate},
+              {:max_concurrency, :optional, {:default, 4}, :candidate},
+              {:permissions, :optional, :no_validator_default, :candidate},
+              {:timeout, :optional, :no_validator_default, :candidate}
+            ]
+          ]},
          {:function, :new, 1,
           [
             stability: :stable,

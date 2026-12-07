@@ -18,7 +18,7 @@ forbidden = [
 
 true = Enum.all?(forbidden, &(&1 not in apps))
 true = :req_llm in apps
-true = Version.match?(Application.spec(:req_llm, :vsn) |> to_string(), "~> 1.31.0")
+true = Version.match?(Application.spec(:req_llm, :vsn) |> to_string(), "~> 1.32.0")
 true = Version.match?(Application.spec(:ecto, :vsn) |> to_string(), "~> 3.14 and >= 3.14.3")
 true = Version.match?(Application.spec(:req, :vsn) |> to_string(), ">= 0.7.4")
 true = :opentelemetry_api in apps == (mode != "none")

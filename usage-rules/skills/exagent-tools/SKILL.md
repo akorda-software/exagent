@@ -2,8 +2,9 @@
 name: exagent-tools
 description: >
   Use this skill when defining ExAgent tools, host permissions, argument or
-  result schemas, tool retries, or typed output from static or runtime JSON
-  Schema or an Ecto changeset.
+  result schemas, tool retries, typed output from static or runtime JSON
+  Schema or an Ecto changeset, or running and composing function tools without
+  a model (execute, execute_many, chain).
 ---
 
 # Define tools and return typed output
@@ -32,6 +33,7 @@ ExAgent.Tool.new(
 | Infer the schema from annotated Elixir arguments | `Tools.tool_plain/2` or `Tools.deftool/3` |
 | Access trusted dependencies and effect identity | Use `RunContext` in the contextual callback |
 | Return a validated answer | Set `output:` to an object schema or supported Ecto module |
+| Execute or compose local function tools without a model | `Tool.execute/3` (candidate), `Tool.execute_many/2` (candidate), `Tool.chain/3` (candidate), `Coordination.ToolStep` (candidate) |
 
 ## Exact APIs
 
@@ -45,6 +47,16 @@ ExAgent.Tool.new(
 - `ExAgent.new/1` accepts `output_mode: :tool`, `:native` or `:prompted` for
   structured output. Default `:tool` uses an output tool such as `final_result`.
   Derive an Ecto output from an `embedded_schema` with `changeset/2`.
+- Model-free execution: `Tool.execute/3` (candidate) returns
+  `{:ok, %ExAgent.Tool.Receipt{}}` (candidate) using ordinary admission,
+  permissions, timeout (`:deps`, `:permissions`, `:approve`, `:deadline`,
+  `:timeout`, and `:attempts` for reads). `Tool.execute_many/2` (candidate)
+  runs up to 64 parallel non-exclusive entries (`max_concurrency: 4` 1..32,
+  `failure_policy: :collect | :fail_fast`); `Tool.chain/3` (candidate) runs up
+  to 32 ordered steps. Both return `{:ok | :error, report}` and run declared
+  `compensate: {undo_tool, args_fun}` once per confirmed success in reverse
+  confirmation order. Use `Coordination.ToolStep.new/4` (candidate) for a C7
+  durable workflow leaf. Standalone telemetry tags `standalone: true`.
 
 ## Candidate strict function tools
 

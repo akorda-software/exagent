@@ -126,16 +126,8 @@ if Code.ensure_loaded?(Oban) do
         "durable agent options"
       )
 
-      model = %ExAgent.Jobs.Durable.ToolModel{name: tool.name}
-      agent = ExAgent.new(model: model, tools: [tool])
-
-      {:ok, agent,
-       %{
-         definition: ref,
-         policy: policy,
-         model_ref: %{"id" => "exagent-tool-job", "version" => "1"},
-         model_codec: ExAgent.Jobs.Durable.ToolModel.codec()
-       }, opts}
+      {agent, descriptor} = ExAgent.Jobs.Durable.ToolModel.descriptor(tool, ref, policy, :job)
+      {:ok, agent, descriptor, opts}
     end
 
     @doc """

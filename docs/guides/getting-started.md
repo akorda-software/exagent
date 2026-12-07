@@ -1,16 +1,20 @@
 # Getting started
 
-This guide gets you from zero to a working ExAgent application in five minutes.
-You will run your first agent offline without API keys, carry a multi-turn
-conversation, handle success, pauses and failures cleanly, connect a real cloud
-or local model, and optionally scaffold a full Phoenix LiveView chat with
-durable human approvals.
+This tutorial takes you from zero to a working ExAgent application in five
+minutes — one small step at a time:
+
+1. [Install ExAgent](#install-exagent) (no database or API key required yet).
+2. [Run your first agent](#run-your-first-agent) offline with the built-in `"test"` model.
+3. [Give your agent a tool](#give-your-agent-a-tool) written as an ordinary Elixir function.
+4. [Return a typed Ecto struct](#return-a-typed-ecto-struct) validated by your changeset.
+5. [Keep a conversation](#keep-a-conversation) and [handle success, pauses and failures](#handle-success-and-failure).
+6. [Connect a real model](#connect-a-real-model) (Anthropic, OpenAI, Gemini, OpenRouter or local Ollama/vLLM).
+7. *(Optional)* [Generate a Phoenix chat](#generate-a-phoenix-chat) and [approvals inbox](#generate-an-approvals-inbox).
 
 > #### Want the big picture first? {: .tip}
 >
 > Read [Mental model and architecture](mental-model.md) for a quick map of
-> ExAgent's layers and a decision table showing which primitive to pick for
-> scripts, LiveViews, approvals and multi-agent workflows.
+> ExAgent's four layers and a decision table showing which primitive to pick.
 
 ## Install ExAgent
 
@@ -78,6 +82,109 @@ agent = ExAgent.new(model: "test", instructions: "Be concise.")
   duplicate or malformed option raises `ArgumentError` naming the key (never
   leaking a secret value) *before* any IO happens. When overriding defaults,
   merge with `Keyword.merge(defaults, overrides)`.
+
+## Give your agent a tool
+
+Real agents need to look up data or call your application's business logic.
+With `use ExAgent.Tools`, you write an ordinary Elixir function with type
+annotations — ExAgent derives its JSON Schema and validates the model's
+arguments automatically before running your code:
+
+```elixir
+defmodule MyApp.GreetingTools do
+  use ExAgent.Tools
+
+  @doc "Convert Celsius to Fahrenheit."
+  deftool to_fahrenheit(_ctx, celsius :: number()), effect: :read do
+    {:ok, %{fahrenheit: celsius * 9 / 5 + 32}}
+  end
+end
+
+# Script two turns offline: the model calls our tool, then replies with text.
+model = %ExAgent.Models.Test{
+  script: [
+    {:tool_calls,
+     [
+       %ExAgent.Message.Part.ToolCall{
+         tool_name: "to_fahrenheit",
+         tool_call_id: "call_1",
+         args: %{"celsius" => 20}
+       }
+     ]},
+    "20°C is 68.0°F."
+  ]
+}
+
+agent =
+  ExAgent.new(
+    model: model,
+    instructions: "Use to_fahrenheit for temperature conversions.",
+    tools: MyApp.GreetingTools.tools()
+  )
+
+{:ok, result} = ExAgent.run(agent, "What is 20°C in Fahrenheit?")
+result.output
+# => "20°C is 68.0°F."
+```
+
+When you switch `model:` to a real provider later, the exact same tool runs —
+and if the model passes invalid arguments (like a string instead of a number),
+ExAgent catches it locally and asks the model to try again without calling your
+function. See [Tools and structured output](tools-and-output.md) for `deftool`
+with `ctx.deps`, permissions and guardrails.
+
+## Return a typed Ecto struct
+
+Need structured data instead of free-form text? Pass any `Ecto.Schema`
+`embedded_schema` module as `output:` — ExAgent generates the JSON Schema from
+your fields, runs your `changeset/2`, retries invalid answers automatically,
+and hands you a real Elixir struct:
+
+```elixir
+defmodule MyApp.TicketTriage do
+  use Ecto.Schema
+
+  @primary_key false
+  embedded_schema do
+    field :category, :string
+    field :urgent, :boolean
+  end
+
+  def changeset(struct, attrs) do
+    struct
+    |> Ecto.Changeset.cast(attrs, [:category, :urgent])
+    |> Ecto.Changeset.validate_required([:category, :urgent])
+    |> Ecto.Changeset.validate_inclusion(:category, ["billing", "bug", "question"])
+  end
+end
+
+model = %ExAgent.Models.Test{
+  script: [
+    {:tool_calls,
+     [
+       %ExAgent.Message.Part.ToolCall{
+         tool_name: "final_result",
+         tool_call_id: "out_1",
+         args: %{"category" => "billing", "urgent" => true}
+       }
+     ]}
+  ]
+}
+
+triage_agent =
+  ExAgent.new(
+    model: model,
+    instructions: "Classify the support ticket.",
+    output: MyApp.TicketTriage
+  )
+
+{:ok, result} = ExAgent.run(triage_agent, "My card was charged twice!")
+%{category: "billing", urgent: true} = result.output
+# => %MyApp.TicketTriage{category: "billing", urgent: true}
+```
+
+See [Return an Ecto struct](tools-and-output.md#return-an-ecto-struct) for
+embedded schemas, enums, `:native` strict mode and lenient repair.
 
 ## Keep a conversation
 
@@ -168,6 +275,12 @@ reads the environment variable per request without storing it on the struct.
 > [Supported features and limits](support.md).
 
 ## Generate a Phoenix chat
+
+> #### Optional Phoenix scaffolding {: .tip}
+>
+> Skip this section and the next if you are using ExAgent in scripts, Oban
+> workers, Livebook or your own custom UI — ExAgent never requires Phoenix or
+> Igniter.
 
 Want a complete, production-structured Phoenix 1.8 LiveView chat with
 PostgreSQL persistence, Oban background recovery, streaming UI and durable
@@ -279,6 +392,7 @@ Try a real browser pause-and-restart demo from a source checkout with
 - [Models, budgets and limits](models-and-limits.md) — cloud providers, local Ollama/vLLM, thinking models and [models by task](models-and-limits.md#choose-by-task).
 - [Runtime and events](runtime-and-events.md) — streaming, `ExAgent.Server`, LiveView backpressure and background jobs.
 - [Durability and approvals](durability-and-approvals.md) — crash-safe human-in-the-loop workflows.
+- [Keyed actors and teams](actors.md) and [Signals, Bus, Journal and webhooks](signals.md) *(candidate)* — supervise long-lived domain entities, cron timers and signal fan-out.
 - [Testing and evaluations](testing.md) — deterministic scripts, cassettes and CI evaluation gates.
 
 API: `ExAgent.new/1`, `ExAgent.run/3`, `ExAgent.RunError`.

@@ -28,6 +28,7 @@ commands =
       {"cli_signal", "python3", ["test/support/cancellable_batch_signal_test.py"]},
       {"package_match", "python3", ["-B", "test/support/package_match_test.py"]},
       {"supervised_approval", "mix", ["run", "examples/supervised_approval.exs"]},
+      {"event_supervisor", "mix", ["run", "--no-start", "examples/event_supervisor.exs"]},
       {"external_retrieval", "mix", ["run", "examples/external_retrieval.exs"]},
       {"stream_failure", "mix", ["run", "examples/stream_failure.exs"]},
       {"r3", "elixir",

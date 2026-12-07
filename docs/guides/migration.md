@@ -3,6 +3,56 @@
 Upgrade one major version at a time. Each section lists the changes an
 application makes; the task guides describe the resulting behavior.
 
+## Upgrade from 3.1 to 3.2
+
+ExAgent `3.2.0` is **strictly additive** over `3.1.0`. Existing `3.1.0`
+applications need almost no code changes — all stable APIs, defaults, and
+`ExAgent.Store` format level `1` remain compatible.
+
+### Required dependency update
+
+- **Update ExAgent and stock ReqLLM `~> 1.32.0` together:** if your `mix.exs`
+  pins `{:exagent, "~> 3.1.0"}` (which admits only `3.1.x` patches), bump your
+  `:exagent` requirement to `~> 3.2.0` (or `~> 3.1`) and run
+  `mix deps.update exagent req_llm`. Buffered OpenAI Chat errors now populate
+  `RequestError.retry_after_ms` from valid `Retry-After` headers, so
+  `ExAgent.Models.Fallback` skips a retry when the provider's requested delay
+  exceeds your configured backoff or deadline. Review tests or callers that
+  rely on an exact retry count for buffered OpenAI Chat `429`/`503` responses.
+- **No database migration required for existing features:** `ExAgent.Store`
+  stays at format level `1`. Existing Server, Session, Continuation, Jobs,
+  Memory, Budget, RateLimiter and ResultStore tables continue to work on
+  unified schema version `1` with zero changes. Fresh installations generated
+  with `mix exagent.install` or `mix exagent.gen.agent --durable` now emit
+  `ExAgent.Migration.up(version: 2)` / `down(version: 0)`.
+
+### Telemetry and metrics changes to review
+
+- **`ExAgent.Telemetry.metrics/0` exports new candidate series:** reporters
+  built from `metrics/0` now also export candidate actor, topology, router,
+  Bus, Journal, webhook, standalone tool and Jobs FIFO queue series after the
+  upgrade. Filter `metrics/0` by metric name if your reporter should omit them.
+- **Queue depth gauge tag:** the candidate `exagent.job.queue_depth.depth`
+  gauge is tagged by `:store_label` (defaulting to the registered name or, for
+  an anonymous store, its PID as text). Give anonymous `Jobs` stores a stable
+  `:store_label` and select or aggregate this tag in dashboards.
+- **`Continuation.retry_effect/4` debug logging:** refused retries keep
+  returning `{:error, :invalid_effect_retry}` and now log a fixed content-free
+  reason at `:debug` level (enable per process with
+  `Logger.put_process_level(self(), :debug)`).
+
+### Opt-in 3.2.0 additions (Stable vs. Candidate)
+
+| Addition | Tier | What you need to opt in |
+|---|---|---|
+| `ExAgent.Jobs` `:max_queued` (default `0`) & `:store_label` | **Stable** | Pass `max_queued: n` to `Jobs.start_link/1` and handle `:queued` in `%Jobs.Job{}` snapshots and `"queued"` in submission tools. No data migration. [Queue bursts](runtime-and-events.md#queue-bursts-with-max_queued) |
+| `ModelProfile.forced_tool_choice` & Claude 5.x auto tool choice | **Candidate** (field) | Automatic for tool-based structured output on Claude Sonnet 5.5, Opus 5.5, Fable 5.1/5.2 and Mythos 5.1/5.2 (direct Anthropic, `priv/anthropic-unforced-tools.txt`), and when `reasoning_mode: :enabled` on Anthropic Messages or OpenRouter; Mythos 5.1/5.2 require a catalogue with tools enabled or an inline `LLMDB.Model` spec declaring tools (bare string IDs in the pinned catalogue return `{:unsupported, :tools}` before HTTP). Inline specs can also declare `capabilities.tools.forced_choice`. [Forced tool choice](models-and-limits.md#forced-tool-choice-on-claude-5-x-models) |
+| `Tool.execute/3`, `execute_many/2`, `chain/3`, `Tool.Receipt`, `Coordination.ToolStep` | **Candidate** | Opt-in model-free tool execution (`standalone: true` telemetry) and durable workflow tool leaves (supply versioned `:definition`/`:policy` refs and JSON object text input). Existing `Jobs.Durable.tool/4` users need no migration. [Compose tools without a model](tools-and-output.md#compose-tools-without-a-model) |
+| `Coordination.Actors`, `Actor`, `Actors.Topology`, `Coordination.Testing`, `mix exagent.gen.actor` | **Candidate** | Supervise `{Actors, runtime}` in your application tree. Re-arm volatile timers, sources and owned processes on `:recovered`. [Keyed actors and teams](actors.md) |
+| `Actors.CheckpointStore` on PostgreSQL | **Candidate** | Apply unified schema version `2` (`ExAgent.Migration.up(version: 2)` / `down(version: 1)`), which adds `exagent_actor_checkpoints` (or `exagent_actor_checkpoints_2` / `exagent_actor_checkpoints_3` automatically when `:table` or `:memory_table` already occupies that name). Roll back to `1` only after retiring writers and emptying that relation. [Persist actors](actors.md#persist-actors-on-one-or-more-phoenix-replicas) |
+| `Actors.Calendar` | **Candidate** | Add `{:crontab, "~> 1.2"}` and an IANA time zone database (such as `tz`), then set `next_fire: Actors.Calendar.scheduler(fold: :first)`. [Calendar timers](actors.md#fire-actor-timers-on-a-calendar) |
+| `Coordination.Signal`, `Router`, `Bus`, `Journal`, `Webhook` | **Candidate** | Supervise `{Bus, name: ...}` (and optional `{Journal, bus: ...}` under `:rest_for_one`). Run `Webhook.deliver/3` inside a job or durable write tool and reconcile `:unconfirmed` by signal ID. [Signals, Bus, Journal and webhooks](signals.md) |
+
 ## Upgrade from 3.0 to 3.1
 
 ExAgent `3.1.0` is strictly additive over `3.0.0`:
@@ -1540,9 +1590,8 @@ This projection is part of the Store format level 1 baseline. Earlier
 records and data-only claim tokens with an absolute `lease_until` keep
 their original horizons and replay rules.
 
-A custom Store that implements the internal C7 interface applies
-`Continuation.Transition.apply_encoded/5` under its clock and write
-boundary. New claims carry a relative `"lease_ms"`. Fresh relative
+A custom Store that implements the internal C7 interface applies the internal
+encoded transition under its clock and write boundary. New claims carry a relative `"lease_ms"`. Fresh relative
 claims and renewals confirm `%{lease_until: timestamp, lease_remaining_ms: ms}`
 from the same Store clock sample. Renewals keep the semantic revision and
 receipts. A replayed claim confirms its original receipt.

@@ -151,6 +151,9 @@ defmodule WithoutEctoProbe do
         end
       )
 
+    assert {:ok, %{status: :succeeded, content: %{"n" => 6}}} = Tool.execute(tool, %{n: 6})
+    assert_receive {:count, 6}, 0
+
     call = %ToolCall{tool_name: "count", args: %{"n" => 7}, tool_call_id: "c"}
     agent = ExAgent.new(model: %Test{script: [{:tool_calls, [call]}, "done"]}, tools: [tool])
     store = Store.scoped({Store.ETS, Store.ETS}, "probe")

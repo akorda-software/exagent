@@ -26,13 +26,13 @@ defmodule G3.Pricing29 do
     # the premium tier, this short fixed text and the bounded output.
     reserved = Decimal.mult("0.01", length(@tiers))
     true = Decimal.compare(cap, reserved) != :lt and Decimal.compare(cap, "0.30") != :gt
-    true = to_string(Application.spec(:req_llm, :vsn)) == "1.31.0"
+    true = to_string(Application.spec(:req_llm, :vsn)) == "1.32.0"
     {:ok, target} = ReqLLM.model(@specification)
     :ok = File.mkdir(artifacts)
 
     write(artifacts, "manifest.json", %{
       source: G3.Source.fingerprint(),
-      req_llm: "1.31.0",
+      req_llm: "1.32.0",
       catalog: to_string(Application.spec(:llm_db, :vsn)),
       model: target.id,
       live: live,

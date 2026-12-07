@@ -21,17 +21,18 @@ ExAgent separates **definition** from **execution**, and **execution** from
          │  pass the same blueprint into whichever layer you need:
          ▼
   ┌─────────────────────────────────────────────────────────────────────┐
-  │ 1. One-shot Run     ExAgent.run/3, ExAgent.run_stream/3            │
+  │ 1. One-shot Run     ExAgent.run/3, ExAgent.run_stream/3             │
   │    Stateless model ⇄ tool loop. No database, no GenServer needed.   │
   ├─────────────────────────────────────────────────────────────────────┤
-  │ 2. Conversation     ExAgent.Server, ExAgent.Conversations          │
+  │ 2. Conversation     ExAgent.Server, ExAgent.Conversations           │
   │    Supervised process owning history, queue, backpressure & events. │
   ├─────────────────────────────────────────────────────────────────────┤
-  │ 3. Durability       store: + ExAgent.Continuation + ExAgent.resume │
+  │ 3. Durability       store: + ExAgent.Continuation + ExAgent.resume  │
   │    Confirmed checkpoints & crash-safe human approval pauses.        │
   ├─────────────────────────────────────────────────────────────────────┤
-  │ 4. Coordination     run_child, Handoff, Session, Composition, Flow │
-  │    Multi-agent delegation, shared state & durable pipelines.        │
+  │ 4. Coordination     run_child, Handoff, Session, Composition, Flow  │
+  │                     Actors, Topology, Signal, Router, Bus, Journal  │
+  │    Multi-agent delegation, workflows, keyed actors & signal bus.    │
   └─────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -77,7 +78,9 @@ down this table later without rewriting your tools or Ecto output schemas.
 | A manager agent calling specialist sub-agents as tools | `ExAgent.Coordination.delegation_tool/2` or `ExAgent.run_child/4` | Child runs inherit ancestor permissions, cancellation, deadlines and token/cost budgets automatically. | You want the specialist to take over the conversation directly instead of reporting back to the manager. |
 | Triage routing where a specialist takes over the user's turn | `ExAgent.Handoff` *(candidate)* | Exposes `transfer_to_<id>` tools that hand a bounded, provider-neutral history view to the destination agent. | The parent needs to aggregate multiple specialists' answers before replying. |
 | Multiple agents collaborating over shared structured state | `ExAgent.Session` | Gives all participants one supervised state writer and a pluggable turn policy (round-robin, supervisor, initiative). | A single agent or simple manager-to-child delegation is enough. |
-| Deterministic multi-step chains, routers or bounded parallel fan-out | `ExAgent.Coordination.Composition` / `ExAgent.Coordination.Flow` | Runs fixed Elixir-controlled pipelines and parallel branches with ordered results and the same approval/durability model. | You want the LLM itself to decide every next step dynamically. |
+| Deterministic multi-step chains, routers or bounded parallel fan-out | `ExAgent.Coordination.Composition` / `ExAgent.Coordination.Flow` / `ToolStep` | Runs fixed Elixir-controlled pipelines (LLM or model-free tools) and parallel branches with ordered results and the same approval/durability model. | You want the LLM itself to decide every next step dynamically. |
+| Keyed domain entities with timers, live OTP children & background jobs | `ExAgent.Coordination.Actors` / `Actors.Topology` *(candidate)* | Supervises pure `handle_signal/3` actors by key with bounded ingress, CAS checkpoints, DST-aware cron and revisioned team reconciliation. | You need a multi-turn chat (`Server`) or a fixed durable DAG (`Flow`). |
+| Domain signal fan-out, recent history & CloudEvents 1.0 webhooks | `ExAgent.Coordination.Signal` / `Router` / `Bus` / `Journal` / `Webhook` *(candidate)* | Routes dot-separated domain inputs with `*`/`**` patterns, `before_publish` policy, bounded ETS replay and single-attempt HMAC webhooks. | You only need runtime execution events (`ExAgent.Event` + PubSub). |
 
 ## One domain, three stages
 
@@ -253,4 +256,5 @@ production:
 - **LiveView streaming & Conversations:** [Runtime and events](runtime-and-events.md)
 - **Crash-safe approvals & PostgreSQL:** [Durability and approvals](durability-and-approvals.md)
 - **Multi-agent delegation, handoffs & workflows:** [Coordination](coordination.md)
+- **Keyed actors, teams & domain signals *(candidate)*:** [Keyed actors and teams](actors.md) · [Signals, Bus, Journal and webhooks](signals.md)
 - **Layer-by-layer ownership reference:** [Architecture and ownership](../architecture/overview.md)

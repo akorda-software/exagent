@@ -4,6 +4,7 @@ defmodule ExAgent.ContinuationRetryTest do
   alias ExAgent.Continuation.Record
   alias ExAgent.Message.{Part, Request, Response, Usage}
   alias ExAgent.UsageLimits
+  import ExUnit.CaptureLog
 
   defmodule SelectRequest do
     use ExAgent.Capability
@@ -490,6 +491,21 @@ defmodule ExAgent.ContinuationRetryTest do
       diagnostics: true
     ]
 
+    # E-o1: the public error stays generic; the debug log names the option.
+    log =
+      capture_log([level: :debug], fn ->
+        assert {:error, :invalid_effect_retry} =
+                 Continuation.retry_effect(
+                   store,
+                   "conversation",
+                   binding,
+                   Keyword.delete(opts, :idempotency_key)
+                 )
+      end)
+
+    assert log =~ "retry_effect/4 refused: :idempotency_key is missing or malformed"
+    assert {:ok, ^record} = Store.load_record(store, :agent, "conversation")
+
     assert {:ok, %{record: authorized}} =
              Continuation.retry_effect(store, "conversation", binding, opts)
 
@@ -649,6 +665,36 @@ defmodule ExAgent.ContinuationRetryTest do
 
     assert_receive {:counted_tool, _, 2, ^key, %{"n" => 1}}
     assert Agent.get(journal, & &1) == 2
+  end
+
+  test "a refused write retry keeps the generic error and logs the failed check (E-o1)",
+       %{store: store} do
+    {_agent, _config, record, binding, journal, key} = uncertain_tool(store, self())
+
+    refusals = [
+      {Keyword.delete(retry_options("no-risk", key), :accept_duplicate_risk),
+       "requires accept_duplicate_risk: true"},
+      {retry_options("other-key", "another-key"), "differs from the recorded key"},
+      {retry_options("bad-key", "has space"), ":idempotency_key is missing or malformed"},
+      {retry_options("foreign", key), "binding does not match"}
+    ]
+
+    for {{opts, expected}, index} <- Enum.with_index(refusals) do
+      target = if index == 3, do: %{binding | record_id: "foreign"}, else: binding
+
+      log =
+        capture_log([level: :debug], fn ->
+          assert {:error, :invalid_effect_retry} =
+                   Continuation.retry_effect(store, "conversation", target, opts)
+        end)
+
+      assert log =~ "retry_effect/4 refused: "
+      assert log =~ expected
+      refute log =~ key
+    end
+
+    assert {:ok, ^record} = Store.load_record(store, :agent, "conversation")
+    assert Agent.get(journal, & &1) == 1
   end
 
   test "current effective arguments and ancestor tool budget reject retry before IO without spending its reservation twice",

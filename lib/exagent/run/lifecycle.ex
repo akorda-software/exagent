@@ -244,6 +244,7 @@ defmodule ExAgent.Run.Lifecycle do
       telemetry_span_context: Run.new_id("span")
     }
 
+    run_metadata = ExAgent.Jobs.Durable.ToolModel.mark(run_metadata, agent.model)
     start = System.monotonic_time()
     ExAgent.Telemetry.execute([:run, :start], %{system_time: System.system_time()}, run_metadata)
 

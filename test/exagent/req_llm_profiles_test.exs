@@ -1972,6 +1972,84 @@ defmodule ExAgent.ReqLLMProfilesTest do
     refute Map.has_key?(payload, "thinking")
   end
 
+  @tag :forced_tool_choice
+  test "required output keeps the provider's supported tool choice and thinking mode" do
+    output = turn(calls: [%{call(~s({"arguments":{"value":3}})) | name: "final_result"}])
+
+    for {profile, id, wire} <- [
+          {:anthropic_messages_v1, "anthropic:claude-haiku-5-5", %{"type" => "any"}},
+          {:openai_responses_v1, "openai:gpt-5.5", "required"},
+          {:anthropic_messages_v1, "anthropic:claude-sonnet-5-5", %{"type" => "auto"}}
+        ] do
+      url = serve(profile, :buffered, [output])
+      agent = ExAgent.new(model: model(profile, url, model: id), output: Answer)
+      assert {:ok, %{output: %Answer{value: 3}}} = run(agent, :buffered)
+      assert [{_, body}] = requests()
+      assert body["tool_choice"] == wire
+
+      case id do
+        "anthropic:claude-haiku-5-5" -> assert body["thinking"] == %{"type" => "disabled"}
+        "anthropic:claude-sonnet-5-5" -> assert body["thinking"] == %{"type" => "between_tools"}
+        _ -> refute Map.has_key?(body, "thinking")
+      end
+    end
+  end
+
+  @tag :forced_tool_choice
+  test "a text answer from Sonnet retries through the typed output contract and can exhaust it" do
+    profile = :anthropic_messages_v1
+    output = turn(calls: [%{call(~s({"arguments":{"value":3}})) | name: "final_result"}])
+
+    for next <- [output, final()] do
+      url = serve(profile, :buffered, [final(), next])
+      adapter = model(profile, url, model: "anthropic:claude-sonnet-5-5")
+      agent = ExAgent.new(model: adapter, output: Answer, output_retries: 1)
+      result = run(agent, :buffered)
+
+      if next == output do
+        assert {:ok, %{output: %Answer{value: 3}, request_count: 2}} = result
+      else
+        assert {:error, %ExAgent.RunError{partial: %{request_count: 2}} = error} = result
+        assert match?({:output_retries_exhausted, _}, error.reason)
+      end
+
+      assert [{_, first}, {_, retry}] = requests()
+      assert first["tool_choice"] == %{"type" => "auto"}
+      assert retry["tool_choice"] == %{"type" => "auto"}
+      assert length(retry["messages"]) > length(first["messages"])
+    end
+  end
+
+  @tag :forced_tool_choice
+  test "the catalogue capability and inline overrides cover normal and final named choices" do
+    profile = :anthropic_messages_v1
+    output = turn(calls: [%{call(~s({"arguments":{"value":3}})) | name: "final_result"}])
+    {:ok, sonnet} = ReqLLM.model("anthropic:claude-sonnet-5-5")
+    {:ok, haiku} = ReqLLM.model("anthropic:claude-haiku-5-5")
+
+    for {spec, forced?} <- [
+          {sonnet, false},
+          {put_in(sonnet.capabilities[:tools][:forced_choice], true), true},
+          {put_in(haiku.capabilities[:tools][:forced_choice], false), false},
+          {"anthropic:claude-fable-5-2", false},
+          {"anthropic:claude-opus-5-5", false}
+        ] do
+      url = serve(profile, :buffered, [output])
+      adapter = model(profile, url, model: spec)
+      assert Map.get(Model.profile(adapter), :forced_tool_choice) == forced?
+      fallback = ExAgent.Models.Fallback.new(models: [adapter, model(profile, url)])
+      assert Map.get(Model.profile(fallback), :forced_tool_choice) == forced?
+      agent = ExAgent.new(model: adapter, output: Answer, max_steps: 1, on_max_steps: :final)
+      assert {:ok, %{output: %Answer{value: 3}}} = run(agent, :buffered)
+      assert [{_, body}] = requests()
+
+      expected =
+        if forced?, do: %{"type" => "tool", "name" => "final_result"}, else: %{"type" => "auto"}
+
+      assert body["tool_choice"] == expected
+    end
+  end
+
   test "fragmented stock Anthropic and Responses arguments preview the logical output" do
     for profile <- @profiles do
       call = %{call(~s({"arguments":{"value":7,"label":"later"}})) | name: "final_result"}

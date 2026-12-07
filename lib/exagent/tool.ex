@@ -106,6 +106,48 @@ defmodule ExAgent.Tool do
 
   @type kind :: :function | :output | :external
 
+  @doc stability: :candidate, validated_options: {ExAgent.Tool.Execution, []}
+  @doc """
+  Execute one local function tool using the ordinary volatile run's admission,
+  permissions and timeout. Inspect the receipt's status for the outcome.
+  Options are `:deps`, `:permissions`, `:approve`, an absolute `:deadline`, a
+  positive millisecond `:timeout` and (only for reads) a positive `:attempts`.
+  Reads retry only failed or uncertain calls. The default is one attempt.
+  """
+  @spec execute(t(), term(), keyword()) :: {:ok, ExAgent.Tool.Receipt.t()}
+  defdelegate execute(tool, args, opts \\ []), to: ExAgent.Tool.Execution
+
+  @doc stability: :candidate,
+       validated_options:
+         {{[max_concurrency: 4, failure_policy: :collect], ExAgent.Tool.Execution}, []}
+  @doc """
+  Execute up to 64 parallel entries with the options of `execute/3`,
+  `:max_concurrency` (1..32, default 4) and `:failure_policy` (default
+  `:collect`, or `:fail_fast` to stop admitting work after a failure).
+  Each entry is `{tool, args}` or `{tool, args, compensate: {undo_tool, args_fun}}`.
+  The compensation mapper receives the successful receipt. Exclusive tools
+  are rejected as parallel entries.
+
+  Returns `{:ok, report}` on complete success or `{:error, report}` on any
+  other outcome. The report holds ordered `:receipts` and zero-based index
+  lists `:confirmed`, `:failed`, `:unknown` and `:not_started`. After a
+  failure, `:compensations` lists `{index, undo_receipt}` in reverse order
+  of confirmation. Each declared compensation is attempted once.
+  """
+  @spec execute_many(list(), keyword()) :: {:ok | :error, map()}
+  defdelegate execute_many(entries, opts \\ []), to: ExAgent.Tool.Composition, as: :many
+
+  @doc stability: :candidate, validated_options: {ExAgent.Tool.Execution, []}
+  @doc """
+  Execute up to 32 steps in order, stopping at the first non-success.
+  A step is `{tool, args_fun}` with an optional third compensation keyword
+  list as in `execute_many/2`. The mapper takes the initial input and the
+  ordered list of earlier receipts and returns tool arguments. Options are
+  those of `execute/3`. Reports and compensation follow `execute_many/2`.
+  """
+  @spec chain(list(), term(), keyword()) :: {:ok | :error, map()}
+  defdelegate chain(steps, input, opts \\ []), to: ExAgent.Tool.Composition
+
   @typedoc "A JSON-portable success value that is neither a tuple nor the atom `:error`."
   @type value :: nil | boolean() | number() | String.t() | atom() | list() | map()
 

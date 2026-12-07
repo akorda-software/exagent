@@ -60,7 +60,7 @@ defmodule G3.MediaQualification do
     artifact = opts |> Keyword.fetch!(:artifacts) |> Path.expand()
     fingerprint = G3.Source.fingerprint()
     version = to_string(Application.spec(:req_llm, :vsn))
-    true = version == "1.31.0"
+    true = version == "1.32.0"
     :ok = File.mkdir(artifact)
     :ok = File.chmod(artifact, 0o700)
 

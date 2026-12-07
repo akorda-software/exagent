@@ -1,5 +1,72 @@
 # Live qualification gate (per profile)
 
+## Coordination under load on direct Anthropic Haiku 5.5
+
+`coordload32` starts 64 Bus subscribers, opens up to 16 concurrent provider
+requests and measures their overlap from Finch's completed send to completed
+receive. It records individual actor deliveries, HTTP status, token counts
+and adapter latency. Offline fixtures exercise the 429 and 529 error paths.
+
+The cancellation case permutes 50 trials across four boundaries with a
+recorded seed. During-send trials stop after Finch writes the first 32 body
+bytes. A completed tool turn has a priced HTTP receipt even when the
+interrupted job reports unknown usage. The topology case uses the private
+PostgreSQL 18 bootstrap in `test/support/postgres_acceptance/run.py` and two
+actor runtimes. The composition case kills the owner after committed steps
+2, 5 and 10. The process relay case tracks the IDs of delivered and lost
+events across owner replacement.
+
+The soak samples the same runtime over ten minutes, with a cycle every ten
+seconds. It compares actor, job and Bus telemetry with the submitted work,
+checks ETS table identities and Registry entries, and records memory and
+process drift against a warmed baseline. Offline mode uses the same 60 cycles
+at 100 ms intervals. It still runs a real private PostgreSQL server.
+
+```bash
+python3 test/support/live_qualification/run.py --suite coordload32 --offline-check \
+  --pg-bin /path/to/postgres-18/bin --budget-usd 0.30 \
+  --artifacts .exagent-local/live/coordload32-preflight
+python3 test/support/live_qualification/run.py --suite coordload32 --live --dotenv .env \
+  --pg-bin /path/to/postgres-18/bin --budget-usd 0.30 \
+  --artifacts .exagent-local/live/coordload32-01
+```
+
+Each invocation creates a fresh artifact directory. Use `--cases` with a
+comma-separated subset for a focused run. Only `topology_crash_pg` needs
+`--pg-bin`. The six cases reserve US$0.243936 at the suite's 154-admission
+ceiling, 8,192 request bytes and 96 output tokens. Ledger entries precede
+transport. Totals report the known price subtotal and the number of unpriced
+admissions. [Anthropic pricing](https://platform.claude.com/docs/en/about-claude/pricing)
+
+## Agent core stress on direct Anthropic Haiku 5.5
+
+The checkout-only `stress32` suite exercises a 30-tool-turn run, JSON and ETS
+history restoration with ten more tool turns, adaptive high reasoning, prompt
+caching, four needles in a roughly 390k-token input, 100 nested tool extractions
+plus a native strict extraction, an exclusive six-call batch, 20 interrupted
+streams and four deliberate HTTP errors. Each case records individual boolean
+checks. A failure exits 1 after the independent cases finish.
+
+```sh
+python3 test/support/live_qualification/run.py --suite stress32 --offline-check \
+  --budget-usd 2.50 --artifacts .exagent-local/live/stress32-preflight
+python3 test/support/live_qualification/run.py --suite stress32 --live --dotenv .env \
+  --budget-usd 2.50 --artifacts .exagent-local/live/stress32-01
+```
+
+Use a fresh artifact directory. `--cases` accepts comma-separated case names.
+Include `long_agent` when selecting `history_roundtrip` and both when selecting
+`reasoning_multiturn`. The manifest records per-case ceilings before dispatch.
+Receipts keep HTTP status, byte counts, usage, signature hashes, tool pairing
+and estimated list price. Missing measurements remain null. Each admission is
+persisted before transmission. The ledger prices each request at five times the
+base rates above 100,000 prompt tokens, including reads and writes. Estimates
+use global inference and the five-minute cache. The transport permits one copy
+of each request per trial and the suite configures zero retries. The stream
+case uses a one-shot loopback relay to witness client disconnect while the
+upstream leg goes directly to Anthropic. Offline runs exercise the same cases
+with synthetic Messages and SSE fixtures. [Anthropic pricing](https://platform.claude.com/docs/en/about-claude/pricing#long-context-pricing)
+
 ## P1 de la ola 44 con modelos abiertos
 
 `open_models.py` ejecuta `mix exagent.qualify --model <ruta> --json --yes`
@@ -155,7 +222,7 @@ Select cases according to the keys available in the mode-0600 dotenv.
 `openai_embed` uses `OPENAI_API_KEY` and `google_embed` uses `GOOGLE_API_KEY`.
 `rerank` uses the first available key for Cohere, Superlinked or Albert,
 in that order. OpenRouter's catalogue lists rerank models as catalogue-only
-in ReqLLM 1.31.0. Each selected case reserves US$0.02, with a combined cap of
+in ReqLLM 1.32.0. Each selected case reserves US$0.02, with a combined cap of
 US$0.20. A passing receipt can retain a pending hold and an unknown cost
 when the provider's public result lacks pricing evidence.
 
@@ -163,7 +230,7 @@ when the provider's public result lacks pricing evidence.
 
 `test/support/live_qualification/` qualifies the K7 model profiles against real
 APIs (gate G3, roadmap K7.7). The runner uses Python 3, Elixir and the
-project's stock ReqLLM 1.31 graph. The entry checks the
+project's stock ReqLLM 1.32 graph. The entry checks the
 exact ReqLLM release before Model IO and records the runtime in the manifest.
 
 | `--model` | Provider and profile | Key | Cases |
@@ -307,7 +374,7 @@ citations enabled. [Synthetic post](https://jsonplaceholder.typicode.com/posts/1
 | Gemini, 3.5 Flash-Lite | The answer carries a citation to the synthetic source, with a UTF-8 byte range that covers its claim. The source may be a Google grounding redirect with a JSONPlaceholder title. |
 | Messages, Haiku 5.5 | The native response cites the inline document with matching source offsets and excerpt. A loopback relay returns the same JSON or SSE body to stock. Stock and ExAgent both expose zero citations. Missing native evidence or a change in this behavior fails the case. |
 
-The cases use stock ReqLLM 1.31.0 directly to enable hosted retrieval. They
+The cases use stock ReqLLM 1.32.0 directly to enable hosted retrieval. They
 pass its real terminals through ExAgent's citation projector. A local
 one-response script checks the accepted text result, content-free event
 export, persisted snapshot and C7 Server restoration. Restoration makes no
@@ -506,7 +573,7 @@ ReqLLM's rounded cost estimate.
 
 ## Luna fallback and Gemini tool history (wave 30)
 
-`models30` uses stock ReqLLM 1.31.0 and LLMDB 2026.11.6. It tries Flex on
+`models30` uses stock ReqLLM 1.32.0 and LLMDB 2026.11.6. It tries Flex on
 Luna, then uses a local 429 and a real Standard request if Flex succeeds.
 It exercises two Gemini calls to the same tool in one batch, sends the
 results in reverse order and starts a new turn after supplying cancelled
@@ -527,7 +594,7 @@ subtotal at published rates. Invoice data is outside the probe.
 
 ## Conversation forks (wave 31)
 
-The `fork31` suite uses stock ReqLLM 1.31.0 with Haiku 5.5 and GPT-6 Luna.
+The `fork31` suite uses stock ReqLLM 1.32.0 with Haiku 5.5 and GPT-6 Luna.
 It verifies that the source yields signed or encrypted reasoning, restores
 the fork with zero accumulated usage, and sends a second request with
 the historical context and no reasoning blocks. The provider replies
@@ -544,6 +611,37 @@ Use `--offline-check` to save a plan. The live receipt computes decimal
 costs from provider-reported tokens at published Standard rates.
 [Haiku 5.5 rates](https://platform.claude.com/docs/en/models/haiku-5-5/overview) ·
 [Luna rates](https://developers.openai.com/api/docs/models/gpt-6-luna)
+
+## Coordination on direct Anthropic Haiku (3.2)
+
+`coord32` qualifies a bus-to-actor job with a local tool, a reconciled team,
+and a two-step composition resumed after killing its owner at the committed
+tool boundary. It also checks ETS actor recovery, an eight-actor broadcast,
+a model-visible tool error and retirement during a real request. The broadcast
+holds all eight jobs at a barrier and grants one provider turn at a time.
+The cancellation case observes Finch after send, retires the actor, starts a
+fresh incarnation and waits for the actor-owned job's cancellation. It checks
+the delivery outcome, process exits and missing usage separately.
+
+```bash
+python3 test/support/live_qualification/run.py --suite coord32 --offline-check \
+  --budget-usd 0.17 --artifacts .exagent-local/live/coord32-offline-01
+python3 test/support/live_qualification/run.py --suite coord32 --live --dotenv .env \
+  --budget-usd 0.17 --artifacts .exagent-local/live/coord32-01
+```
+
+Use a fresh directory for each command. Offline mode uses an in-memory Req
+adapter and synthetic responses to exercise the same cases without credentials
+or provider IO. Its call records are marked `live: false`. Live mode accepts
+only HTTPS POST to Anthropic Messages with `claude-haiku-5-5`, up to 8,192
+request bytes and 96 output tokens. Each case persists its reservation before
+starting, then records each admission before transport. The seven cases allow
+17 admissions at USD 0.01 each. At standard global list prices the reserve
+covers 8,192 input tokens plus 2,048 tokens of framing and 96 output tokens
+with room to spare. Cases execute sequentially and stop on first failure.
+Receipts contain boolean checks, counts and HTTP statuses. Summary cost covers
+only measured calls. Missing counters or an interrupted reply leave the
+estimate unknown for that admission. [Anthropic pricing](https://platform.claude.com/docs/en/about-claude/pricing)
 
 ## Fixed tool bridge (wave 33)
 

@@ -1,6 +1,0 @@
-defmodule ChatHost.Repo.Migrations.MigrateExagentToV1 do
-  use Ecto.Migration
-
-  def up, do: ExAgent.Migration.up(version: 1)
-  def down, do: ExAgent.Migration.down(version: 0)
-end

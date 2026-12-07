@@ -59,9 +59,9 @@ defmodule ExAgent.ContinuationOutcomeReservationTest do
       end)
 
     request = fn ->
-      # Sample synchronously at dispatch, immediately after the intent ACK.
       writer = Process.delete(sample)
-      {:memory, held} = Process.info(writer, :memory)
+      # The intent ACK precedes hibernation and its heap compaction.
+      held = ContinuationTraceFixture.hibernated_memory(writer)
       true = :erlang.garbage_collect(writer)
       {:memory, compacted} = Process.info(writer, :memory)
       send(parent, {sample, held, compacted})
@@ -73,6 +73,7 @@ defmodule ExAgent.ContinuationOutcomeReservationTest do
     assert {:ok, %{output: "done"}} = ExAgent.run(agent, input, continuation: config)
     assert_received {^sample, held, compacted}
     assert held - compacted < 128 * 1024
+    assert compacted < 128 * 1024
   end
 
   test "an admitted model with unknown usage reserves the response and every ledger copy", %{

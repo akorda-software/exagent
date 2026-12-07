@@ -126,7 +126,7 @@ defmodule ExAgent.MigrationTest do
   test "a 2.x host can replay Store.Postgres.migrate/1 and then enroll in unified v1" do
     assert :ok == Ecto.Migrator.up(Repo, 1, LegacyStore, log: false)
 
-    assert %{status: :warning, details: %{applied_version: 0, pending_version: 1}} =
+    assert %{status: :warning, details: %{applied_version: 0, pending_version: 2}} =
              doctor("store.migration")
 
     assert %{
@@ -136,7 +136,7 @@ defmodule ExAgent.MigrationTest do
 
     assert :ok == Ecto.Migrator.up(Repo, 2, All, log: false)
 
-    assert %{status: :ok, details: %{applied_version: 1, target_version: 1}} =
+    assert %{status: :warning, details: %{applied_version: 1, target_version: 2}} =
              doctor("store.migration")
 
     assert %{status: :ok} = doctor("store.postgres")
@@ -183,7 +183,7 @@ defmodule ExAgent.MigrationTest do
     upgrade = generate_legacy_upgrade!()
     assert Migration.migrated_version(repo: Repo) == 0
     assert :ok == Ecto.Migrator.up(Repo, 1, upgrade, log: false)
-    assert Migration.migrated_version(repo: Repo, table: "Messages") == 1
+    assert Migration.migrated_version(repo: Repo, table: "Messages") == 2
 
     assert :ok = Store.Postgres.Recovery.check_timer_schema(Repo, ~s("Messages"))
     assert :ok = Store.Postgres.check_retention_schema(snapshots)
@@ -544,6 +544,157 @@ defmodule ExAgent.MigrationTest do
     end
 
     assert Migration.migrated_version(repo: Repo) == 1
+  end
+
+  defmodule CollisionTableFresh do
+    use Ecto.Migration
+    def up, do: ExAgent.Migration.up(table: "exagent_actor_checkpoints")
+    def down, do: ExAgent.Migration.down(version: 0, table: "exagent_actor_checkpoints")
+  end
+
+  defmodule CollisionMemoryFresh do
+    use Ecto.Migration
+    def up, do: ExAgent.Migration.up(memory_table: "exagent_actor_checkpoints")
+    def down, do: ExAgent.Migration.down(version: 0, memory_table: "exagent_actor_checkpoints")
+  end
+
+  defmodule CollisionBothFresh do
+    use Ecto.Migration
+
+    def up,
+      do:
+        ExAgent.Migration.up(
+          table: "exagent_actor_checkpoints",
+          memory_table: "exagent_actor_checkpoints_2"
+        )
+
+    def down,
+      do:
+        ExAgent.Migration.down(
+          version: 0,
+          table: "exagent_actor_checkpoints",
+          memory_table: "exagent_actor_checkpoints_2"
+        )
+  end
+
+  defmodule CollisionTableV1 do
+    use Ecto.Migration
+    def up, do: ExAgent.Migration.up(version: 1, table: "exagent_actor_checkpoints")
+    def down, do: ExAgent.Migration.down(version: 0, table: "exagent_actor_checkpoints")
+  end
+
+  defmodule CollisionTableV2 do
+    use Ecto.Migration
+    def up, do: ExAgent.Migration.up(version: 2, table: "exagent_actor_checkpoints")
+    def down, do: ExAgent.Migration.down(version: 1, table: "exagent_actor_checkpoints")
+  end
+
+  defmodule CollisionMemoryV1 do
+    use Ecto.Migration
+    def up, do: ExAgent.Migration.up(version: 1, memory_table: "exagent_actor_checkpoints")
+    def down, do: ExAgent.Migration.down(version: 0, memory_table: "exagent_actor_checkpoints")
+  end
+
+  defmodule CollisionMemoryV2 do
+    use Ecto.Migration
+    def up, do: ExAgent.Migration.up(version: 2, memory_table: "exagent_actor_checkpoints")
+    def down, do: ExAgent.Migration.down(version: 1, memory_table: "exagent_actor_checkpoints")
+  end
+
+  test "fresh default migration resolves actor checkpoints cleanly when table or memory_table uses its default name" do
+    alias ExAgent.Coordination.Actors.CheckpointStore
+
+    for {mod, expected_cp_table, store_config} <- [
+          {CollisionTableFresh, "exagent_actor_checkpoints_2",
+           {Repo, table: "exagent_actor_checkpoints"}},
+          {CollisionMemoryFresh, "exagent_actor_checkpoints_2", Repo},
+          {CollisionBothFresh, "exagent_actor_checkpoints_3",
+           {Repo, table: "exagent_actor_checkpoints"}}
+        ] do
+      assert :ok == Ecto.Migrator.up(Repo, 10, mod, log: false)
+      assert Migration.migrated_version(repo: Repo) == 2
+
+      assert %{rows: [[true]]} =
+               Repo.query!("SELECT to_regclass($1) IS NOT NULL", [expected_cp_table])
+
+      cp_store = CheckpointStore.store({Store.Postgres, store_config})
+      assert :ok = cp_store.save.({nil, :actor}, %{version: 1, data: :saved, calendar: []})
+      assert {:ok, %{data: :saved}} = cp_store.load.({nil, :actor})
+
+      assert_raise ArgumentError, ~r/holds data/, fn ->
+        Ecto.Migrator.down(Repo, 10, mod, log: false)
+      end
+
+      Repo.query!("DELETE FROM #{expected_cp_table}")
+      assert :ok == Ecto.Migrator.down(Repo, 10, mod, log: false)
+      assert Migration.migrated_version(repo: Repo) == 0
+
+      assert %{rows: [[false]]} =
+               Repo.query!("SELECT to_regclass($1) IS NOT NULL", [expected_cp_table])
+    end
+  end
+
+  test "v1 databases with data in table or memory_table named exagent_actor_checkpoints upgrade to v2 and roll back cleanly" do
+    alias ExAgent.Coordination.Actors.CheckpointStore
+
+    # Case 1: snapshots table named exagent_actor_checkpoints with existing v1 snapshot
+    assert :ok == Ecto.Migrator.up(Repo, 1, CollisionTableV1, log: false)
+    store = {Store.Postgres, {Repo, table: "exagent_actor_checkpoints"}}
+    snapshot = Snapshot.new(agent_id: "chat-1", revision: 1)
+    assert :ok = Store.save_agent_snapshot(store, snapshot)
+
+    cp_store = CheckpointStore.store(store)
+    assert {:error, {:unified_migration_required, 2}} = cp_store.load.({nil, :a1})
+
+    assert :ok == Ecto.Migrator.up(Repo, 2, CollisionTableV2, log: false)
+    assert Migration.migrated_version(repo: Repo, table: "exagent_actor_checkpoints") == 2
+    assert {:ok, %Snapshot{revision: 1}} = Store.load_agent_snapshot(store, "chat-1")
+    assert :ok = cp_store.save.({nil, :a1}, %{version: 1, data: :ok_table, calendar: []})
+    assert {:ok, %{data: :ok_table}} = cp_store.load.({nil, :a1})
+
+    assert_raise ArgumentError, ~r/holds data/, fn ->
+      Ecto.Migrator.down(Repo, 2, CollisionTableV2, log: false)
+    end
+
+    Repo.query!("DELETE FROM exagent_actor_checkpoints_2")
+    assert :ok == Ecto.Migrator.down(Repo, 2, CollisionTableV2, log: false)
+    assert Migration.migrated_version(repo: Repo, table: "exagent_actor_checkpoints") == 1
+    assert {:ok, %Snapshot{revision: 1}} = Store.load_agent_snapshot(store, "chat-1")
+    assert {:error, {:unified_migration_required, 2}} = cp_store.load.({nil, :a1})
+
+    # Clean up Case 1 before running Case 2 in the same test schema
+    Repo.query!("DELETE FROM exagent_actor_checkpoints WHERE key <> 'format:level'")
+    assert :ok == Ecto.Migrator.down(Repo, 1, CollisionTableV1, log: false)
+
+    # Case 2: memory_table named exagent_actor_checkpoints with existing v1 memory entry
+    assert :ok == Ecto.Migrator.up(Repo, 1, CollisionMemoryV1, log: false)
+    mem_store = {ExAgent.Memory.Postgres, {Repo, table: "exagent_actor_checkpoints"}}
+
+    assert {:ok, %{"/memories/notes.md" => "v1-data"}} =
+             ExAgent.Memory.update(mem_store, "scope-1", fn _ ->
+               {:ok, %{"/memories/notes.md" => "v1-data"}}
+             end)
+
+    cp_store_mem = CheckpointStore.store({Store.Postgres, Repo})
+    assert {:error, {:unified_migration_required, 2}} = cp_store_mem.load.({nil, :a2})
+
+    assert :ok == Ecto.Migrator.up(Repo, 2, CollisionMemoryV2, log: false)
+    assert Migration.migrated_version(repo: Repo) == 2
+
+    assert {:ok, %{"/memories/notes.md" => "v1-data"}} =
+             ExAgent.Memory.files(mem_store, "scope-1")
+
+    assert :ok = cp_store_mem.save.({nil, :a2}, %{version: 1, data: :ok_mem, calendar: []})
+    assert {:ok, %{data: :ok_mem}} = cp_store_mem.load.({nil, :a2})
+
+    Repo.query!("DELETE FROM exagent_actor_checkpoints_2")
+    assert :ok == Ecto.Migrator.down(Repo, 2, CollisionMemoryV2, log: false)
+    assert Migration.migrated_version(repo: Repo) == 1
+
+    assert {:ok, %{"/memories/notes.md" => "v1-data"}} =
+             ExAgent.Memory.files(mem_store, "scope-1")
+
+    assert {:error, {:unified_migration_required, 2}} = cp_store_mem.load.({nil, :a2})
   end
 
   defp doctor(id, config \\ Repo) do

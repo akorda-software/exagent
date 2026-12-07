@@ -45,7 +45,7 @@ harnesses. ExAgent turns each of those into an opt-in layer:
 <div><dt>1. Run</dt><dd><strong>What it gives you:</strong> Stateless tool loops and Ecto-validated typed outputs.<br><strong>What it simplifies:</strong> No hand-written JSON Schemas, manual retry loops or raw HTTP parsing. Start here for extraction, classification and Oban jobs.</dd></div>
 <div><dt>2. Server</dt><dd><strong>What it gives you:</strong> Supervised conversations with history, bounded queues, streaming deltas, Phoenix LiveView scaffolding and SSE / AI SDK / AG-UI adapters.<br><strong>What it simplifies:</strong> No custom GenServer state machines for cancellation, backpressure or reconnection.</dd></div>
 <div><dt>3. Store &amp; Approvals</dt><dd><strong>What it gives you:</strong> Confirmed checkpoints (ETS for in-VM dev/tests, PostgreSQL for production) and explicit pause/resume boundaries.<br><strong>What it simplifies:</strong> Survive crashes and deploys with PostgreSQL without ever replaying an unconfirmed payment, email or mutation.</dd></div>
-<div><dt>4. Coordination</dt><dd><strong>What it gives you:</strong> Scoped delegation, handoffs, shared-state sessions and durable multi-step workflows.<br><strong>What it simplifies:</strong> Compose specialists with inherited budgets, permissions and cancellation instead of ad-hoc message passing.</dd></div>
+<div><dt>4. Coordination</dt><dd><strong>What it gives you:</strong> Scoped delegation, handoffs, shared-state sessions, durable multi-step workflows, plus candidate keyed actors, team topologies, pattern-routed signal Bus/Journal and CloudEvents webhooks.<br><strong>What it simplifies:</strong> Compose specialists with inherited budgets and permissions, and keyed OTP entities with fenced checkpoints and bounded backpressure instead of ad-hoc message passing.</dd></div>
 </dl>
 
 Unsure which layer fits your problem? Read [Mental model and architecture](guides/mental-model.md)
@@ -62,6 +62,8 @@ for a 5-minute walkthrough and a concrete pattern decision table.
 | Stream responses, manage conversations and wire LiveView | [Runtime and events](guides/runtime-and-events.md) |
 | Persist runs and pause for human approval across restarts | [Durability and approvals](guides/durability-and-approvals.md) |
 | Delegate work, hand off turns or run multi-agent workflows | [Coordination](guides/coordination.md) |
+| Supervise keyed actors, cron timers and actor teams *(candidate)* | [Keyed actors and teams](guides/actors.md) |
+| Route domain signals, Bus, Journal and CloudEvents webhooks *(candidate)* | [Signals, Bus, Journal and webhooks](guides/signals.md) |
 | Load task instructions on demand or remember users across turns | [Skills](guides/skills.md) · [Long-term memory](guides/memory.md) |
 | Test deterministically in CI and run evaluations | [Testing and evaluations](guides/testing.md) |
 | Export traces to OpenTelemetry, Langfuse or Opik | [Observability](guides/observability.md) |
@@ -80,7 +82,7 @@ ExAgent ships two distinct documentation tracks generated from the same release:
   [Coding-agent integration notes](guides/agents.md), the machine-dense contract
   sheets ([Tools & models contracts](guides/llm/tools-and-models-contracts.md)
   and [Runtime & ops contracts](guides/llm/runtime-and-ops-contracts.md)), or
-  sync the bundled `usage-rules.md` and 11 package skills directly into your
+  sync the bundled `usage-rules.md` and 12 package skills directly into your
   repository with `mix usage_rules.sync`. ExDoc also publishes `llms.txt`,
   single-fetch `llms-full.txt` and per-page Markdown files (see the links in the
   footer).

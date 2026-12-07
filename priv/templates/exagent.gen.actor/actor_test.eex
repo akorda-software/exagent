@@ -1,0 +1,31 @@
+defmodule <%= @module %>Test do
+  use ExUnit.Case, async: true
+
+  import ExAgent.Coordination.Testing
+
+  alias <%= @module %>, as: Actor
+
+  test "arms the heartbeat when started and after every recovery" do
+    heartbeat = [{:repeat, :heartbeat, 60_000, {:heartbeat, nil}}]
+
+    assert {_data, ^heartbeat} = run_handler(Actor, Actor.init(:input), started: nil)
+
+    for from <- [:checkpoint, :input] do
+      assert {_data, ^heartbeat} =
+               run_handler(Actor, Actor.init(:input), recovered: %{from: from})
+    end
+  end
+
+  test "stops after the third rejected directive" do
+    failure = {:directive_failed, %{target: {:job, :example}, reason: :busy}}
+    {data, directives} = run_handler(Actor, Actor.init(:input), List.duplicate(failure, 3))
+
+    assert data.errors == 3
+    assert directives == [{:stop, {:max_errors, 3}}]
+  end
+
+  test "counts other signals without directives" do
+    assert {%{events: 2, errors: 0}, []} =
+             run_handler(Actor, Actor.init(:input), ping: 1, ping: 2)
+  end
+end

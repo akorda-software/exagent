@@ -32,7 +32,10 @@ call — every OTP, persistence and coordination layer is opt-in.
   PostgreSQL or ETS and never replays an unconfirmed external side effect.
 - **Multi-agent coordination with shared budgets:** Scoped delegation, handoffs,
   shared-state `Session`s and durable `Composition` / `Flow` workflows inherit
-  ancestor permissions, deadlines and spend limits.
+  ancestor permissions, deadlines and spend limits. Candidate keyed `Actors`,
+  `Topology`, `Bus`/`Journal` and CloudEvents `Webhook`s add supervised domain
+  entities with bounded ingress, fenced checkpoints and single-attempt
+  deliveries.
 - **Skills, MCP, observability & offline CI:** On-demand Agent Skills, MCP
   client & server, `:telemetry` + optional OpenTelemetry (Langfuse / Opik),
   recorded cassettes and `mix exagent.eval` quality gates.
@@ -133,12 +136,12 @@ decision table.
 | Run | `ExAgent.run/3`, `ExAgent.run_stream/3` | Stateless tool loops & typed Ecto outputs | [Tools and output](docs/guides/tools-and-output.md) |
 | Conversation | `ExAgent.Server`, `ExAgent.Conversations`, `ExAgent.Chat` | Supervised history, streaming & LiveView events | [Runtime and events](docs/guides/runtime-and-events.md) |
 | Durability & approvals | `store:`, `ExAgent.Continuation`, `ExAgent.resume/3` | Crash-safe checkpoints & human approval pauses | [Durability and approvals](docs/guides/durability-and-approvals.md) |
-| Coordination | `ExAgent.Coordination`, `ExAgent.Session`, `ExAgent.Handoff` | Delegation, shared state & durable workflows | [Coordination](docs/guides/coordination.md) |
+| Coordination | `ExAgent.Coordination`, `ExAgent.Session`, `ExAgent.Handoff`, `Coordination.Actors` | Delegation, shared state, durable workflows, keyed actors & signal bus | [Coordination](docs/guides/coordination.md) · [Actors](docs/guides/actors.md) · [Signals](docs/guides/signals.md) |
 
 ### Sync coding-agent guidance (LLMs)
 
 ExAgent ships a dedicated machine-optimized documentation track for coding
-agents (`usage-rules.md`, 11 package skills, `llms.txt`, single-fetch
+agents (`usage-rules.md`, 12 package skills, `llms.txt`, single-fetch
 `llms-full.txt`, and contract sheets). To sync ExAgent's rules and skills into
 your app automatically, add `{:usage_rules, "~> 1.3.1", only: :dev, runtime: false}`
 to `deps/0` and configure `project/0`:

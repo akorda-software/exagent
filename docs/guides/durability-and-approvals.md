@@ -23,7 +23,15 @@ duplicate charges if the system blindly retries.
   definitions let old in-flight approvals finish cleanly while new conversations
   use your latest code, with supervised lease recovery and timers.
 
-> #### Need exact CAS states, journal formats or storage benchmarks? {: .info}
+> #### How to read this guide {: .tip}
+>
+> Move down this table one step at a time as your durability needs grow:
+>
+> | Part | What you will learn | Start at |
+> |---|---|---|
+> | **1. Conversation checkpoints (start here)** | Save and browse conversation history in ETS or PostgreSQL | [Add a conversation checkpoint](#add-a-conversation-checkpoint) |
+> | **2. Human approvals & deferrals** | Pause before a risky tool runs, review safely, and resume across deploys | [Use persisted approval](#use-persisted-approval) |
+> | **3. Crash recovery & operations** | Reconcile uncertain external effects, rolling deploys with `Catalog` & `Recovery`, and GDPR erasure | [Recover uncertainty explicitly](#recover-uncertainty-explicitly) |
 >
 > For full continuation state diagrams, PostgreSQL schema details and
 > segmentation timings, see [Runtime & ops contracts](llm/runtime-and-ops-contracts.md).
@@ -71,7 +79,33 @@ for %{agent_id: id} <- Enum.take(headers, 1), do: Store.load_agent_snapshot(stor
 
 When a tool declares `requires_approval: true` (or matches an `:ask` rule in
 [Permissions](tools-and-output.md#match-permissions-against-tool-arguments)),
-passing a `:continuation` map pauses the run atomically before the tool runs.
+passing a `:continuation` map pauses the run atomically before the tool runs:
+
+```text
+  1. ExAgent.run(..., continuation: config)
+        │  pauses BEFORE executing the risky tool & saves atomic checkpoint
+        ▼
+  2. Continuation.pending(store, id)  ──►  Continuation.decide(store, req, :approve, ...)
+        │  authorizes reviewer & mints a NEW ready_ref
+        ▼
+  3. ExAgent.resume(agent, ready_ref, continuation: config)
+        │  verifies exact binding & executes the approved tool once
+        ▼
+     {:ok, %{status: :succeeded, output: output}}
+```
+
+Before looking at the code, here is what the fields in `binding` mean:
+
+- **`:durability`** — `:ephemeral` for in-VM ETS dev/tests, or `:durable` for
+  PostgreSQL across deploys and node restarts.
+- **`:lease_ms`** — how long the active worker owns the run before `Recovery`
+  treats a silent crash as expired (e.g., `30_000`–`120_000` ms).
+- **`:definition` / `:policy` / `:model_ref`** — versioned maps
+  (`%{"id" => ..., "version" => ...}`) that guarantee `resume/3` runs against
+  the exact code and guardrails that created the pause.
+- **`:model_codec`** — two tiny functions (`dump/1` and `load/2`) that save and
+  restore non-secret adapter metadata without ever storing API keys in the DB.
+
 The example below uses ETS (`durability: :ephemeral`) so you can run it locally
 across process restarts inside one VM; for deploys and node restarts, swap in
 `{ExAgent.Store.Postgres, MyApp.Repo}` with `durability: :durable` after

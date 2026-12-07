@@ -9,6 +9,15 @@ defmodule ExAgent.InstallTest do
   @manifest Path.expand("../../priv/api-stability.exs", __DIR__)
   @templates Path.expand("../../priv/templates", __DIR__)
   @template_candidates []
+  # The candidate actor generator (W7) emits candidate coordination APIs by
+  # design. Every other generator stays on the stable manifest.
+  @candidate_generator_modules %{
+    "exagent.gen.actor" => [
+      ExAgent.Coordination.Actor,
+      ExAgent.Coordination.Actors,
+      ExAgent.Coordination.Testing
+    ]
+  }
 
   defmodule ResumeHost do
     defmodule Agents do
@@ -160,9 +169,12 @@ defmodule ExAgent.InstallTest do
           Enum.map(APIContract.references(Code.string_to_quoted!(code, file: path)), &elem(&1, 0))
         end
 
+      relative = Path.relative_to(path, @templates)
+      allowed = Map.get(@candidate_generator_modules, hd(Path.split(relative)), [])
+
       verify_modules!(
-        literals ++ references,
-        Path.relative_to(path, @templates),
+        Enum.reject(literals ++ references, &(&1 in allowed)),
+        relative,
         contract.modules
       )
     end
@@ -812,11 +824,11 @@ defmodule ExAgent.InstallTest do
 
     [migration] =
       for {path, body} <- installed.assigns.test_files,
-          String.ends_with?(path, "_migrate_exagent_to_v1.exs"),
+          String.ends_with?(path, "_migrate_exagent_to_v2.exs"),
           do: body
 
     verify_calls!(migration, "install migration", template_contract())
-    assert migration =~ "ExAgent.Migration.up(version: 1"
+    assert migration =~ "ExAgent.Migration.up(version: 2"
     assert migration =~ "ExAgent.Migration.down(version: 0"
     installed |> compose_task("exagent.upgrade", []) |> assert_unchanged()
   end
@@ -855,7 +867,7 @@ defmodule ExAgent.InstallTest do
     assert Map.take(upgraded.assigns.test_files, Map.keys(baseline)) == baseline
     [{path, body}] = Map.to_list(Map.drop(upgraded.assigns.test_files, Map.keys(baseline)))
     assert Path.basename(path) > Path.basename(old_path)
-    assert body =~ ~s|ExAgent.Migration.up(version: 1, table: "messages", memory_table: "notes")|
+    assert body =~ ~s|ExAgent.Migration.up(version: 2, table: "messages", memory_table: "notes")|
 
     assert body =~
              ~s|ExAgent.Migration.down(version: 0, table: "messages", memory_table: "notes")|
@@ -863,7 +875,31 @@ defmodule ExAgent.InstallTest do
     upgraded |> compose_task("exagent.upgrade", args) |> assert_unchanged()
   end
 
-  for previous <- [2, 3, 4] do
+  test "an enrolled v1 host gets a v2 migration that rolls back to v1" do
+    path = "priv/repo/migrations/20261127000001_previous_schema.exs"
+
+    previous = """
+    defmodule ChatHost.Repo.Migrations.PreviousSchema do
+      use Ecto.Migration
+      def up, do: ExAgent.Migration.up(version: 1)
+      def down, do: ExAgent.Migration.down(version: 0)
+    end
+    """
+
+    initial = test_project(app_name: :chat_host, files: Map.put(skeleton(), path, previous))
+    upgraded = initial |> compose_task("exagent.upgrade", []) |> apply_igniter!()
+    assert upgraded.assigns.test_files[path] == previous
+
+    assert [{_, body}] =
+             Enum.filter(upgraded.assigns.test_files, fn {f, _} ->
+               String.ends_with?(f, "_migrate_exagent_to_v2.exs")
+             end)
+
+    assert body =~ "ExAgent.Migration.up(version: 2)"
+    assert body =~ "ExAgent.Migration.down(version: 1)"
+  end
+
+  for previous <- [3, 4] do
     @previous previous
     test "upgrade detects an unsupported version #{previous} pinned by a host migration" do
       existing = """
@@ -883,7 +919,7 @@ defmodule ExAgent.InstallTest do
       |> compose_task("exagent.upgrade", [])
       |> assert_has_issue(
         "Found a host migration pinned to unified ExAgent version #{@previous}. " <>
-          "This release supports up to version 1."
+          "This release supports up to version 2."
       )
     end
   end

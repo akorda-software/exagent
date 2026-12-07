@@ -30,13 +30,13 @@ defmodule G3.Models30 do
     # 256 generated tokens each. Reserve a cent for every possible attempt.
     reserved = @max_io |> Map.values() |> Enum.sum() |> Decimal.mult("0.01")
     true = Decimal.compare(cap, reserved) != :lt and Decimal.compare(cap, "0.30") != :gt
-    "1.31.0" = to_string(Application.spec(:req_llm, :vsn))
+    "1.32.0" = to_string(Application.spec(:req_llm, :vsn))
     "2026.11.6" = to_string(Application.spec(:llm_db, :vsn))
     :ok = File.mkdir(artifacts)
 
     write(artifacts, "manifest.json", %{
       source: G3.Source.fingerprint(),
-      req_llm: "1.31.0",
+      req_llm: "1.32.0",
       llm_db: "2026.11.6",
       live: live,
       models: [@luna, @gemini],

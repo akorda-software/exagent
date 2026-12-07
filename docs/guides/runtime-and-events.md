@@ -21,7 +21,22 @@ without hand-rolling fragile GenServer state machines.
   running agent (`steer/3`), fork/regenerate messages, and offload slow tools
   to `ExAgent.Jobs`.
 
-> #### Need exact event envelope schemas or delivery state tables? {: .info}
+> #### How to read this guide {: .tip}
+>
+> Start with **Part 1** for a single conversation or one-shot stream; add
+> LiveView delivery or background jobs when your UI needs them:
+>
+> | Part | What you will learn | Start at |
+> |---|---|---|
+> | **1. Conversations & streaming (start here)** | Supervise an `ExAgent.Server`, scale with `Conversations`, subscribe via PubSub or `:demand`, or stream one-shot runs | [Start a conversation](#start-a-conversation) |
+> | **2. Phoenix LiveView & web UIs** | Demand-paced LiveView wiring, history pagination, SSE, Vercel AI SDK and AG-UI | [Wire a Phoenix LiveView by hand](#wire-a-phoenix-liveview-by-hand) |
+> | **3. Live controls & background jobs** | Mid-run steering, branching/forking, cancellation, drain and `ExAgent.Jobs` bursts | [Correct a live run](#correct-a-live-run) |
+>
+> ```text
+> One-shot UI / CLI      ──►  ExAgent.run_stream/3        (no GenServer needed)
+> Single conversation    ──►  ExAgent.Server              (history + bounded queue + PubSub / :demand)
+> Multi-user web app     ──►  ExAgent.Conversations       (lazy activation + idle eviction + Store)
+> ```
 >
 > For complete PubSub payload contracts, admission receipt limits and wire
 > specs, see [Runtime & ops contracts](llm/runtime-and-ops-contracts.md).
@@ -306,6 +321,12 @@ end)
 This reducer pairs with the [Plan delegation example](coordination.md#delegate-an-attachment-and-track-it-in-plan).
 For `CodeMode` chains, see [Follow the step receipts](tools-and-output.md#follow-the-step-receipts).
 
+> #### Part 3 — Live steering, branching, cancellation & background jobs {: .info}
+>
+> Use these controls when users can interrupt an agent mid-turn, branch or
+> regenerate a message, or trigger slow work that should finish in the
+> background while the chat stays responsive.
+
 ## Correct a live run
 
 ExAgent distinguishes between **correcting an active run mid-flight** and
@@ -418,6 +439,44 @@ carrying a `%ExAgent.Message.Part.JobNotice{}` (also used by
 Volatile jobs live in node RAM and run outside the starting run's deadline and
 usage limits; check `Jobs.status/2` or your business record before resubmitting
 any timed-out job.
+
+### Queue bursts with `:max_queued`
+
+By default (`max_queued: 0`), `ExAgent.Jobs` rejects submissions beyond
+`:max_running` immediately with `{:error, :busy}` (or `"not_started"` in
+background submission tools; see
+[Troubleshooting](troubleshooting.md#coordination-actors-signals-jobs-queue-and-model-refusals-3-2-0)).
+Added in 3.2.0 (**Stable**), you can enable a bounded per-node FIFO wait queue
+when starting the store:
+
+```elixir
+{ExAgent.Jobs,
+ name: MyApp.WebhookJobs,
+ max_running: 8,
+ max_queued: 56,
+ store_label: "webhooks"}
+```
+
+- **When to enable it:** use `:max_queued` for non-LLM bursts (such as webhook
+  deliveries or local tools with a concurrency cap). For bursts of LLM model
+  calls, size `:max_running` for the burst and queue model requests with
+  `ExAgent.RateLimiter` `concurrency:` instead
+  ([Burst model work](recipes/coordination-actors.md#burst-model-work-from-many-actors)).
+- **Status & submission tools:** opted-in hosts must handle `:queued` in
+  `%ExAgent.Jobs.Job{}` snapshots (and `"queued"` in `Jobs.background/2` /
+  `Jobs.agent_tool/1` results). Notification slots are reserved at admission, so
+  an exhausted notification pool still returns `:busy`.
+- **Single deadline from admission:** the job timeout and `started_at` begin at
+  admission and cover both FIFO wait and execution. Waiting jobs retain their
+  closures until dispatch, cancellation, or timeout.
+- **Actor retirement & per-node scope:** each `Jobs` store owns its queue on
+  its node (use `ExAgent.Jobs.Durable` with Oban for cross-replica persistence).
+  When a keyed actor stops cleanly, queued jobs owned by that actor are removed
+  before execution and report `:cancelled` with
+  `diagnostic: %{type: "actor_stopped", effect: :not_started}`, whereas
+  in-flight interruptions still report `effect: :unknown`. `Runtime.info/2` and
+  OTP status expose `:queued` and `:max_queued`. Set `:store_label` on anonymous
+  stores if you read the candidate `exagent.job.queue_depth.depth` gauge.
 
 API: `ExAgent.Server`, `ExAgent.Conversations`, `ExAgent.Event`,
 `ExAgent.Chat`, `ExAgent.Jobs`, `ExAgent.Jobs.Durable`, `ExAgent.Runtime`.

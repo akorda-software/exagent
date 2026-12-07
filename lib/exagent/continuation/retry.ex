@@ -1,5 +1,7 @@
 defmodule ExAgent.Continuation.Retry do
   @moduledoc false
+  require Logger
+
   alias ExAgent.Continuation.{
     Capabilities,
     Deferral,
@@ -170,25 +172,33 @@ defmodule ExAgent.Continuation.Retry do
   defp retry_mode_valid?(effect, true), do: not read_dispatch?(effect)
   defp retry_mode_valid?(_, _), do: false
 
+  # Each refusal keeps the public {:error, :invalid_effect_retry}. The first
+  # failed check is logged at debug level with a fixed reason, never a value.
   def command_payload(record, binding, key, operation_id, accepted?) do
     with {:ok, binding} <- ExAgent.Tool.JSON.normalize(binding),
-         true <- Record.exact?(binding, @binding) and binding["version"] == 1,
-         true <-
-           binding["record_id"] == record["record_id"] and
-             binding["run_id"] == record["execution"]["run_id"],
-         effect when is_map(effect) <- record["execution"]["effects"][binding["effect_id"]],
+         {:binding, true} <-
+           {:binding, Record.exact?(binding, @binding) and binding["version"] == 1},
+         {:binding, true} <-
+           {:binding,
+            binding["record_id"] == record["record_id"] and
+              binding["run_id"] == record["execution"]["run_id"]},
+         {:effect, effect} when is_map(effect) <-
+           {:effect, record["execution"]["effects"][binding["effect_id"]]},
          :ok <- supported(record, effect),
-         {:ok, accepts_risk} <- retry_mode(effect, accepted?),
+         {:accept_duplicate_risk, {:ok, accepts_risk}} <-
+           {:accept_duplicate_risk, retry_mode(effect, accepted?)},
          {:ok, node, request} <- location(record["execution"], binding["effect_id"]),
-         true <- node == binding["node_id"],
-         false <- reconcile_only?(effect),
-         true <- Record.digest(effect["intent"]) == {:ok, binding["intent_hash"]},
+         {:binding, true} <- {:binding, node == binding["node_id"]},
+         {:reconcile_only, false} <- {:reconcile_only, reconcile_only?(effect)},
+         {:intent, true} <-
+           {:intent, Record.digest(effect["intent"]) == {:ok, binding["intent_hash"]}},
          original_key = effect["intent"]["payload"]["idempotency_key"],
          key = if(is_nil(key), do: original_key, else: key),
-         true <- key?(key),
-         true <-
-           is_nil(original_key) or original_key === key or
-             Map.has_key?(record["receipts"], operation_id),
+         {:idempotency_key, true} <- {:idempotency_key, key?(key)},
+         {:idempotency_key_mismatch, true} <-
+           {:idempotency_key_mismatch,
+            is_nil(original_key) or original_key === key or
+              Map.has_key?(record["receipts"], operation_id)},
          {:ok, digest} <- Record.digest([record["record_id"], binding["effect_id"], operation_id]),
          kind = effect["intent"]["kind"],
          new_request = if(kind == "model", do: "model-retry-" <> digest),
@@ -205,8 +215,32 @@ defmodule ExAgent.Continuation.Retry do
        }}
     else
       {:error, :unsupported_operation} = error -> error
-      _ -> {:error, :invalid_effect_retry}
+      {check, _} when is_atom(check) -> refuse(check)
+      _ -> refuse(:binding)
     end
+  end
+
+  @refusals %{
+    binding: "the binding does not match a retryable effect of this record",
+    effect: "the binding names no recorded effect",
+    accept_duplicate_risk:
+      "a model effect or an unconfirmed write requires accept_duplicate_risk: true",
+    reconcile_only: "the effect can only be reconciled",
+    intent: "the effect intent changed since the binding was read",
+    idempotency_key:
+      ":idempotency_key is missing or malformed; when the original attempt recorded no key, " <>
+        "pass a nonsecret visible-ASCII key of at most 512 bytes",
+    idempotency_key_mismatch: "the supplied :idempotency_key differs from the recorded key"
+  }
+
+  @doc false
+  def refusals, do: Map.keys(@refusals)
+
+  @doc false
+  def refuse(check) do
+    reason = Map.get(@refusals, check, @refusals.binding)
+    Logger.debug("ExAgent.Continuation.retry_effect/4 refused: " <> reason)
+    {:error, :invalid_effect_retry}
   end
 
   def preflight(%{"key" => [_, "agent", id]} = record, command, opts, store) do

@@ -2,6 +2,7 @@ defmodule ExAgent.ModelProfile do
   @moduledoc stability: :stable
   @moduledoc candidate_fields: [
                :file_references,
+               :forced_tool_choice,
                :reasoning_binding,
                :strict_output_modes,
                :strict_tools
@@ -17,6 +18,9 @@ defmodule ExAgent.ModelProfile do
   `c:ExAgent.Model.request_stream/4` callback, not a flag.
 
   - `supports_tools` — function tools and tool-based structured output.
+  - Candidate `forced_tool_choice` — the configured adapter can request required
+    or named tool use. The default is `false`. A tool-capable adapter can still
+    validate structured output and retry when the provider chooses to return text.
   - `supports_image_input` — user image attachments, used when projecting a handoff.
   - `supports_audio_input` — user audio attachments. The adapter checks each
     attachment against its supported MIME types and limits.
@@ -46,6 +50,7 @@ defmodule ExAgent.ModelProfile do
   """
 
   defstruct supports_tools: false,
+            forced_tool_choice: false,
             supports_image_input: false,
             supports_audio_input: false,
             file_references: [],
@@ -64,6 +69,7 @@ defmodule ExAgent.ModelProfile do
 
   @type t :: %__MODULE__{
           supports_tools: boolean(),
+          forced_tool_choice: boolean(),
           supports_image_input: boolean(),
           supports_audio_input: boolean(),
           file_references: [file_reference()],

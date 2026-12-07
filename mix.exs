@@ -63,6 +63,7 @@ defmodule ExAgent.MixProject do
       examples/demo.exs
       examples/dnd_session.exs
       examples/durable_approval.livemd
+      examples/event_supervisor.exs
       examples/external_retrieval.exs
       examples/flow_pipeline.exs
       examples/media.exs
@@ -104,7 +105,7 @@ defmodule ExAgent.MixProject do
   defp deps do
     [
       {:igniter, "~> 0.8", optional: true, runtime: false},
-      {:req_llm, "~> 1.31.0"},
+      {:req_llm, "~> 1.32.0"},
       # Sign the offline Bedrock qualification requests with ReqLLM's IAM backend.
       {:ex_aws_auth, "~> 1.6", only: :test, optional: true},
       {:req, "~> 0.7.4"},
@@ -121,6 +122,8 @@ defmodule ExAgent.MixProject do
       {:ecto, "~> 3.14 and >= 3.14.3", optional: true},
       {:nx, "~> 0.5 or ~> 1.0", optional: true},
       {:oban, "~> 2.24", optional: true},
+      # Calendar expressions for actor timers; the host chooses its zone database.
+      {:crontab, "~> 1.2", optional: true},
       {:telemetry, "~> 1.0"},
       # Optional host integrations: the MCP server Plug and Telemetry.Metrics
       # definitions compile only when the application brings these packages.
@@ -139,6 +142,8 @@ defmodule ExAgent.MixProject do
       {:ecto_sql, "~> 3.12", optional: true},
       {:postgrex, "~> 0.23.0", only: :test},
       {:stream_data, "~> 1.4", only: :test, runtime: false},
+      # IANA zone database for the calendar adapter's DST vectors.
+      {:tz, "~> 0.28.4", only: :test},
       {:dialyxir, "~> 1.4.8", only: [:dev, :test], runtime: false},
       {:ex_doc, "~> 0.40.4", only: :dev, runtime: false}
     ]
@@ -170,12 +175,16 @@ defmodule ExAgent.MixProject do
         "docs/guides/runtime-and-events.md",
         "docs/guides/durability-and-approvals.md",
         "docs/guides/coordination.md",
+        "docs/guides/actors.md",
+        "docs/guides/signals.md",
         "docs/guides/testing.md",
         "docs/guides/observability.md",
         "docs/guides/mcp.md",
         "docs/guides/recipes/continuation-jobs.md",
         "docs/guides/recipes/framework-integrations.md",
         "docs/guides/recipes/coordination-recipes.md",
+        "docs/guides/recipes/coordination-actors.md",
+        "docs/guides/recipes/reasoning.md",
         "docs/guides/recipes/external-retrieval.md",
         "docs/guides/recipes/mcp-continuation-binding.md",
         "docs/guides/recipes/otlp-isolated-transport.md",
@@ -196,29 +205,33 @@ defmodule ExAgent.MixProject do
       groups_for_extras: [
         "Start here": [
           "docs/home.md",
-          "docs/guides/mental-model.md",
           "docs/guides/getting-started.md",
+          "docs/guides/mental-model.md",
           "docs/guides/index.md"
         ],
         "Core guides": [
           "docs/guides/tools-and-output.md",
           "docs/guides/models-and-limits.md",
-          "docs/guides/skills.md",
-          "docs/guides/memory.md",
-          "docs/guides/troubleshooting.md"
-        ],
-        "Production and operations": [
           "docs/guides/runtime-and-events.md",
+          "docs/guides/testing.md",
+          "docs/guides/skills.md",
+          "docs/guides/memory.md"
+        ],
+        "Durability, coordination & operations": [
           "docs/guides/durability-and-approvals.md",
           "docs/guides/coordination.md",
-          "docs/guides/testing.md",
+          "docs/guides/actors.md",
+          "docs/guides/signals.md",
           "docs/guides/observability.md",
-          "docs/guides/mcp.md"
+          "docs/guides/mcp.md",
+          "docs/guides/troubleshooting.md"
         ],
-        Integrations: [
+        "Recipes & integrations": [
           "docs/guides/recipes/continuation-jobs.md",
           "docs/guides/recipes/framework-integrations.md",
           "docs/guides/recipes/coordination-recipes.md",
+          "docs/guides/recipes/coordination-actors.md",
+          "docs/guides/recipes/reasoning.md",
           "docs/guides/recipes/external-retrieval.md",
           "docs/guides/recipes/mcp-continuation-binding.md",
           "docs/guides/recipes/otlp-isolated-transport.md",

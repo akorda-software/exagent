@@ -39,6 +39,26 @@ defmodule ExAgent.ReqLLMTimeoutTest do
     end
   end
 
+  test "buffered Chat errors retain Retry-After for rate limits and overloads" do
+    for status <- [429, 503] do
+      {url, count, _} =
+        peer(fn socket, _ ->
+          reply(
+            socket,
+            status,
+            ~s({"error":{"message":"private-body"}}),
+            "Retry-After: 60\r\nX-Fixture: private-header\r\n"
+          )
+        end)
+
+      assert {:error, %RequestError{status: ^status, retry_after_ms: 60_000} = error} =
+               request(url, 1000)
+
+      assert Agent.get(count, & &1) == 1
+      refute inspect(error) =~ "private-"
+    end
+  end
+
   test "a direct streaming HTTP error exposes only its status and delay" do
     for status <- [400, 429] do
       {url, count, _} =

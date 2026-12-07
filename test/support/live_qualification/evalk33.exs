@@ -25,7 +25,7 @@ defmodule G3.EvalK33 do
     :ok = File.mkdir(artifacts)
     :ok = File.chmod(artifacts, 0o700)
     source = G3.Source.fingerprint()
-    "1.31.0" = to_string(Application.spec(:req_llm, :vsn))
+    "1.32.0" = to_string(Application.spec(:req_llm, :vsn))
 
     # Reserve 8,192 input tokens per 2,048-byte body (including message overhead)
     # at the higher long-context cache write rate and 64 output tokens at the

@@ -89,7 +89,7 @@ defmodule G3.EmbeddingsQualification do
 
     models = Enum.map(cases, &profile(&1, live))
     version = to_string(Application.spec(:req_llm, :vsn))
-    true = version == "1.31.0"
+    true = version == "1.32.0"
 
     for {name, model, _key} <- models do
       validator = if name == "rerank", do: ReqLLM.Rerank, else: ReqLLM.Embedding

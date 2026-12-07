@@ -1,4 +1,4 @@
-defmodule ExAgent.MCP.StreamableHTTP.Direct do
+defmodule ExAgent.HTTP.Direct do
   @moduledoc false
 
   # Finch publishes the request (including all of its headers) in telemetry.

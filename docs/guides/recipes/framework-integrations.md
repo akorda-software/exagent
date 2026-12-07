@@ -923,3 +923,100 @@ the outstanding durable backlog at the source. Broadway demand limits
 messages in flight through the pipeline. See
 [shared provider quotas](../models-and-limits.md#share-a-provider-quota-across-replicas)
 and [durable quota refusals](continuation-jobs.md#handle-provider-quota-refusals).
+
+## Coordinate a long-lived entity from domain events
+
+Start with `examples/event_supervisor.exs`, included in the Hex package.
+Run `EXAGENT_OFFLINE=1 mix run --no-start deps/exagent/examples/event_supervisor.exs`
+from a Mix project with ExAgent installed. The example supervises a
+`ExAgent.Coordination.Actors` runtime, activates an actor by key, and runs its
+model outside the signal handler with a `:job` directive. When the job slot
+is occupied, the actor receives `:directive_failed` with reason `:busy`.
+The result carries the job ID and returns to the active actor at the same
+key. This coordination is local to the node. Use the durable transaction
+below when the job has to survive a restart.
+
+Keep the entity state in the host's PostgreSQL Repo. A small Elixir function
+turns a domain event and the current state into a new state and a list of
+actions. For an order, payment and stock can arrive independently. Once both
+are confirmed, the transition can reserve one shipment. For a sensor, the
+transition can schedule work for a particular alarm episode.
+
+1. In a Repo transaction, record the event's trusted tenant, source, stable
+   ID and payload fingerprint. A matching redelivery reads the same receipt.
+   Quarantine a reused ID with different content. Lock the entity row, apply
+   the transition, and commit its state and Oban inserts together. Acknowledge
+   the broker after the outer commit. The row lock serializes processing. Use
+   source revisions or a deliberate lateness policy to decide what an older
+   event means to the entity.
+2. Admit an agent only when the transition needs one. Save the ID from
+   `Jobs.Durable.new_id/1` with the order and call `Jobs.Durable.start/5` in
+   the same Repo transaction. Commit approval and `Jobs.Durable.wake/2`
+   together. A host worker can read `Jobs.Durable.status/2` and deliver the
+   terminal outcome back as an event keyed by the job ID. Publish
+   `:recovery_required` to the entity as a separate, deduplicated event. The
+   entity waits for the eventual outcome before taking any action that needs
+   the review. Handle expiry as an explicit outcome. The job and entity have
+   separate lifetimes.
+
+   ```elixir
+   defmodule MyApp.OrderEvents do
+     alias ExAgent.Jobs.Durable
+
+     def ingest(repo, durable_jobs, event, agent_ref) do
+       repo.transaction(fn ->
+         case MyApp.Orders.record_receipt(repo, event) do
+           {:duplicate, receipt} ->
+             receipt
+
+           :fresh ->
+             order = MyApp.Orders.lock!(repo, event.tenant, event.order_id)
+             {next_order, actions} = MyApp.Orders.transition(order, event)
+             MyApp.Orders.save!(repo, next_order)
+
+             Enum.each(actions, fn
+               {:start_agent, prompt} ->
+                 job_id = Durable.new_id(86_400_000)
+                 MyApp.Orders.save_job_id!(repo, next_order.id, job_id)
+                 {:ok, _job} = Durable.start(durable_jobs, job_id, agent_ref, prompt, [])
+
+               {:enqueue_worker, changeset} ->
+                 Oban.insert!(changeset)
+             end)
+
+             :applied
+         end
+       end)
+     end
+   end
+   ```
+
+3. Keep one authority for each external write. A C7 tool can record an
+   approved proposal under its idempotency key and expose a read-only
+   reconciler. After an interrupted tool call, recover the expired claim,
+   call `Continuation.reconcile_tool/4`, and wake the same job. If the host
+   owns dispatch to the carrier, save the shipment operation ID before
+   sending and write its result with the state transition.
+   A recovered in-flight shipment queries the carrier by that key. If the
+   carrier has no result and the original request may still be running,
+   defer the lookup. If the window for that request expires without evidence,
+   park it for reconciliation.
+4. Persist timer deliveries with the episode generation. A timer can alert
+   once qualifying samples cover the interval. If the temperature returns
+   to normal first, record any excursion the samples have already confirmed
+   before closing that generation. Later timers for a closed generation are
+   stale. To group alerts, route camera events to an entity keyed by
+   warehouse and time window.
+
+The Oban row provides durable local delivery on the shared Repo. The host
+keeps the separate evidence needed to reconcile external effects. If you also
+publish to another broker, persist the publication intent and use an
+idempotent consumer on that boundary.
+
+Test a hard restart with a private database. Stop the worker VM after the
+simulated carrier commits and before the host stores confirmation. Start a
+second VM on the same database with
+[Oban Lifeline](continuation-jobs.md#recover-a-job-after-node-loss).
+Verify that the recovered delivery confirms the existing shipment and that the
+carrier recorded one booking. Size the production rescue window for the
+longest legitimate delivery.

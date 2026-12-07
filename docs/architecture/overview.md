@@ -20,6 +20,8 @@ every layer has a single clear owner and persistence boundary.
 | Server & Conversations | Supervised history/model state, bounded queue, backpressure, cancellation and events. | Authenticated namespaces, UI consumption and idle/eviction policy. |
 | Session | Participants, turn policy and a single writer of shared structured state. | Trusted state transitions, policy decisions and state codecs. |
 | Store & Continuation | Confirmed snapshots and atomic compare-and-swap continuation records. | Database lifecycle, reviewer authorization (`authorize/3`) and durable deployment. |
+| Coordination Actors *(candidate)* | Keyed supervision, bounded ingress, directive execution, restart budget, fenced checkpoints, calendar timers and topology reconciliation. | Pure `handle_signal/3` transitions, the checkpoint store lifecycle, re-arming volatile resources on `:recovered`, and reconciling external effects. |
+| Signals, Bus & Journal *(candidate)* | Local pattern fan-out with backpressure, `before_publish` policy, bounded volatile history and single-attempt webhooks. | Durable outbox, cross-node delivery, receiver deduplication and webhook reconciliation. |
 
 ```text
 Agent definition (%ExAgent{})
@@ -30,6 +32,8 @@ Agent definition (%ExAgent{})
 
 Server / Conversations → supervised runs & events → optional Store (ETS / Postgres)
 Session                → turns & shared state     → optional Store (ETS / Postgres)
+Actors (candidate)     → keyed signals & directives → optional CheckpointStore (ETS / Postgres)
+Bus / Journal          → domain signal fan-out      → host outbox for durability
 
 Events / :telemetry / OpenTelemetry → separate application-facing channels
 ```
@@ -70,5 +74,7 @@ processes and resources; it cannot roll back arbitrary external IO.
 Continue to [Tools and output](../guides/tools-and-output.md),
 [Models and limits](../guides/models-and-limits.md),
 [Durability and approvals](../guides/durability-and-approvals.md),
-[Coordination](../guides/coordination.md) or
+[Coordination](../guides/coordination.md),
+[Keyed actors and teams](../guides/actors.md),
+[Signals, Bus, Journal and webhooks](../guides/signals.md) or
 [Observability](../guides/observability.md).

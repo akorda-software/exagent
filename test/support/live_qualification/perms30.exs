@@ -34,7 +34,7 @@ defmodule G3.Perms30 do
     # fixed short inputs and the output caps, including Gemini thinking.
     reserved = Decimal.mult("0.01", admissions)
     true = Decimal.compare(cap, reserved) != :lt and Decimal.compare(cap, "0.30") != :gt
-    true = to_string(Application.spec(:req_llm, :vsn)) == "1.31.0"
+    true = to_string(Application.spec(:req_llm, :vsn)) == "1.32.0"
 
     models =
       for {spec, key, controls, max_tokens} <- @models do
@@ -52,7 +52,7 @@ defmodule G3.Perms30 do
     write(artifacts, "manifest.json", %{
       live: live,
       source: G3.Source.fingerprint(),
-      req_llm: "1.31.0",
+      req_llm: "1.32.0",
       catalog: to_string(Application.spec(:llm_db, :vsn)),
       models: Enum.map(models, &elem(&1, 2)),
       budget_usd: Decimal.to_string(cap, :normal),

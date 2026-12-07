@@ -329,6 +329,7 @@ defmodule ExAgent.Models.Fallback do
 
     %ModelProfile{
       supports_tools: all?.(:supports_tools),
+      forced_tool_choice: profiles != [] and all?.(:forced_tool_choice),
       supports_image_input: all?.(:supports_image_input),
       supports_audio_input: all?.(:supports_audio_input),
       file_references: common_file_references(profiles),

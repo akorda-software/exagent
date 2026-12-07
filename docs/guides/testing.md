@@ -21,7 +21,16 @@ cases, and score quality both offline (`mix exagent.eval`) and online
   (`ExAgent.Eval` / `mix exagent.eval`) and sample confirmed production runs
   asynchronously (`ExAgent.Eval.Online`) with optional OTLP log export.
 
-> #### Need exact cassette v1 JSON schemas or online queue measurements? {: .info}
+> #### Three levels of testing — start at Level 1 {: .tip}
+>
+> You do not need cassettes or evals on day one. Adopt each level as your
+> feature matures:
+>
+> | Level | Goal | Start at |
+> |---|---|---|
+> | **1. Unit tests (start here)** | Fast, 100% offline ExUnit tests for tools, outputs, streaming failures, quotas and actors | [Assert on the public result](#assert-on-the-public-result) |
+> | **2. Cassettes & bug capture** | Record real provider replies once, replay in CI, and turn production failures into tests | [Record and replay a stream](#record-and-replay-a-stream) |
+> | **3. Evals & optimization** | Score datasets in CI, catch quality regressions, sample production runs and optimize prompts | [Measure quality with evals](#measure-quality-with-evals) |
 >
 > For complete cassette matching rules, evaluator provenance fields and load
 > numbers, see [Runtime & ops contracts](llm/runtime-and-ops-contracts.md).
@@ -169,6 +178,12 @@ agent = ExAgent.new(model: model, rate_limiter: limiter, model_settings: [max_to
 {:ok, %{output: "first"}} = ExAgent.run(agent, "Review this.")
 ```
 
+> #### Level 2 — Cassettes, actor unit testing & production bug capture {: .info}
+>
+> Once your unit tests cover core logic, record real provider responses into
+> deterministic CI fixtures or turn real production failures into redacted
+> regression cases.
+
 ## Record and replay a stream
 
 `ExAgent.Fixture` records real buffered or streamed model interactions into
@@ -221,6 +236,28 @@ fragile call order. If two independent roots sharing the same cassette file
 produce identical request fingerprints, replay fails with
 `{:fixture_ambiguous, ...}` — pass `ExAgent.Fixture.with_label/2` on each root
 to disambiguate them cleanly.
+
+## Test coordination actors without processes
+
+**Candidate API.** An `ExAgent.Coordination.Actor` callback maps a signal and
+its data to new data and directives. `ExAgent.Coordination.Testing.run_handler/3`
+folds `handle_signal/3` over a list of signals and returns the final data and
+the directives in order, without starting a runtime:
+
+```elixir
+import ExAgent.Coordination.Testing
+
+failure = {:directive_failed, %{target: {:job, :sync}, reason: :busy}}
+{data, directives} = run_handler(FeedActor, FeedActor.init(:input), List.duplicate(failure, 3))
+assert directives == [{:stop, {:max_errors, 3}}]
+```
+
+`FeedActor` is the example actor defined in
+[Keyed actors](actors.md#stop-cleanly-cancel-actor-jobs-and-inspect-inventory).
+`assert_signal/3` waits for a Bus signal sent to the test process, like
+`assert_receive/3`. `mix exagent.gen.actor MyApp.Orders.OrderActor` generates
+an actor and a test in this style. See
+[Actor recipes](recipes/coordination-actors.md#test-and-generate-actors).
 
 ## Turn a production failure into a CI case
 
@@ -289,6 +326,11 @@ For bugs observed inside a durable continuation, fetch the authorized details
 by logical execution `id` with `ExAgent.Continuation.get(scope, id, diagnostics: true)`
 (where `record_id` is the separate lifetime CAS identity on the returned record)
 and pass them to `Eval.Case.from_run/2` with your redactor and expected answer.
+
+> #### Level 3 — Quality evaluations, online sampling & prompt optimization {: .info}
+>
+> Measure answer quality across datasets in CI, monitor live production
+> terminals asynchronously, verify prompt-cache stability and optimize prompts.
 
 ## Measure quality with evals
 

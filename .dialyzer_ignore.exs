@@ -10,7 +10,7 @@ common = [
   # The recursive update uses the supported MapSet.put/2 API.
   {"lib/exagent/continuation/frame/workflow.ex", :call_without_opaque, 170},
   # The retry cycle check reads its visited set via MapSet.member?/2.
-  {"lib/exagent/continuation/retry.ex", :call_without_opaque, 416},
+  {"lib/exagent/continuation/retry.ex", :call_without_opaque, 450},
   # The ledger cycle check reads its visited set via MapSet.member?/2.
   {"lib/exagent/continuation/scope_ledger.ex", :call_without_opaque, 374},
   # valid_path?/3 passes the result of MapSet.put/2 unchanged to the next step.
@@ -50,7 +50,7 @@ common = [
   # The host may supply Phoenix PubSub. Unsubscribe checks its availability first.
   {"lib/exagent/pubsub.ex", :unknown_function, 216},
   # Preserve the defensive invalid adapter response in the request boundary.
-  {"lib/exagent/run/model_request.ex", :pattern_match_cov, 525},
+  {"lib/exagent/run/model_request.ex", :pattern_match_cov, 527},
   # Preserve propagation of a reviewer error without a measurable partial.
   {"lib/exagent/tool/advisor.ex", :pattern_match_cov, 170},
   # The reference walk checks seen paths through MapSet.member?/2.
@@ -72,7 +72,7 @@ if System.otp_release() == "28" do
       # In Elixir 1.18 the inferred ref loses Task.ref() before classifier yield.
       {"lib/exagent/classifier.ex", :call_without_opaque, 425},
       # The entry to path_valid?/3 passes an empty MapSet built by MapSet.new/0.
-      {"lib/exagent/continuation/retry.ex", :call_without_opaque, 390},
+      {"lib/exagent/continuation/retry.ex", :call_without_opaque, 424},
       # Quota settlement yields the unmodified Task from its supervisor.
       {"lib/exagent/rate_limiter/shared.ex", :call_without_opaque, 228},
       # Registry lookup yields the unmodified Task from its supervisor.

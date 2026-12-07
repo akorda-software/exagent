@@ -47,6 +47,25 @@ defmodule ExAgent.Test.ContinuationTraceFixture do
     }
   end
 
+  def hibernated_memory(writer) do
+    hibernated_memory(writer, System.monotonic_time(:millisecond) + 1_000)
+  end
+
+  defp hibernated_memory(writer, deadline) do
+    case Process.info(writer, [:current_function, :status, :memory]) do
+      [current_function: fun, status: :waiting, memory: bytes]
+      when fun in [{:gen_server, :loop_hibernate, 4}, {:erlang, :hibernate, 3}] ->
+        bytes
+
+      other ->
+        assert System.monotonic_time(:millisecond) < deadline,
+               "writer did not hibernate within one second: #{inspect(other)}"
+
+        Process.sleep(1)
+        hibernated_memory(writer, deadline)
+    end
+  end
+
   def ask, do: Permissions.new!(default: :ask)
   def ref(id), do: %{"id" => id, "version" => "1"}
 

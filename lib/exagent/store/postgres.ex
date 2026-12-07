@@ -47,6 +47,10 @@ defmodule ExAgent.Store.Postgres do
   `{:error, {:store_migration_required, 4}}`. Rebuild the derived headers on
   existing tables with `rebuild_run_headers/1`.
 
+  Unified migration 2 installs the actor checkpoint relation in the first
+  schema on the Repo's search path. Actor claims and saves compare the
+  expected revision and writer token on the primary row.
+
   Durable turn admission requires SQL migration 5. It indexes one row per
   receipt, with the expiry watermark and receipt committed together.
 
@@ -137,6 +141,103 @@ defmodule ExAgent.Store.Postgres do
     {repo, table, _} = conf(config)
     FormatState.level(repo, table)
   end
+
+  @impl true
+  @doc false
+  def load_actor_checkpoint(config, key) do
+    {repo, table, _} = conf(config)
+
+    with {:ok, relation} <- checkpoint_relation(repo) do
+      sql = "SELECT revision, writer, data FROM #{relation} WHERE store_table = $1 AND key = $2"
+
+      case private_query(repo, sql, [table, key]) do
+        {:ok, %{rows: [[rev, writer, data]]}} -> {:ok, rev, writer, data}
+        {:ok, %{rows: []}} -> :not_found
+        error -> checkpoint_error(error)
+      end
+    end
+  end
+
+  @impl true
+  @doc false
+  def cas_actor_checkpoint(config, key, expected, writer, body) do
+    {repo, table, _} = conf(config)
+
+    if repo.in_transaction?() do
+      {:error, {:unsupported, :transactional_delivery}}
+    else
+      with {:ok, relation} <- checkpoint_relation(repo) do
+        case checkpoint_cas(repo, relation, [table, key, writer], expected, body) do
+          {:ok, %{num_rows: 1}} -> :ok
+          {:ok, %{num_rows: 0}} -> {:error, :conflict}
+          error -> checkpoint_error(error)
+        end
+      end
+    end
+  end
+
+  # Migration enrolls the first schema. A missing v2 relation must never fall
+  # through to a different tenant further along the Repo's search path.
+  defp checkpoint_relation(repo) do
+    sql = """
+    SELECT pg_catalog.quote_ident(pg_catalog.current_schema()),
+           pg_catalog.to_regclass(pg_catalog.quote_ident(pg_catalog.current_schema()) || '.exagent_schema_migrations') IS NOT NULL
+    """
+
+    with {:ok, %{rows: [[schema, true]]}} when is_binary(schema) <- private_query(repo, sql, []),
+         {:ok, %{rows: [[version, snap, mem]]}} when is_integer(version) and version >= 2 <-
+           private_query(
+             repo,
+             "SELECT version, snapshot_table, memory_table FROM #{schema}.exagent_schema_migrations WHERE singleton",
+             []
+           ) do
+      {:ok, schema <> "." <> ExAgent.Migration.actor_checkpoint_table(snap, mem)}
+    else
+      {:ok, %{rows: [[schema, false]]}} when is_binary(schema) ->
+        {:error, {:unified_migration_required, 2}}
+
+      {:ok, %{rows: []}} ->
+        {:error, {:unified_migration_required, 2}}
+
+      {:ok, %{rows: [[version, _, _]]}} when is_integer(version) and version < 2 ->
+        {:error, {:unified_migration_required, 2}}
+
+      {:error, _} = error ->
+        checkpoint_error(error)
+
+      _ ->
+        {:error, :checkpoint_store_failed}
+    end
+  end
+
+  defp checkpoint_cas(repo, relation, key, :absent, body) when is_binary(body) do
+    private_query(
+      repo,
+      """
+      INSERT INTO #{relation} (store_table, key, writer, revision, data)
+      VALUES ($1, $2, $3, 1, $4) ON CONFLICT (store_table, key) DO NOTHING
+      """,
+      key ++ [body]
+    )
+  end
+
+  defp checkpoint_cas(repo, relation, key, {rev, token}, body) do
+    {assignment, data} = if body == :claim, do: {"", []}, else: {", data = $6", [body]}
+
+    private_query(
+      repo,
+      """
+      UPDATE #{relation} SET revision = revision + 1, writer = $3#{assignment}
+      WHERE store_table = $1 AND key = $2 AND revision = $4 AND writer = $5
+      """,
+      key ++ [rev, token] ++ data
+    )
+  end
+
+  defp checkpoint_error({:error, %{postgres: %{code: :undefined_table}}}),
+    do: {:error, {:unified_migration_required, 2}}
+
+  defp checkpoint_error(_), do: {:error, :checkpoint_store_failed}
 
   @impl true
   @doc false

@@ -640,7 +640,7 @@ defmodule ExAgent.Mix.Doctor do
       format_check(level, version)
     ]
 
-    if status == :ok, do: checks ++ [maintenance_check(repo, table)], else: checks
+    if version in 1..target, do: checks ++ [maintenance_check(repo, table)], else: checks
   rescue
     _ ->
       [

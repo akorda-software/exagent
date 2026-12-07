@@ -23,7 +23,7 @@ defmodule ExAgent.Test.LiveCitations do
                 "JSONPlaceholder Guide on #{@host}. " <> @question
 
   def qualify(spec, mode) do
-    assert Application.spec(:req_llm, :vsn) == ~c"1.31.0"
+    assert Application.spec(:req_llm, :vsn) == ~c"1.32.0"
     key = System.fetch_env!(spec.key)
     stock = fetch(spec, mode, key)
     assert %StockResponse{finish_reason: :stop} = stock
@@ -224,7 +224,7 @@ defmodule ExAgent.Test.LiveCitations do
     assert StockResponse.sources(stock) == []
     assert StockResponse.annotations(stock) == []
     assert citations == []
-    "native document citation observed, zero citations retained by stock ReqLLM 1.31.0"
+    "native document citation observed, zero citations retained by stock ReqLLM 1.32.0"
   end
 
   defp document_url?(url) when is_binary(url) do

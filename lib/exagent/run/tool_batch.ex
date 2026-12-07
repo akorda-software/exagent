@@ -497,6 +497,7 @@ defmodule ExAgent.Run.ToolBatch do
           success: part.status == :succeeded
         }
         |> Map.merge(state.tool_program_step || %{})
+        |> ExAgent.Jobs.Durable.ToolModel.mark(state.model)
 
       ExAgent.Telemetry.execute([:tool, :stop], %{duration: duration}, metadata)
     end)

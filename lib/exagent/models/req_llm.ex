@@ -97,9 +97,11 @@ defmodule ExAgent.Models.ReqLLM do
 
   - **Anthropic.** Signed `thinking` and `redacted_thinking` blocks are stored in
     the response continuation and replayed byte for byte with the same
-    `tool_use.input`. With `:enabled`, a forced tool choice becomes `auto`
-    (stock would silently drop thinking), and the loop's output retries enforce
-    required output. A fixed thinking budget that does not fit `max_tokens`
+    `tool_use.input`. With `:enabled`, or when the model rejects forced tool
+    choice, required tool output uses `auto`. The loop's output retries enforce
+    required output. An inline catalogue model can declare
+    `capabilities.tools.forced_choice` for a host-qualified endpoint.
+    A fixed thinking budget that does not fit `max_tokens`
     rejects with `{:unsupported, :thinking_budget}` instead of stock's silent
     enlargement. Native output, when the catalogue declares `json.schema`,
     sends `output_config.format` with a copy of the schema reduced to what
@@ -831,6 +833,7 @@ defmodule ExAgent.Models.ReqLLM do
       %{
         default
         | supports_tools: tools?,
+          forced_tool_choice: tools? and forced_tool_choice?(model, resolved),
           supports_image_input: :image in input,
           supports_audio_input:
             HistoryCodec.supports_audio_input?(resolved.provider, model.profile, input),
@@ -1843,7 +1846,7 @@ defmodule ExAgent.Models.ReqLLM do
        [
          base_url: route.base_url,
          tools: tools,
-         tool_choice: tool_choice(model, params),
+         tool_choice: tool_choice(model, resolved, params),
          max_retries: 0,
          telemetry: [payloads: :none],
          json_repair: false,
@@ -1922,28 +1925,30 @@ defmodule ExAgent.Models.ReqLLM do
     end
   end
 
-  # Reasoning endpoints reject forced tool use (Claude 5.x returns 400 for
-  # `any`/named choices, and stock Anthropic silently drops thinking for a named
-  # one). Keep `auto`: the loop retries a text answer that skipped the output
-  # tool, and never executes calls on the final step.
-  defp tool_choice(%{reasoning_mode: :enabled, profile: profile}, params)
-       when profile in [:openrouter_chat_tools_v1, :anthropic_messages_v1] do
-    case tool_choice(params) do
-      choice when choice in [:auto, :none] -> choice
-      _forced -> :auto
+  defp forced_tool_choice?(%{reasoning_mode: :enabled, profile: profile}, _resolved)
+       when profile in [:openrouter_chat_tools_v1, :anthropic_messages_v1],
+       do: false
+
+  defp forced_tool_choice?(_model, resolved), do: ModelSpec.forced_tool_choice?(resolved)
+
+  defp tool_choice(model, resolved, params) do
+    choice = tool_choice(params)
+
+    cond do
+      choice in [:auto, :none] ->
+        choice
+
+      not forced_tool_choice?(model, resolved) ->
+        :auto
+
+      # Stock Gemini reads named choices in the function form.
+      model.profile == :gemini_v1 and is_map(choice) ->
+        %{type: "function", function: %{name: choice.name}}
+
+      true ->
+        choice
     end
   end
-
-  # Stock Gemini only reads a named choice in the function form; any other map
-  # would silently become AUTO.
-  defp tool_choice(%{profile: :gemini_v1}, params) do
-    case tool_choice(params) do
-      %{type: "tool", name: name} -> %{type: "function", function: %{name: name}}
-      choice -> choice
-    end
-  end
-
-  defp tool_choice(_model, params), do: tool_choice(params)
 
   # The final step keeps tool definitions visible (providers can reject tool
   # history without them) and only lets the model answer.

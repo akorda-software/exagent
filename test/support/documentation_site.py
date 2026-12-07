@@ -60,7 +60,7 @@ def main(root):
 
     internal = ["roadmap", "design", "r4-implementation", "r5-implementation",
                 "r6-implementation", "r7-mcp-implementation", "release-scope",
-                "production-acceptance", "jido-comparison", "framework-direction",
+                "production-acceptance", "framework-direction",
                 "verification", "dependencies", "real-consumer-e2e", "testing-audit",
                 "execution-flow", "environment", "releasing", "backend-evaluation",
                 "handoff", "changelog"]

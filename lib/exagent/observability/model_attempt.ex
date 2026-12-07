@@ -107,6 +107,7 @@ defmodule ExAgent.Observability.ModelAttempt do
       telemetry_span_context: Run.new_id("span")
     }
 
+    metadata = ExAgent.Jobs.Durable.ToolModel.mark(metadata, model)
     {span, owned_span} = spans(trace, identity, stream?)
     capture_response? = owned_span != nil and not Map.get(observation, :stream_guard?, false)
     {metadata, {span, owned_span, capture_response?}}

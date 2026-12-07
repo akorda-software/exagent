@@ -35,6 +35,10 @@ defmodule ExAgent.Mix.MCPLockTest do
       "inventory" => {__MODULE__, :source, [self(), opts]}
     })
 
+    # The task requires a compiled host. Satisfy that prerequisite at the real
+    # project root before using a temporary directory for the lock and Doctor.
+    Mix.Task.run("compile")
+
     File.cd!(dir, fn ->
       assert_raise Mix.Error, ~r/endpoint ID/, fn -> Lock.run(["../inventory"]) end
       refute_received :read_source

@@ -150,18 +150,27 @@ build_snapshot_package() (
 )
 
 run_partitioned_suite() {
-  local partition tree status result=0 schedulers per_vm started=$SECONDS
+  local partition tree status result=0 cpus per_vm online limit started=$SECONDS
   local -a pids=()
   printf '\n[suite]\n'
   prepare_partition_trees
   run package-reference build_snapshot_package
 
-  if [[ ! -v ERL_FLAGS ]]; then
-    schedulers=$(nproc)
-    per_vm=$(( schedulers / partitions ))
-    if (( per_vm < 1 )); then per_vm=1; fi
-    local -x ERL_FLAGS="+S $per_vm:$per_vm"
+  cpus=$(nproc)
+  per_vm=$(( cpus / partitions ))
+  if (( per_vm < 1 )); then per_vm=1; fi
+  online=$(elixir -e 'IO.puts(System.schedulers_online())')
+  if (( online > per_vm )); then
+    # Apply the absolute share after any inherited scheduler count or percentage.
+    limit="+S $per_vm:$per_vm +SP 100:100"
+    if [[ -n ${ERL_ZFLAGS:-} ]]; then
+      local -x ERL_ZFLAGS="$ERL_ZFLAGS $limit"
+    else
+      local -x ERL_FLAGS="${ERL_FLAGS:-} $limit"
+    fi
   fi
+  printf '\nPartition runtime (%s CPUs, %s partitions):\n' "$cpus" "$partitions" >> "$evidence/runtime.txt"
+  elixir --version >> "$evidence/runtime.txt"
 
   trap '
     if [[ -n "${pids[*]:-}" ]]; then

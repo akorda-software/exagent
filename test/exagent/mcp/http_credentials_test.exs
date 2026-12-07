@@ -3,7 +3,7 @@ defmodule ExAgent.MCP.HTTPCredentialsTest do
   import ExUnit.CaptureLog
 
   alias ExAgent.MCP.{Client, Server}
-  alias ExAgent.MCP.StreamableHTTP.Direct
+  alias ExAgent.HTTP.Direct
   alias ExAgent.Test.{DocumentationSnippet, MCPHTTPServer, MCPServerEndpoint}
 
   @principal %{"id" => "inventory-reader", "version" => "1"}

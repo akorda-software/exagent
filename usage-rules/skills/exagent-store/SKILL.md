@@ -87,7 +87,13 @@ config = Map.merge(binding, %{
 - Unified version 1 includes C7 run headers and keyed receipts. For 2.x
   journals, run `Store.Postgres.rebuild_run_headers/1` and
   `Store.Postgres.verify_run_headers/1` on each enrolled table before writers
-  and Recovery. `mix exagent.upgrade --yes` (candidate) prepares pinned files.
+  and Recovery. Unified version 2 adds `exagent_actor_checkpoints` (or
+  `exagent_actor_checkpoints_2`/`_3` automatically if `:table` or
+  `:memory_table` already uses that name) for the
+  PostgreSQL actor `ExAgent.Coordination.Actors.CheckpointStore` (candidate):
+  `ExAgent.Migration.up(version: 2)` / `ExAgent.Migration.down(version: 1)`;
+  roll back only after retiring actor writers and emptying that table.
+  `mix exagent.upgrade --yes` (candidate) prepares pinned files.
 - A custom Store uses the public snapshot codecs and exact physical callback
   keys. Confirm an inventory is empty before returning `{:ok, []}`.
 

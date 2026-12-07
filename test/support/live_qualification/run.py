@@ -11,6 +11,9 @@ Suites:
   perms30                  fixed synthetic permission cases on three direct models
   models30                 Luna Flex fallback and Gemini tool history probes
   fork31                   closed history forks on Haiku 5.5 and GPT-6 Luna
+  coord32                  keyed actors and workflow recovery on Anthropic Haiku 5.5
+  coordload32              concurrent coordination, private PostgreSQL and crash probes
+  stress32                 long-running agent core on direct Anthropic Haiku 5.5
   toolsearch33             fixed bridge and cache reads on Haiku 5.5 and GPT-6 Luna
   evalk33                  one simulated conversation with Haiku 5.5
 
@@ -19,6 +22,7 @@ from everything it prints. Without --live or --offline-check nothing runs.
 """
 
 import argparse
+from contextlib import nullcontext
 import json
 import os
 import pathlib
@@ -124,6 +128,9 @@ def main():
             "erase30",
             "models30",
             "fork31",
+            "coord32",
+            "coordload32",
+            "stress32",
             "toolsearch33",
             "evalk33",
         ],
@@ -131,6 +138,21 @@ def main():
     )
     parser.add_argument("--providers", default="openai")
     opts, args = parser.parse_known_args()
+    cluster = nullcontext({})
+    if opts.suite == "coordload32":
+        from importlib.util import module_from_spec, spec_from_file_location
+
+        pg = argparse.ArgumentParser(add_help=False)
+        pg.add_argument("--pg-bin")
+        pgopts, args = pg.parse_known_args(args)
+        cases = args[args.index("--cases") + 1].split(",") if "--cases" in args else None
+        if cases is None or "topology_crash_pg" in cases:
+            if not pgopts.pg_bin:
+                pg.error("topology_crash_pg requires --pg-bin pointing to PostgreSQL 18")
+            spec = spec_from_file_location("private_pg", ROOT.parent / "postgres_acceptance/run.py")
+            module = module_from_spec(spec)
+            spec.loader.exec_module(module)
+            cluster = module.private_pg18(pgopts.pg_bin)
     live = "--live" in args
     assert not (live and "--offline-check" in args)
     # The child runs from the repository root: paths are the caller's.
@@ -164,9 +186,9 @@ def main():
     elif opts.suite == "toolsearch33":
         providers = ["anthropic", "openai"]
         assert not live or opts.dotenv, "live toolsearch33 requires --dotenv"
-    elif opts.suite == "evalk33":
+    elif opts.suite in ("coord32", "coordload32", "stress32", "evalk33"):
         providers = ["anthropic"]
-        assert not live or opts.dotenv, "live evalk33 requires --dotenv"
+        assert not live or opts.dotenv, f"live {opts.suite} requires --dotenv"
     elif opts.suite in ("integration", "citations"):
         supported = KEYS if opts.suite == "integration" else ("openai", "anthropic", "google")
         providers = [p.strip() for p in opts.providers.split(",") if p.strip()]
@@ -206,7 +228,7 @@ def main():
             secrets.append(available[key])
     elif live:
         names = [KEYS[p] for p in providers]
-        values = {} if opts.suite in ("media", "wave28", "pricing29", "perms30", "erase30", "models30", "fork31", "toolsearch33", "evalk33") else {
+        values = {} if opts.suite in ("media", "wave28", "pricing29", "perms30", "erase30", "models30", "fork31", "coord32", "coordload32", "stress32", "toolsearch33", "evalk33") else {
             n: os.environ[n] for n in names if os.environ.get(n)
         }
         missing = [n for n in names if n not in values]
@@ -248,14 +270,18 @@ def main():
             "erase30": "erase30.exs",
             "models30": "models30.exs",
             "fork31": "fork31.exs",
+            "coord32": "coord32.exs",
+            "coordload32": "coordload32.exs",
+            "stress32": "stress32.exs",
             "toolsearch33": "toolsearch33.exs",
             "evalk33": "evalk33.exs",
         }.get(opts.suite, "entry.exs")
         command = ["mix", "run", str(ROOT / entry), *args]
 
-    result = subprocess.run(
-        command, cwd=REPO, env=env, capture_output=True, text=True, timeout=1800
-    )
+    with cluster as pg_env:
+        result = subprocess.run(
+            command, cwd=REPO, env={**env, **pg_env}, capture_output=True, text=True, timeout=1800
+        )
     output = result.stdout + result.stderr
     for secret in secrets:
         output = output.replace(secret, "[REDACTED]")

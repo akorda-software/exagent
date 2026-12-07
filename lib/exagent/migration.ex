@@ -6,14 +6,20 @@ defmodule ExAgent.Migration do
   **Stability — Stable.**
 
   Call from a transactional host Ecto migration. A fresh installation or
-  enrollment of a 2.x schema pins version 1 on the way up and 0 on the way down.
+  enrollment of a 2.x schema pins version 2 on the way up and 0 on the way down.
 
-      def up, do: ExAgent.Migration.up(version: 1)
+      def up, do: ExAgent.Migration.up(version: 2)
       def down, do: ExAgent.Migration.down(version: 0)
 
   The version sequence is append-only. Once a version is published, its DDL
   stays fixed in both directions. Schema changes use a new version. Pin the
   version in the migration file so it can be replayed with later releases.
+
+  Version 2 installs the shared actor checkpoint relation (`exagent_actor_checkpoints`,
+  or `exagent_actor_checkpoints_2` / `exagent_actor_checkpoints_3` automatically when
+  `:table` or `:memory_table` already occupies that name). On an enrolled
+  version 1 database pin `up(version: 2)` and `down(version: 1)` with the
+  same table options. Rollback requires an empty actor checkpoint relation.
 
   Version 1 installs the Store schema including the pending timer and retention
   indexes, and the Jobs, Budget, RateLimiter, Memory, ResultStore and follow-up
@@ -47,10 +53,11 @@ defmodule ExAgent.Migration do
   alias ExAgent.UsageLimits.Budget.Postgres, as: Budget
 
   @compile {:no_warn_undefined, [Ecto.Migration, Budget, Quota, ResultStore]}
-  @version 1
+  @version 2
   @snapshots "exagent_snapshots"
   @memory "exagent_memory"
   @ledger "exagent_schema_migrations"
+  @checkpoints "exagent_actor_checkpoints"
   @shared ~w(exagent_jobs exagent_quota_cooldowns exagent_quota_attempts
     exagent_spend_budget_thresholds exagent_spend_budget_reservations
     exagent_spend_budget_accounts exagent_tool_results) ++ [FollowUps.table()]
@@ -109,6 +116,16 @@ defmodule ExAgent.Migration do
     {table, memory_table}
   end
 
+  @doc false
+  @spec actor_checkpoint_table(String.t(), String.t()) :: String.t()
+  def actor_checkpoint_table(table, memory) do
+    cond do
+      @checkpoints not in [table, memory] -> @checkpoints
+      (@checkpoints <> "_2") not in [table, memory] -> @checkpoints <> "_2"
+      true -> @checkpoints <> "_3"
+    end
+  end
+
   defp schedule(direction, opts, default) do
     opts =
       Options.validate!(opts, "Migration",
@@ -162,12 +179,48 @@ defmodule ExAgent.Migration do
        when enrolled != table or enrolled_memory != memory,
        do: raise(ArgumentError, "the unified schema uses different table options")
 
-  defp migrate(repo, nil, :up, 1, table, memory), do: enroll(repo, table, memory)
+  defp migrate(repo, nil, :up, target, table, memory) when target in 1..2 do
+    enroll(repo, table, memory)
+    if target == 2, do: install_actor_checkpoints(repo, table, memory)
+  end
+
+  defp migrate(repo, %{version: 1, table: table, memory: memory}, :up, 2, _, _),
+    do: install_actor_checkpoints(repo, table, memory)
+
+  defp migrate(repo, %{version: 2, table: table, memory: memory} = state, :down, target, _, _)
+       when target < 2 do
+    checkpoints = actor_checkpoint_table(table, memory)
+    lock!(repo, checkpoints)
+    assert_empty!(repo, checkpoints)
+    query!(repo, "DROP TABLE #{quote_name(checkpoints)}")
+    query!(repo, "UPDATE #{@ledger} SET version = 1 WHERE singleton")
+    if target == 0, do: unenroll(repo, state)
+  end
 
   defp migrate(repo, state, :down, 0, _table, _memory) when not is_nil(state),
     do: unenroll(repo, state)
 
   defp migrate(_, _, _, _, _, _), do: :ok
+
+  defp install_actor_checkpoints(repo, table, memory) do
+    checkpoints = actor_checkpoint_table(table, memory)
+
+    if relation_exists?(repo, checkpoints),
+      do: raise(ArgumentError, "the actor checkpoint table name is already in use")
+
+    query!(repo, """
+    CREATE TABLE #{quote_name(checkpoints)} (
+      store_table text NOT NULL,
+      key bytea NOT NULL CHECK (octet_length(key) = 32),
+      revision bigint NOT NULL CHECK (revision > 0),
+      writer bytea NOT NULL CHECK (octet_length(writer) = 16),
+      data bytea NOT NULL,
+      PRIMARY KEY (store_table, key)
+    )
+    """)
+
+    query!(repo, "UPDATE #{@ledger} SET version = 2 WHERE singleton")
+  end
 
   defp enroll(repo, table, memory) do
     stores = store_tables(table)

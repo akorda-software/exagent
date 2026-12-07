@@ -18,10 +18,20 @@ LLM calls into strongly typed building blocks your application can trust.
   limits, tool search and Docker sandboxes onto the same tool list without
   rewriting a single tool.
 
-> #### Need exhaustive schema rules or edge-case contracts? {: .info}
+> #### How to read this guide {: .tip}
 >
-> For full JSON Schema validation vocabularies, exact error tuples and internal
-> capability hooks, see [Tools & models contracts](llm/tools-and-models-contracts.md).
+> You only need **Part 1** to build most agents. Jump to later parts when a
+> concrete requirement comes up:
+>
+> | Part | What you will learn | Start at |
+> |---|---|---|
+> | **1. Basics (start here)** | Define tools with `deftool` / `tool_plain`, run the tool loop, return Ecto structs, declare effects & handle errors | [Define a tool](#define-a-tool) |
+> | **2. Safety & production controls** | Argument-aware permissions, concurrency/timeouts, multimodal returns, capabilities, guardrails & loop guards | [Match permissions against tool arguments](#match-permissions-against-tool-arguments) |
+> | **3. Pipelines, search & sandboxes** | Run tools without a model *(candidate)*, defer large MCP catalogues, chain tool programs & Docker sandboxes | [Compose tools without a model](#compose-tools-without-a-model) |
+> | **4. Advanced structured output** | Plain JSON Schemas, compact/lenient repair, unions, checks, dynamic schemas, semantic streaming, strict modes & overrides | [Return a JSON object without Ecto](#return-a-json-object-without-ecto) |
+>
+> For exhaustive JSON Schema vocabularies, exact error tuples and internal hooks,
+> see [Tools & models contracts](llm/tools-and-models-contracts.md).
 
 ## Define a tool
 
@@ -159,6 +169,11 @@ loop always does the right thing:
 Prefer `{:tool_error, "Order #99 not found"}` for expected domain outcomes the
 model should reason about, `{:error, reason}` for infrastructure outages, and
 `{:unknown, reason}` when an HTTP write timed out after leaving your process.
+
+> #### Part 2 — Safety, permissions & production controls {: .info}
+>
+> Everything below layers access control, execution caps, guardrails and loop
+> protection onto the same tools you defined above.
 
 ## Match permissions against tool arguments
 
@@ -478,6 +493,74 @@ ExAgent.new(model: model, tools: tools, capabilities: [limit, guard])
 Combine `OutputLimit` with [context compaction](models-and-limits.md#compact-long-conversations)
 for long multi-turn conversations.
 
+> #### Part 3 — Standalone pipelines, tool search & sandboxes {: .info}
+>
+> Reach for these sections when you want to run ExAgent tools directly without
+> an LLM, manage 80+ deferred MCP tools, or isolate untrusted code execution.
+
+## Compose tools without a model
+
+**Candidate API.** Sometimes your Elixir code already knows which tool(s) to
+call, and you want the exact same argument validation, permissions, timeouts
+and honest effect receipts without invoking an LLM:
+
+| When | Use | What survives owner loss |
+|---|---|---|
+| One volatile action | `ExAgent.Tool.execute/3` | External effects may survive. The caller owns the receipt. |
+| Independent actions | `ExAgent.Tool.execute_many/2` | Same volatile lifetime. Up to 64 entries, with 1–32 running at once. |
+| Each action needs earlier results | `ExAgent.Tool.chain/3` | Same volatile lifetime. Up to 32 linear steps. |
+| Resume a sequence or fan-out | `ExAgent.Coordination.ToolStep.new/4` in Composition or Flow | A continuation Store records intents and confirmed steps under C7. |
+
+**1. Run a single tool and inspect its receipt:**
+
+```elixir
+[convert] = DocumentationTools.tools()
+{:ok, receipt} = ExAgent.Tool.execute(convert, %{kilometres: 3})
+%{status: :succeeded, content: 3_000} = receipt
+```
+
+- `execute/3` returns `{:ok, receipt}` for every operational outcome. Check
+  `receipt.status` for `:succeeded`, `:tool_error`, `:validation_error`,
+  `:failed`, `:unknown` or `:not_executed`.
+- **Honest timeouts:** Denial or admission timeout reports `:not_executed`; a
+  timeout after dispatch reports `:unknown` (reconcile the external service
+  before retrying a write). Unknown usage stays `nil`.
+- **Timeouts & retries:** The default tool timeout is 30 s. Pass `:timeout` to
+  cap the declared timeout, `:deadline` for absolute monotonic ms, and
+  `:attempts` to retry a declared `:read` tool after a failed or unknown result.
+
+**2. Run batches (`execute_many/2`) or linear chains (`chain/3`) with compensation:**
+
+```elixir
+with {:ok, first} <- ExAgent.Tool.execute_many([{convert, %{kilometres: 1}}]),
+     {:ok, second} <- ExAgent.Tool.execute_many([{convert, %{kilometres: 2}}]) do
+  Enum.map(first.receipts ++ second.receipts, & &1.content)
+end
+```
+
+- **Return shape:** Both helpers return `{:ok, report}` on full success and
+  `{:error, report}` otherwise. `report.receipts` preserves input order;
+  `confirmed`, `failed`, `unknown` and `not_started` list zero-based indices.
+- **Automatic reverse compensation:** Attach `compensate: {undo_tool, args_fun}`
+  to a batch entry `{tool, args, compensate: ...}` or a chain step
+  `{tool, args_fun, compensate: ...}` (keep mappers pure and put effects in
+  tools). On failure, ExAgent compensates each confirmed effect once in reverse
+  confirmation order and records undo receipts in `report.compensations` (an
+  uncertain undo stays uncertain).
+- **Failure policy:** `:collect` (default) runs every entry; `:fail_fast`
+  drains the current wave and skips later waves. If a result was omitted for
+  retention reasons, its receipt still tells you whether the effect confirmed.
+
+**3. Make a function tool durable inside a workflow (`ToolStep`):**
+
+Wrap a tool with `ExAgent.Coordination.ToolStep.new("convert", convert, refs)`
+(supplying versioned `:definition` and `:policy` references) and pass it as a
+leaf to `Composition` or `Flow` with a JSON object string prompt. Successful
+steps pass the JSON text of their content to the next step (use a versioned
+input mapper for other shapes); any non-success fails the leaf under the
+enclosing workflow's C7 recovery rules (see
+[Durability and approvals](durability-and-approvals.md)).
+
 ## Offer a large catalogue on demand
 
 Sending 80+ tool definitions (for instance, from multiple MCP servers) wastes
@@ -598,6 +681,13 @@ relies on Docker's kernel isolation boundary. Keep secrets out of mounted files
 and environment variables, and read
 [Tools & models contracts](llm/tools-and-models-contracts.md) for the full
 Docker hardening checklist, Jobs integration and lost-result reconciliation.
+
+> #### Part 4 — Advanced structured output {: .info}
+>
+> Start with [Return an Ecto struct](#return-an-ecto-struct) above for everyday
+> apps. Use this section when you need plain JSON Schemas, compact/lenient
+> repair for smaller models, typed unions, semantic streaming previews, strict
+> wire modes or per-run overrides.
 
 ## Return a JSON object without Ecto
 

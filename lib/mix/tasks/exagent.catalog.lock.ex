@@ -38,6 +38,10 @@ defmodule Mix.Tasks.Exagent.Catalog.Lock do
     result =
       case args do
         [] ->
+          unless Path.dirname(Mix.Project.project_file()) == File.cwd!() do
+            Mix.raise("Run mix exagent.catalog.lock from the active Mix project root.")
+          end
+
           Mix.Task.run("compile")
           CatalogLock.write(app, "priv/exagent/catalog.lock", &warn_unpinned/1)
 

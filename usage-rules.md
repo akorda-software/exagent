@@ -18,9 +18,10 @@ module docs before using a member, option, field, variant or Mix switch.
 | Tool schema and callback, function tool constraints, permissions, typed output | `exagent-tools` |
 | Cloud or local models, retries, quotas, spend and context | `exagent-models` |
 | Stateful chat, admission, demand events, approval UI | `exagent-server` |
-| Background work, notices, Oban recovery | `exagent-jobs` |
+| Background work, optional FIFO queue, notices, Oban recovery | `exagent-jobs` |
 | Store, migrations, persisted continuations, dirty saves | `exagent-store` |
-| Delegated agent, scoped child, handoff, durable workflow | `exagent-coordination` |
+| Delegated agent, subagent catalog, scoped child, handoff, durable workflow, tool step | `exagent-coordination` |
+| Keyed actors, checkpoints, cron calendar, topologies, signals, Bus, Journal, webhooks | `exagent-actors` |
 | Participant turns, shared state, state codec | `exagent-session` |
 | TestModel, ExUnit, Eval fixtures, replay, bounded prompt optimization | `exagent-test` |
 | MCP clients, tools, protocol, durable identity | `exagent-mcp` |
@@ -43,7 +44,7 @@ module docs before using a member, option, field, variant or Mix switch.
 | `ExAgent.resume/3` | `ExAgent.resume(agent_or_catalog, ref, continuation: config)` returns the same result shape as a run. Bind the trusted definition, policy and model to the authorized Store and revision. |
 | `ExAgent.Store.scoped/2`, `ExAgent.Store.namespace/1` | Scope the backend with a host-owned nonempty UTF-8 namespace. Read the namespace from the opaque scoped value. A nil namespace uses legacy unscoped keys. |
 | `ExAgent.Catalog.new/1`, `ExAgent.Catalog.cast/1`, `ExAgent.Catalog.resolve/2` | Build from versioned host entries. Cast returns `{:ok, catalog}` or `:error`. Resolve a saved identity to `{:ok, entry}` or `{:error, reason}`. |
-| `ExAgent.Migration.up/1`, `ExAgent.Migration.down/1` | In a host Ecto migration, pin `version: 1` up and `version: 0` down for a fresh or 2.x install. Both return `:ok` when queued in the migration. |
+| `ExAgent.Migration.up/1`, `ExAgent.Migration.down/1` | In a host Ecto migration, pin explicit versions (`version: 1` for core tables, `version: 2` to add `exagent_actor_checkpoints`; `version: 0` down for a fresh or 2.x install). Both return `:ok` when queued in the migration. |
 
 ### Candidate structured output
 
@@ -127,6 +128,67 @@ module docs before using a member, option, field, variant or Mix switch.
   to record schema acceptance, repairs, retries, instruction bytes and latency
   across the supported profile modes.
 
+### 3.2.0 additions: keyed actors, signals, model-free tools, Jobs FIFO and ReqLLM 1.32
+
+- **Stable `ExAgent.Jobs` FIFO queue:** pass `max_queued:` (default `0`,
+  per-node FIFO) and optional `:store_label` to `ExAgent.Jobs.start_link/1`.
+  Opted-in hosts handle `:queued` in `%ExAgent.Jobs.Job{}` snapshots and
+  `"queued"` in submission tools. The deadline and `started_at` start at
+  admission and notification slots are reserved at admission. Retiring a keyed
+  actor cancels its queued jobs with `effect: :not_started` (in-flight
+  interruptions stay `effect: :unknown`). Use `ExAgent.RateLimiter`
+  `concurrency:` for LLM bursts and `ExAgent.Jobs.Durable` for cross-replica
+  persistence.
+- **Model-free tools (candidate):** run local function tools without an LLM via
+  `ExAgent.Tool.execute/3` (candidate) (`{:ok, %ExAgent.Tool.Receipt{}}` (candidate)),
+  `ExAgent.Tool.execute_many/2` (candidate) (up to 64 parallel non-exclusive
+  entries), `ExAgent.Tool.chain/3` (candidate) (up to 32 sequential steps) with
+  reverse-confirmation-order compensation, and `ExAgent.Coordination.ToolStep.new/4`
+  (candidate) for C7 durable `Composition` (candidate) or `Flow` (candidate) leaves without Oban. Telemetry
+  marks them `standalone: true` (`exagent.tool.standalone.count`).
+- **Keyed actors, checkpoints, Calendar & Topology (candidate):** supervise
+  `{ExAgent.Coordination.Actors, runtime}` (candidate) for pure
+  `ExAgent.Coordination.Actor` (candidate) callbacks. Re-arm volatile timers,
+  sources and `{:spawn_process, ...}` children on `:recovered` (`%{from: :checkpoint | :input}`).
+  Back `:checkpoint_store` with `ExAgent.Coordination.Actors.CheckpointStore.store/2`
+  (candidate) (ETS or PostgreSQL unified migration version 2; CAS + writer
+  fencing; ETF `:safe` default or `{:json, dump/1, load/1}`). Use
+  `ExAgent.Coordination.Actors.Calendar` (candidate) (optional `:crontab` +
+  IANA TZDB, required `fold: :first | :second`) for `:cron`, and
+  `ExAgent.Coordination.Actors.Topology` (candidate) for CAS wave-reconciled
+  teams. Test pure handlers with `ExAgent.Coordination.Testing` (candidate)
+  (`run_handler/3` and the `assert_signal/3` macro) and
+  scaffold with `mix exagent.gen.actor` (candidate).
+- **Signals, Router, Bus, Journal & Webhooks (candidate):** build domain inputs
+  with `ExAgent.Coordination.Signal` (candidate) (zero dynamic atoms; CloudEvents
+  1.0 codec reading 1.0/1.0.x), match with `ExAgent.Coordination.Router` (candidate),
+  fan out with `ExAgent.Coordination.Bus` (candidate) (`before_publish:`,
+  `await/3`; from an actor return `{:publish, ...}` instead of calling
+  `Bus.publish/3` (candidate)), retain bounded volatile history with
+  `ExAgent.Coordination.Journal` (candidate) (`{epoch, seq}` cursor,
+  `:cursor_expired`, pair with a PostgreSQL/Oban outbox for restart durability),
+  and deliver single-attempt HMAC-SHA256 webhooks with
+  `ExAgent.Coordination.Webhook` (candidate) (run in a job and reconcile
+  `:unconfirmed` by signal ID).
+- **Models & ReqLLM 1.32:** check the profile's `forced_tool_choice` field
+  (candidate, struct default `false`; ReqLLM resolves it per model) on
+  `Model.profile/1`. Tool-based structured output on Claude Sonnet 5.5, Opus
+  5.5, Fable 5.1/5.2 and Mythos 5.1/5.2 (direct Anthropic,
+  `priv/anthropic-unforced-tools.txt`) — and on Anthropic Messages or
+  OpenRouter with `reasoning_mode: :enabled` — automatically uses auto tool
+  choice and `:output_retries` (Mythos 5.1/5.2 require a catalogue with tools
+  enabled or an inline `LLMDB.Model` spec declaring tools, else bare string
+  IDs return `{:unsupported, :tools}` before HTTP; inline specs can also set
+  `capabilities.tools.forced_choice`). ReqLLM `~> 1.32.0` preserves valid
+  `Retry-After` headers on buffered OpenAI Chat errors in `RequestError`'s
+  `:retry_after_ms` field and maps Anthropic `stop_reason: "refusal"` to
+  `:content_filter` without `stop_details`.
+- **Telemetry & debug logging:** `ExAgent.Telemetry.metrics/0` now also defines
+  Jobs queue series (`:store_label` on `exagent.job.queue_depth.depth` (candidate
+  gauge)), `exagent.tool.standalone.count`, and candidate actor, topology, router,
+  Bus, Journal and webhook series (filter if unwanted). `ExAgent.Continuation.retry_effect/4`
+  logs a fixed content-free reason at `:debug` level on `{:error, :invalid_effect_retry}`.
+
 ## Common LLM traps
 
 | DO | DO NOT |
@@ -142,6 +204,7 @@ module docs before using a member, option, field, variant or Mix switch.
 | On any stock ReqLLM route (live or Frame 3), complete JSON objects with unique keys and no stock argument error auto-retry envelope shape mismatches — spending `max_retries` per distinct function tool or `output_retries` once for a batch with an output tool. | Retry truncation, non-object or unparseable JSON, stock argument errors, observable duplicate keys, zero/exhausted budgets, or malformed envelopes in Frame 10/11. Some stock routes normalize duplicates before ExAgent can see them. |
 | Derive namespace, actor, tool permissions and versioned bindings from authenticated host state. Apply ancestor limits to children. Use explicit allowlists via `Permissions.new!/1`. | Accept actor, scope, authority or a callable supplied by prompt, deferral, receipt or restored data. |
 | Keep exact dispatch counters, qualified token/cost fields and lower-bound subtotals distinct. Use the content-free event/Telemetry projections at external boundaries. | Turn missing usage into zero or serialize live results, tools and model structs for logs. |
+| Return `{:publish, tag, bus, signal}` from an actor handler, re-arm volatile resources on `:recovered`, and reconcile `:unconfirmed` webhook deliveries by signal ID. | Call `ExAgent.Coordination.Bus.publish/3` (candidate) inside `handle_signal/3`, store PIDs/refs/closures in actor checkpoints, or auto-retry an `:unconfirmed` webhook. |
 
 ## Durable operations
 
@@ -160,7 +223,9 @@ module docs before using a member, option, field, variant or Mix switch.
   host migration. Review, then apply with `mix ecto.migrate`. Unified version 1
   includes C7 run headers, keyed turn receipts, segmented snapshots,
   the pending timer index, Budget attribution and thresholds, and scheduled
-  follow-ups. Rebuild and verify run headers on each enrolled table with 2.x C7
+  follow-ups. Unified version 2 adds `exagent_actor_checkpoints` for
+  PostgreSQL-backed `ExAgent.Coordination.Actors.CheckpointStore` (candidate).
+  Rebuild and verify run headers on each enrolled table with 2.x C7
   journals before enabling writers or Recovery. Opt into fragmented writes
   with `segments: true`. Retain the per-adapter helpers for historical migrations.
 - Offer confirmed terminals to `Eval.Online`. For C7, bind the authorized source

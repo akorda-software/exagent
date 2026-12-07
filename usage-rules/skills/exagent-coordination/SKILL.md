@@ -2,8 +2,9 @@
 name: exagent-coordination
 description: >
   Use this skill when an ExAgent 3 agent calls a specialist, runs a scoped
-  child from a tool, transfers the answer, or orchestrates durable serial,
-  routed, parallel or manifest-based work.
+  child from a tool, exposes a subagent catalog or a model-free tool step,
+  transfers the answer, or orchestrates durable serial, routed, parallel or
+  manifest-based work. For keyed actors or signal routing load exagent-actors.
 ---
 
 # Coordinate agent executions
@@ -15,23 +16,37 @@ description: >
 | Parent tool call gets a specialist's output and continues | `Coordination.delegation_tool/2` |
 | Host-written callable needs a scoped sub-run | `ExAgent.run_child/4` with the live parent context |
 | Model selects who answers the current turn | `Handoff.new/1` (candidate) and agent `:handoffs` (candidate) |
+| Bundle 1–32 specialists behind one closed tool | `Coordination.subagent_tool/2` (candidate) |
 | Host-owned versioned fail-fast sequence | `Coordination.Composition` (candidate) |
 | Host selector, bounded parallelism, or repeated template | `Coordination.Flow` (candidate) |
+| Local function tool as a durable Composition/Flow leaf | `Coordination.ToolStep` (candidate) |
+| Keyed actors, Topology, Signal, Router, Bus, Journal, Webhook | Load `exagent-actors` |
 | Shared participant state or detached work | Load `exagent-session` or `exagent-jobs` |
 
 ## Exact APIs
 
 - `Coordination.delegation_tool(delegate, opts)` returns a tool. The delegate
   is an agent or a two-argument builder `fn ctx, args -> agent end`.
-  Set `name:` and optionally `prompt_arg:` (default `"prompt"`).
+  Set `name:` and optionally `prompt_arg:` (default `"prompt"`). Volatile
+  `history: :transcript` (candidate) and `max_depth:` (candidate) are also
+  accepted on volatile runs and rejected on durable continuations.
+- `Coordination.subagent_tool(specialists, opts)` (candidate) exposes 1–32
+  named specialists under one closed `{"agent": enum, "prompt": string}` tool
+  compatible with `strict_tools: true`. Volatile only.
 - `ExAgent.run_child(ctx, child, prompt, opts)` returns the standard run
-  result or error with the parent's live execution scope.
+  result or error with the parent's live execution scope (volatile `max_depth:`
+  (candidate) bounds recursive nesting).
 - `Handoff.new(id: "claims", description: description, agent: specialist)`
   (candidate) generates `transfer_to_claims` via `:handoffs` (candidate).
   Its optional `note` is model data. The last target is `result.handoff_target`.
 - `Coordination.Composition.new(id: id, version: version, steps: steps)`
   (candidate) declares a sequence. Each step needs `:id`, `:agent`,
   `:definition`, `:policy`, `:model_ref`, `:output_ref` and `:model_codec`.
+- `Coordination.ToolStep.new(id, tool, refs, opts)` (candidate) wraps a local
+  function tool as a durable Composition or Flow leaf without Oban; pass
+  versioned `:definition` and `:policy` refs (optional `:output_ref`, `:input`,
+  `:input_version`) and a JSON object encoded as text. Output is the JSON text
+  of successful tool content; any non-success fails the leaf.
 - `Coordination.Flow.new/1` (candidate) accepts `kind: :router`,
   `:parallel` or `:map`. Router takes `select:`/`select_version:` and `steps:`.
   Parallel takes `steps:`. Map takes `template:` and a manifest of unique

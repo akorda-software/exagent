@@ -41,6 +41,17 @@ como una caída interna del backend o sus logs explícitos siguen bajo la
 política de diagnósticos del host. Al actualizar ReqLLM, verificar el orden
 de cierre y los marcadores con `test/exagent/req_llm_stream_test.exs`.
 
+## Elección forzada de herramientas en Anthropic Messages
+
+Messages rechaza `any` y las herramientas con nombre en Sonnet 5.5, Opus 5.5,
+Fable 5.1/5.2 y Mythos 5.1/5.2. El catálogo del checkout declara la restricción
+en Fable 5.1/5.2 y omite el campo en Sonnet y Opus 5.5. ExAgent cubre estos
+modelos con datos suplementarios para la API directa. En modelos inline el
+host puede declarar `capabilities.tools.forced_choice`. Con elección automática
+una respuesta de texto consume un reintento de salida. Sonnet tiene evidencia
+live de L4. La lista deberá revisarse al actualizar llm_db.
+[Restricciones publicadas por Anthropic](https://platform.claude.com/docs/en/api/errors#forced-tool-use-not-supported)
+
 ## Velocidad de Anthropic Messages
 
 El encoder oficial de Messages de ReqLLM 1.31.0 carece del campo de envío
@@ -116,12 +127,10 @@ el child con `test/exagent/observability/req_llm_maintenance_test.exs`.
 
 ## `Retry-After` en peticiones buffered
 
-**Causa:** `handle_generation_response/2` de ReqLLM 1.31 construye el error HTTP
-sin las cabeceras de la respuesta.
-**Tratamiento:** en esa ruta `RequestError.retry_after_ms` queda nil y
-`Models.Fallback` aplica su propio backoff y `:max_backoff_ms`.
-**Siguiente acción:** adoptar una release que conserve las cabeceras y probar
-que Fallback respeta la espera indicada.
+ReqLLM 1.32.0 conserva la cabecera en OpenAI Chat. La prueba de loopback
+comprueba que 429 y 503 con `Retry-After: 60` dan 60.000 ms. Algunos
+decoders específicos, como el de Messages buffered, aún descartan la cabecera.
+El limitador mantiene su captura del 429 en el transporte para esas rutas.
 
 ## `invalid_record` del caso 24 de ChatApp
 

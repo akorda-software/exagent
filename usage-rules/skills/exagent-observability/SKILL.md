@@ -30,9 +30,18 @@ description: >
   envelope and schema admission.
 - `Telemetry.metrics/0` counts accepted runs with output checks and sums failed
   and error verdicts by output mode. Count the accepted run and each failed or
-  errored check from the same event. The Dashboard reads cache-hit ratio for
+  errored check from the same event. In 3.2.0 it also exports Jobs FIFO queue
+  series (`exagent.job.enqueue.count`, `exagent.job.dequeue.duration`,
+  `exagent.job.queue_depth.depth` tagged by `:store_label`),
+  `exagent.tool.standalone.count` (model request/attempt counters exclude
+  `standalone: true`), and candidate actor, topology (`[:exagent, :actor, :topology, :reconcile]`),
+  router, Bus, Journal and webhook series; filter them out if your reporter
+  should omit candidate series. The Dashboard reads cache-hit ratio for
   each active conversation when refreshed using `Message.Usage.cache_hit_ratio/1`
   (candidate). Incomplete input or cache evidence is `:unknown`.
+- `Continuation.retry_effect/4` logs a fixed content-free reason at `:debug`
+  level on `{:error, :invalid_effect_retry}`; enable per process with
+  `Logger.put_process_level(self(), :debug)`.
 - `Observability.OpenTelemetry.new/1` returns instrumentation configuration.
   Pass `observability:` (candidate) to the agent, run or Server. Use
   `Observability.OpenTelemetry.capture_context/0` and

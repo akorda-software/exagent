@@ -22,10 +22,20 @@ one consistent Elixir contract.
   PostgreSQL spend budgets (`UsageLimits.Budget`), automatic context compaction
   and model fallbacks.
 
-> #### Need exact wire profiles, error tuples or accounting schemas? {: .info}
+> #### How to read this guide {: .tip}
 >
-> For exhaustive provider wire rules, accounting field definitions and quota
-> measurements, see [Tools & models contracts](llm/tools-and-models-contracts.md).
+> Start with **Part 1** to connect your model, then jump straight to the
+> production controls you need:
+>
+> | Part | What you will learn | Start at |
+> |---|---|---|
+> | **1. Connect a model (start here)** | Task selector, one-line cloud models, local Ollama/vLLM, per-tenant keys & custom endpoints | [Choose by task](#choose-by-task) |
+> | **2. Reasoning, caching & media** | Profiles, Claude 5.x tool choice, thinking modes, prompt caching, images/PDFs/audio, Media, Embeddings & Citations | [Profiles](#profiles) |
+> | **3. Context & failover** | Compaction, overflow recovery, retries & multi-provider `Fallback` | [Compact long conversations](#compact-long-conversations) |
+> | **4. Production quotas & budgets** | `RateLimiter`, `UsageLimits`, `WrapUp`, spend `Budget` & error catalog | [Share a provider quota across runs](#share-a-provider-quota-across-runs) |
+>
+> For exhaustive provider wire rules, accounting fields and quota specs, see
+> [Tools & models contracts](llm/tools-and-models-contracts.md).
 
 ## Choose by task
 
@@ -45,32 +55,6 @@ Pick the simplest model configuration that matches what your feature needs:
 If your tools return images (`result_mode: :multimodal`), use a model profile
 that accepts image tool returns: Anthropic Messages, OpenAI Responses, Gemini,
 or a Chat endpoint whose capabilities declare `:image` input.
-
-### Copy a tested gateway configuration
-
-Here is a complete, explicit gateway configuration reaching a model through
-OpenRouter's OpenAI Chat endpoint with reasoning disabled:
-
-```elixir
-model = ExAgent.Models.ReqLLM.new(
-  model: %{
-    provider: :openai, id: "openai/gpt-6-luna",
-    capabilities: %{
-      tools: %{enabled: true},
-      reasoning: %{enabled: true, effort: %{supported: true, values: ["none"]},
-        thinking: %{supported: true, disable_supported: true}}
-    },
-    modalities: %{input: [:text, :image], output: [:text]},
-    extra: %{wire: %{protocol: "openai_chat"}}
-  },
-  base_url: "https://openrouter.ai/api/v1",
-  api_key: System.fetch_env!("OPENROUTER_API_KEY"),
-  profile: :chat_tools_v1, reasoning_mode: :disabled, total_timeout: 45_000
-)
-```
-
-Verify any new gateway/model pairing with `mix exagent.qualify` before shipping
-to production (see [Supported features and limits](support.md)).
 
 ## Connect a catalogue model in one line
 
@@ -161,6 +145,32 @@ model = ExAgent.Models.ReqLLM.new(
 )
 ```
 
+### Copy a tested gateway configuration
+
+Here is a complete, explicit gateway configuration reaching a model through
+OpenRouter's OpenAI Chat endpoint with reasoning disabled:
+
+```elixir
+model = ExAgent.Models.ReqLLM.new(
+  model: %{
+    provider: :openai, id: "openai/gpt-6-luna",
+    capabilities: %{
+      tools: %{enabled: true},
+      reasoning: %{enabled: true, effort: %{supported: true, values: ["none"]},
+        thinking: %{supported: true, disable_supported: true}}
+    },
+    modalities: %{input: [:text, :image], output: [:text]},
+    extra: %{wire: %{protocol: "openai_chat"}}
+  },
+  base_url: "https://openrouter.ai/api/v1",
+  api_key: System.fetch_env!("OPENROUTER_API_KEY"),
+  profile: :chat_tools_v1, reasoning_mode: :disabled, total_timeout: 45_000
+)
+```
+
+Verify any new gateway/model pairing with `mix exagent.qualify` before shipping
+to production (see [Supported features and limits](support.md)).
+
 ### Azure, Vertex, Bedrock
 
 Cloud enterprise hosts work through stock ReqLLM with explicit `base_url:` or
@@ -191,6 +201,12 @@ Use Bedrock's `Converse` wire route for unified multi-model chat and tool
 calling across Bedrock models; check [Supported features and limits](support.md)
 for verified modality boundaries.
 
+> #### Part 2 — Reasoning, caching, multimodal & media {: .info}
+>
+> Once your model is connected, use these sections to inspect wire profiles,
+> configure thinking modes, enable prompt caching, attach images/PDFs/audio,
+> or run media, embeddings and classifiers.
+
 ## Profiles
 
 ExAgent maps every ReqLLM model to a concrete wire profile (`:openai_responses_v1`,
@@ -216,6 +232,58 @@ model returned a complete, well-formed JSON argument envelope
   argument errors, zero or exhausted retry budget, or malformed envelopes in
   durable workflow steps (Frame 10/11) — guaranteeing a cut-off stream never
   executes a half-parsed tool call.
+
+### Forced tool choice on Claude 5.x models
+
+Added in 3.2.0, the candidate `ExAgent.ModelProfile.forced_tool_choice` field
+reports whether the configured adapter can request a required (`any`) or named
+tool call on the wire. The struct default is `false` for custom adapters; the
+ReqLLM adapter resolves it per model.
+
+On direct Anthropic Messages, **Claude Sonnet 5.5, Opus 5.5, Fable 5.1/5.2 and
+Mythos 5.1/5.2** (the list in `priv/anthropic-unforced-tools.txt`) reject forced
+tool choice (`tool_choice: type "tool"` or `"any"`) with HTTP 400, even with
+reasoning disabled. Enabled reasoning (`reasoning_mode: :enabled`) on Anthropic
+Messages or OpenRouter also disables forced choice. For these models ExAgent
+sends automatic tool choice for tool-based structured output
+(`output_mode: :tool`) and relies on local validation and `:output_retries`
+(`:output_retries_exhausted` if the model keeps answering in plain text). A
+catalogue entry or an inline `LLMDB.Model` that declares
+`capabilities: %{tools: %{forced_choice: true | false}}` takes precedence.
+Inspect the resolved flag with `ExAgent.Model.profile(model).forced_tool_choice`.
+
+> **Tip for Claude Sonnet 5.5 structured output:** prefer `output_mode: :native`
+> with `output_strict: true` (works for both JSON Schemas and Ecto schemas in a
+> single turn, sync or streaming). If you use `output_mode: :tool`, closed JSON
+> Schemas with `"additionalProperties" => false` also succeed on the first turn;
+> open-object schemas (including Ecto-derived schemas) can occasionally spend a
+> retry when the model nests `arguments` twice under automatic tool choice, so
+> set `output_retries: 2` or switch to `output_mode: :native, output_strict: true`.
+
+> **Note on Claude Mythos 5.1/5.2:** in the pinned `llm_db` catalogue,
+> `anthropic:claude-mythos-5-1` and `anthropic:claude-mythos-5-2` do not yet
+> advertise tool support, so calling them by bare string ID with tools or
+> `output_mode: :tool` fails before the first HTTP request with
+> `{:unsupported, :tools}`. To use tool-based structured output with Mythos
+> 5.1/5.2, wait for a catalogue update that enables tools or pass an inline
+> `LLMDB.Model` map that declares tool capabilities (wire support in the
+> adapter is separate from whether your Anthropic account has access to a live
+> Mythos endpoint):
+>
+> ```elixir
+> model =
+>   ExAgent.Models.ReqLLM.new(
+>     model: %{
+>       provider: :anthropic,
+>       id: "claude-mythos-5-1",
+>       capabilities: %{tools: %{enabled: true}, reasoning: %{enabled: false}}
+>     },
+>     api_key: key
+>   )
+>
+> ExAgent.Model.profile(model).forced_tool_choice
+> # => false
+> ```
 
 ## Choose the reasoning mode
 
@@ -248,7 +316,10 @@ ExAgent normalizes provider finish reasons (`:stop`, `:tool_calls`, `:length`,
 `:content_filter`, `:error`, etc.). Any non-`:stop` / non-`:tool_calls`
 terminal fails the run cleanly with `{:incomplete_response, finish_reason}` in
 `%ExAgent.RunError{}` so truncated outputs (`:length`) and refusals are never
-mistaken for a complete answer.
+mistaken for a complete answer. Note that stock ReqLLM 1.32 maps Anthropic
+`stop_reason: "refusal"` to `:content_filter` and omits `stop_details`, so
+provider refusal categories (such as `reasoning_extraction`) are not exposed to
+the host.
 
 ## Route OpenRouter Chat tools explicitly
 
@@ -471,6 +542,11 @@ turn as a tool call. ExAgent keeps that narration separate from the final
 answer — stream it as `:commentary_delta` for responsive UIs while delivering
 only the validated terminal answer as `result.output`.
 
+> #### Part 3 — Context management & failover {: .info}
+>
+> Keep long conversations within the context window and survive transient
+> provider outages with automatic retries and model fallbacks.
+
 ## Compact long conversations
 
 Long tool-heavy threads hit context windows quickly. `ExAgent.Compaction`
@@ -511,7 +587,11 @@ agent = ExAgent.new(
 
 Wrap primary and backup models in `ExAgent.Models.Fallback` so transient `429`
 or `5xx` outages fail over transparently (set `foreign_history: :portable` on
-cross-provider routes):
+cross-provider routes). With stock **ReqLLM 1.32** (required in 3.2.0), buffered
+OpenAI Chat errors now populate `RequestError.retry_after_ms` from valid
+`Retry-After` headers, allowing `Fallback` to honor the server's delay or skip
+a retry immediately when the requested delay exceeds your backoff or deadline
+budget:
 
 ```elixir
 primary = ExAgent.Models.ReqLLM.new(Keyword.put(primary_options, :foreign_history, :portable))
@@ -547,6 +627,11 @@ answers =
   known_subtotal_cents: result.usage.accounting["cost"]["subtotal_cents"]
 }
 ```
+
+> #### Part 4 — Production quotas, usage limits & spend budgets {: .info}
+>
+> Enforce shared RPM/TPM/concurrency limits, per-run caps, graceful wrap-up
+> turns and PostgreSQL spend ledgers across agents and sub-agents.
 
 ## Share a provider quota across runs
 

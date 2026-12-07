@@ -269,12 +269,15 @@ defmodule PackageAcceptance.Runner do
       usage-rules/skills/exagent-server/SKILL.md
       usage-rules/skills/exagent-jobs/SKILL.md
       usage-rules/skills/exagent-coordination/SKILL.md
+      usage-rules/skills/exagent-actors/SKILL.md
       usage-rules/skills/exagent-observability/SKILL.md
       usage-rules/skills/exagent-test/SKILL.md
       usage-rules/skills/exagent-mcp/SKILL.md
       usage-rules/skills/exagent-store/SKILL.md
       usage-rules/skills/exagent-session/SKILL.md
       docs/guides/mental-model.md
+      docs/guides/actors.md
+      docs/guides/signals.md
       docs/guides/llm/tools-and-models-contracts.md
       docs/guides/llm/runtime-and-ops-contracts.md
       docs/README.md docs/changelog.md docs/guides/migration.md docs/guides/observability.md
@@ -287,6 +290,10 @@ defmodule PackageAcceptance.Runner do
       priv/templates/exagent.gen.approvals/notifier.eex
       examples/continuation_job.exs examples/continuation_integrations/job_dispatch.ex
       examples/coordination_workflows.exs examples/durable_approval.livemd
+      examples/event_supervisor.exs
+      lib/exagent/coordination/actor.ex lib/exagent/coordination/actors.ex
+      lib/exagent/coordination/testing.ex lib/mix/tasks/exagent.gen.actor.ex
+      priv/templates/exagent.gen.actor/actor.eex priv/templates/exagent.gen.actor/actor_test.eex
       examples/external_retrieval.exs examples/media.exs examples/observability.exs
       examples/otlp_transport/collector.py examples/otlp_transport/isolated_exporter.ex
       examples/supervised_approval.exs

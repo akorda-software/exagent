@@ -18,6 +18,10 @@ vuelve verde un diagnóstico estricto rojo: se registran por separado.
 
 ## Cuándo ejecutar qué
 
+Tras compilar las fuentes en el mismo entorno, es seguro usar
+`mix test --no-compile test/ruta/al_fichero_test.exs` para repetir ficheros
+concretos. La aceptación de la suite completa usa `mix test` con compilación.
+
 | Momento | Qué ejecutar |
 |---|---|
 | Durante el desarrollo | Focales del delta, compilación con warnings como errores y formato. |
@@ -84,8 +88,12 @@ solicita, `docs` (ExDoc estricto), `docs-links`, `package` (`hex.build`),
   `package-match` coteja los miembros, sus cabeceras y los metadatos Hex.
   El orden de los miembros y el del inventario `files` pueden variar por
   el sistema de archivos. Cada TAR conserva su propio checksum.
-  Sin `ERL_FLAGS`, la rutina reparte los schedulers entre VMs.
-  En el host de 24 CPUs se usa `--partitions 9`. Las copias fallidas se
+  El gate divide las CPUs disponibles (`nproc`) entre las particiones, redondea
+  hacia abajo y asigna al menos un scheduler por VM. Si el perfil de Erlang ya
+  habilita menos schedulers, conserva ese límite. En el host de 24 CPUs,
+  `--partitions 9` con `ERL_FLAGS='+S 8:8'` usa dos schedulers por partición
+  y ExUnit admite cuatro casos asíncronos por VM. `runtime.txt` registra tanto
+  el runtime inicial como el de las particiones. Las copias fallidas se
   conservan. La serie sigue siendo la referencia: también detecta
   interacciones por estado global entre archivos.
 - **`--package-consumers`:** instala el TAR en los grafos none/API/SDK/exporter,
@@ -338,7 +346,7 @@ python3 test/support/live_qualification/run.py \
 
 Sin `--live` ni `--offline-check` sale 64 antes de leer claves. Máximo 80
 admisiones y USD 5 por invocación; son reservas operativas, no factura. El
-entry exige ReqLLM 1.31.0 exacto y comprueba sin IO el perfil y el modo
+entry exige ReqLLM 1.32.0 exacto y comprueba sin IO el perfil y el modo
 resueltos. Un directorio reutilizado se rechaza: no borrar un ledger para
 repetir, ni cambiar oráculos o presupuesto tras un rojo. `--suite integration`
 ejecuta `real_providers_test.exs` (`EXAGENT_LIVE_PROVIDERS`, por defecto

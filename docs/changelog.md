@@ -6,6 +6,347 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+
+- Tool-based structured output on Claude Sonnet 5.5, Opus 5.5, Fable 5.1/5.2
+  and Mythos 5.1/5.2 (direct Anthropic, listed in
+  `priv/anthropic-unforced-tools.txt`) — as well as Anthropic Messages or
+  OpenRouter with `reasoning_mode: :enabled` — uses automatic tool choice and
+  the existing output retry budget. Mythos 5.1/5.2 require a catalogue entry
+  with tools enabled or an inline `LLMDB.Model` spec declaring tools (bare
+  string IDs in the pinned catalogue return `{:unsupported, :tools}` before
+  HTTP). The candidate
+  `ModelProfile.forced_tool_choice` field (struct default `false`; ReqLLM
+  resolves it per model) reports whether the configured adapter can force a
+  tool. An inline llm_db model can supply `capabilities.tools.forced_choice`
+  for a qualified endpoint.
+- The Oban calendar recipe keeps one later successor when a job runs early
+  and returns an error on a uniqueness conflict with its own fire instant.
+- A queued actor job whose owner refuses its dispatch now reports
+  `effect: :not_started`. In-flight interruption still reports `:unknown`.
+  Jobs inspection and OTP status include `:queued` and `:max_queued`.
+  The candidate queue-depth gauge now groups by `:store_label`. Use the
+  registered name or set a stable `:store_label` on an anonymous store and
+  select this dimension in dashboards that previously read one series.
+- The refinement recipe returns the last unverified text draft alongside
+  its exhaustion error. The observed-code selector sends its rule and
+  confirmed enum using native JSON Schema when the child model supports it,
+  with a typed output tool as fallback. It chose the first allowed code in
+  10/10 Haiku 5.5 cases, and each selection request fell from 638 to 243
+  input tokens and from 48 to 11 output tokens.
+- Recording a catalog lock checks the active Mix project root before
+  compiling, protecting an existing build when invoked from another directory.
+
+### Added
+
+- [Reasoning recipes](guides/recipes/reasoning.md) cover parallel candidates
+  with a deterministic verifier, bounded Judge feedback, model routing,
+  native reasoning, beam search with a map Flow and an output enum derived
+  from confirmed tool results. The examples use existing APIs. The guide
+  records accuracy and list cost per recipe on Claude Haiku 5.5 and Sonnet 5.5
+  (2026-12-06). On 120 tasks, native reasoning solved 73/120 on Haiku 5.5 and
+  72/120 on Sonnet 5.5. On Sonnet it lost 18 of 60 benign Game of 24 hands to
+  Anthropic refusals categorized as `reasoning_extraction`. ExAgent keeps its
+  request defaults; stock ReqLLM 1.32 reports these as `:content_filter`
+  without the category.
+- Stable volatile `ExAgent.Jobs` stores accept `:max_queued` at startup.
+  The default of zero preserves immediate `:busy` at capacity. Opted-in
+  hosts handle `:queued` in snapshots and `"queued"` in submission tools.
+  The job deadline covers the FIFO wait and execution. Cancellation and
+  actor retirement remove queued work before dispatch. Notification slots
+  remain reserved at admission. Telemetry adds queue counts, wait duration
+  and depth. Each store owns its node-local queue. No data migration is needed.
+- Candidate `ExAgent.Coordination.Testing` tests actor callbacks without
+  processes. `run_handler/3` folds `handle_signal/3` over a list of signals
+  and returns the final data and directives; `assert_signal/3` waits for a Bus
+  signal like `assert_receive/3`. Candidate `mix exagent.gen.actor` writes an
+  actor with a heartbeat re-armed on `:recovered` and a `max_errors` stop, plus
+  a test that passes as generated. It never overwrites a file. The new
+  [Actor recipes](guides/recipes/coordination-actors.md) cover bursts of model
+  work, subteams with a guardian, tenants, table state machines, host
+  effects, state derived from tool returns, parts, pools and durable calendar
+  work with Oban. The model burst recipe sizes Jobs for the burst and queues
+  individual model calls with `RateLimiter` `concurrency:`.
+- Candidate `[:exagent, :actor, :topology, :reconcile]` reports each
+  `Topology.reconcile/4` and `ensure_node/5` with its duration, mode, outcome
+  and counts of started, stopped, pending, uncertain and conflicting nodes.
+  `ExAgent.Telemetry.metrics/0` now also defines the candidate actor,
+  topology, router, Bus and journal series and the webhook delivery duration.
+  Reporters built from `metrics/0` export these series after the upgrade;
+  filter them out if you do not want them. `ExAgent.Telemetry` now documents
+  three events already emitted in 3.1.0: `[:exagent, :continuation, :recovery]`,
+  `[:exagent, :mcp, :validation_error]` and `[:exagent, :usage_limits, :wrap_up]`.
+- `Continuation.retry_effect/4` keeps returning `{:error, :invalid_effect_retry}`
+  for a refused retry, and now logs the failed check at debug level with a
+  fixed reason that carries no arguments or key. Enable it for one process
+  with `Logger.put_process_level(self(), :debug)`.
+
+- Candidate `ExAgent.Coordination.Journal` retains recent signals under
+  count and byte limits. Cursor pages, causal filters, ancestor traces and
+  one-shot notices support consumers that resume from a checkpoint. Cursors
+  expire on eviction or restart. The guide exercises crash recovery with an
+  actor and a transactional PostgreSQL/Oban outbox.
+- Candidate Bus hosts can set `before_publish:` at startup for direct and
+  actor publications. A rejected batch returns `{:error, {:rejected, reason}}`
+  before any delivery. Existing Bus hosts keep their delivery contract.
+  `Bus.await/3` waits for a correlated signal under one deadline. Adoption
+  requires no stored-data migration.
+
+- Candidate coordination signals can exchange CloudEvents 1.0 with external
+  queues and consumers, including 1.0.x producers. Set a source and use JSON
+  data with string keys. Candidate `ExAgent.Coordination.Webhook` sends one
+  binary or structured POST per call, optionally signed with HMAC-SHA256.
+  Schedule it as a job and reconcile `:unconfirmed` by signal ID. The
+  [signals guide](guides/signals.md) includes executable PubSub, Logger, job
+  and receiver recipes. Adoption requires no stored-data migration.
+
+- Candidate actors can supervise OTP children using `{:spawn_process, tag, spec}`.
+  A spec factory receives a generation-bound handle for `Actors.relay/2`.
+  A failed replacement preserves the previous process. The owner receives
+  `:process_exit` and can re-arm the process on `:recovered`.
+- Orderly actor retirement now cancels volatile actor jobs, including those
+  with explicit IDs. Waiters receive `:cancelled` and the diagnostic
+  `%{type: "actor_stopped", effect: :unknown}` for interrupted work. Missing
+  usage and cost stay unknown. Prerelease hosts that share or outlive an
+  actor's work should submit it with `Jobs.start/4` or `Jobs.Durable`.
+  Crash recovery and pending-delivery protection continue to apply.
+
+- Candidate `ExAgent.Coordination.Actors.CheckpointStore.store/2` supplies
+  fenced actor checkpoints on the existing ETS and PostgreSQL Stores.
+  PostgreSQL hosts apply a new unified migration pinned to version 2 (adding
+  `exagent_actor_checkpoints`, or `exagent_actor_checkpoints_2` /
+  `exagent_actor_checkpoints_3` automatically when `:table` or `:memory_table`
+  already occupies that name, resolved consistently by `ExAgent.Store.Postgres`
+  and rollback via the enrollment ledger). Roll
+  back to version 1 only after retiring writers and emptying the checkpoint
+  relation. ETF and host-mapped JSON encode the v1 data and calendar at Store
+  format level 1. Existing host checkpoint maps continue to work. A writer
+  returning `{:error, :conflict}` now retires its incarnation and reports
+  checkpoint outcome `:conflict`. Hosts with a retryable failure should use a
+  distinct error reason. To import a previous host checkpoint, quiesce the
+  old writer and save its v1 envelope into an absent Store key.
+
+- Candidate actors can stop themselves with `{:stop, reason}`. The runtime
+  completes the directive batch and retires pending job deliveries as
+  `:actor_stopped`. Actors and sources may implement `terminate/2` for
+  bounded cleanup after the lifecycle checkpoint. The actor `:stop` and
+  `:terminate` events report the reason class and cleanup outcome respectively.
+  `Actors.list/2` pages through a partition and `Actors.count/1` counts it.
+  A graceful stop updates both before it returns. After a `:kill` the
+  Registry cleanup can lag briefly.
+- Every activation from a v1 actor checkpoint now delivers `:recovered`
+  with `%{from: :checkpoint}` after restoring the data and cron. Prerelease
+  handlers should accept this signal with their saved data and use it to
+  re-arm sources, children and volatile timers. The saved format is unchanged.
+
+- Candidate model-free function tools now run through `ExAgent.Tool.execute/3`.
+  The receipt describes the effect and carries any usage reported by the tool.
+  Ordered concurrent batches (`execute_many/2`) and linear chains (`chain/3`)
+  return an error report for incomplete work and compensate confirmed successes
+  at most once in reverse confirmation order. A write timeout after dispatch
+  remains `:unknown`. Run and tool telemetry identifies these local actions
+  with `standalone: true`.
+- Candidate `ExAgent.Coordination.ToolStep` builds a strict durable workflow
+  leaf from a function tool without Oban. Its successful output is the JSON
+  text of the tool content. Hosts adopting it supply versioned references and
+  a JSON object prompt. Existing `Jobs.Durable.tool/4` users can keep their
+  v1 continuations and status-envelope consumers without a data migration.
+
+- Added candidate `ExAgent.Coordination.Actors.Topology` to validate an actor
+  team, plan bounded startup and removal waves, reconcile eager nodes, ensure
+  a lazy node and inspect live ownership. Reconciliation checks an optional
+  expected revision and reports partial or uncertain effects. Adopted nodes
+  accept a parent-loss policy, require temporary restart and count against
+  the owner's `:max_resources` budget. For a transient node in a prerelease
+  topology, use root ownership or change its restart to `:temporary`.
+
+- `ExAgent.Coordination.Actors` (candidate) accepts optional budgets
+  `:max_directives_per_signal`, `:max_resources` and `:max_state_bytes`
+  (default `:infinity`, otherwise a non-negative integer; invalid values raise
+  `ArgumentError` when the runtime starts). A transition whose directive batch
+  exceeds the first two applies none of its directives, keeps the previous
+  data and sends the actor `:directive_failed` with
+  `%{target: :batch, reason: {:capacity, :directives | :resources, count}}`;
+  the signal is consumed. `:max_state_bytes` bounds the external term size of
+  the v1 checkpoint map at save and restore only: an oversized save writes
+  nothing and returns `{:error, {:capacity, :state_bytes, bytes}}` (an idle
+  root stays awake until its next signal), and an oversized restore fails
+  before its calendar is armed.
+- `ExAgent.Coordination.Actor` (candidate) adds the optional `validate/1`
+  callback. `:start_source` calls it before touching the live source under
+  the tag; an error keeps that source and reports `:directive_failed`.
+
+- Added candidate `ExAgent.Coordination.Bus` for local, host-supervised pattern subscriptions. Publishers can deliver coordination signals to monitored processes and keyed actors, optionally activating an actor with its lifecycle policy. A batch uses a shared deadline and returns a receipt for each destination, including busy and unconfirmed outcomes. Consumers opt in by supervising a named bus and registering subscriptions.
+
+- **Coordination domain signal envelope and pure pattern router (candidate):**
+  - `ExAgent.Coordination.Signal` introduces a lightweight domain input envelope (`id`, `type`, `source`, `subject`, `time`, `correlation_id`, `causation_id`, `data`, `metadata`) distinct from `ExAgent.Event`, with boundary validation (`new/3`, `new!/3`, `valid_type?/1`), causal chaining (`child/4`, `child!/4`) preserving `metadata[:traceparent]` verbatim without creating spans, content redaction (`strip_content/1`) retaining only correlation metadata keys, and zero dynamic atom creation.
+  - `ExAgent.Coordination.Router` introduces a pure wildcard pattern router (`new/2`, `new!/2`, `add/2`, `add!/2`, `remove/2`, `matches?/2`, `route/2`, `routes/1`, `size/1`, `valid_pattern?/1`) supporting literal segments, `*`, and `**` in any position through a single shared matcher, strict total ordering (`priority` descending, pattern specificity descending with or without `:where`, registration FIFO ascending), atomic validation before compilation, bounded `:max_routes` (default `1024`), ID-scoped removal, and isolated `:where` guard evaluation emitting `[:exagent, :coordination, :router, :predicate_error]` on exceptions/throws/exits.
+
+- Added candidate `ExAgent.Coordination.Actors.Calendar`, an optional cron and
+  time zone adapter for the `:next_fire` field of `Coordination.Actors`. It
+  accepts five-field expressions, six fields with leading seconds and the
+  usual nicknames except `@reboot`. It takes an IANA zone and an injectable
+  clock and returns the first UTC instant strictly after the clock. The
+  required `:fold` option (`:first` or `:second`) selects which occurrence of
+  a repeated wall time fires. A wall time skipped by a forward transition fires
+  once at the transition. Add the optional `{:crontab, "~> 1.2"}` dependency and
+  configure an IANA time zone database. `new/1` raises `ArgumentError` when
+  either is missing. Use `Actors.Calendar.scheduler(fold: :first)` as the
+  runtime's `:next_fire`.
+
+- Added candidate `ExAgent.Coordination.Actors` and `ExAgent.Coordination.Actor`
+  for opt-in local supervision by key. Hosts using the previous example can
+  supervise an `Actors` runtime, implement the actor callbacks, supply their
+  calendar scheduler, and route slow work through the `:job` directive.
+  Signals enforce a single deadline covering both admission and wait, preserve
+  FIFO order, report saturation (`:busy`) and uncertain delivery
+  (`:delivery_unconfirmed`), and hold each admitted ingress slot until the
+  receiving actor consumes the message or exits. An admitted `:send` survives
+  its sender. A live sender receives `:directive_failed` for an expired relay
+  (`:timeout`) or a target that exits before acknowledging it
+  (`:delivery_unconfirmed`). Queued calls and dispatches still require a live
+  caller and time remaining. Job notifications bind to the admitted
+  `ExAgent.Jobs` execution (unaffected by FIFO eviction or ID reuse, covering
+  `:succeeded`, `:failed`, `:timeout`, `:cancelled`, store loss, and uncertain
+  admission without enabling replay), preserve single-slot job chaining, retain
+  pending delivery reservations until consumption or exit, and emit a single
+  `:job_stop` on settlement. Invalid job directives report `:directive_failed`
+  with reason `:invalid_job`. After a crash, reactivate the same key before job
+  completion to receive the result. If the key is inactive at delivery,
+  `:job_stop` reports `:undelivered`. Explicit stop retires the incarnation.
+  Hibernation returns `{:error, :jobs_pending}` for unconsumed jobs. The actor
+  discards a queued hibernation whose caller died or whose deadline passed.
+  Once the save starts it may finish after a caller timeout. Activation and
+  ingress see `:hibernating` through the closing PID's exit. Jobs and actor
+  results remain volatile. The
+  candidate reads and writes the v1 actor checkpoint envelope. Declarative Pod
+  topologies, pre-warmed worker pools, and a wildcard/journaled signal bus were
+  outside the initial supervision candidate.
+
+- Added candidate `Actors.get_or_start/5`, `attach/3` and `detach/2`. Existing
+  four-argument activations keep their on-demand lifecycle. To opt in, pass
+  `restart: :transient` or a finite `idle_timeout:` and provide the checkpoint
+  store. Supply the same policy on subsequent activations. With `attach: pid`,
+  match `{:ok, actor_pid, attachment}`. Release the handle to allow idle sleep.
+  Client exit releases it automatically. A crash restores the last checkpoint or
+  the initial input within a per-key restart budget. A job that finishes during
+  the recovery load can still be undelivered. Idle save errors keep the live
+  state and retry. Orderly runtime shutdown attempts a time-limited checkpoint
+  for eligible managed roots. The candidate `[:exagent, :actor, :checkpoint]`
+  event reports the trigger and outcome of each completed write attempt.
+
+- `ExAgent.Coordination.Actor` (candidate) adds the
+  `{:publish, tag, bus, signal | [signal]}` directive. It publishes to a
+  `Coordination.Bus` from a runtime task outside the handler, with the
+  runtime `:timeout`. Its receipts return as the signal `:published`
+  (`%{tag: tag, deliveries: deliveries}`), and failures return as
+  `:directive_failed` with target `{:publish, tag}`. It counts in
+  `:max_directives_per_signal`. At most `:max_pending` publications run per
+  actor, and the next one reports `:busy`. Use it instead of calling
+  `Bus.publish/3` from a handler: two actors that publish to each other that
+  way block until the deadline.
+- A `:transient` root recovered from its seed receives `:recovered` with
+  `%{from: :input}` after `init/1`. Arm volatile calendar entries on both
+  `:started` and `:recovered`.
+- Telemetry (candidate) adds the ingress outcome `:parent_retired`,
+  `kind: :publish` on `[:exagent, :actor, :directive_failed]`, and the
+  `:job_stop` outcome `:unconfirmed`.
+
+### Changed
+
+- Partitioned `bin/check` caps each test VM at its share of the available
+  CPUs, including when a shell profile sets Erlang scheduler flags.
+  The gate records the partition runtime in `runtime.txt`.
+
+- The root package now requires stock ReqLLM `~> 1.32.0`. Update your
+  `:exagent` requirement if pinned to `~> 3.1.0` and run
+  `mix deps.update exagent req_llm`. Buffered OpenAI Chat errors now report a valid
+  `Retry-After` through `RequestError.retry_after_ms`, so fallback can skip
+  a retry when the provider's delay exceeds the configured budget.
+  The lock also updates complex to 1.1.0 and test-only ex_aws_auth to 1.8.0.
+
+- **Corrections from the V1 review of the coordination candidates.** These
+  change unreleased candidate contracts. The migration for each is below.
+  - `Actors.stop/2` on a key that has crashed but still has pending job
+    deliveries retires that identity and returns `:ok`, not
+    `{:error, :not_found}`. A later actor for the key never receives the job
+    result.
+  - A start whose `init/1` raises, throws or exits returns
+    `{:error, {:start_failed, %{callback: module, error: error}}}`. `error` is
+    the exception module, `:throw` or `:exit`. The same shape appears in Bus
+    receipts and in `:directive_failed`. It replaces the raw OTP reason, which
+    carried the seed and the stacktrace. Match the new shape. A value thrown
+    from `init/1` no longer becomes the GenServer's init return.
+  - The configuration validated when the `Actors` runtime starts is
+    authoritative. Only `:registry` and `:partition` are read from the struct a
+    caller passes, so a struct rebuilt with `registry`/`supervisor` is enough.
+    A different `:timeout`, store or budget in the caller's struct no longer
+    has any effect. Calling a runtime that is not running raises
+    `ArgumentError`.
+  - A finite `:idle_timeout` without the runtime's `:checkpoint_store` raises
+    `ArgumentError` in `get_or_start/5`, `Topology.reconcile/4` and
+    `Bus.subscribe_actors/3`.
+  - `Topology.reconcile/4` reports a live node with a different callback or
+    lifecycle as a conflict, for example
+    `%{expected: {:lifecycle, opts}, observed: {:lifecycle, opts}}`, and
+    leaves the node alone. A node this call started whose adoption fails is
+    stopped and reported under `failures`. If that stop is unconfirmed, it is
+    reported under `uncertain` as `{:withdraw, :stop_unconfirmed}`. Adoption
+    is checked against `:max_resources` only. A topology with no nodes stops
+    the team and forgets it: use `expected_revision: nil` next time.
+  - A `{:parent, signal}` relay is bound to the parent process. When another
+    process holds the parent's key, the relay is rejected with
+    `:parent_retired`.
+  - When a job's watcher is lost, the actor receives `:directive_failed` with
+    `%{target: {:job, tag}, reason: {:result_unconfirmed, job_id}}`, and
+    `:job_stop` reports `:unconfirmed`.
+  - A restored cron entry that cannot be armed stays in the calendar and in
+    checkpoints. It is retried with a backoff from 1 s to 60 s.
+  - Before saving for `hibernate`, idle or shutdown, an actor handles its
+    own queued `:directive_failed` signals. When the idle timer fires, the
+    actor answers queued attaches first.
+  - `Signal.time` is converted to UTC. `Signal.child/4` raises
+    `ArgumentError` for an explicit invalid `:correlation_id`, such as
+    `false`. A router keeps any explicit non-nil route `:id` exactly,
+    including `false`. `Bus.publish/3` raises `ArgumentError` for a signal
+    whose envelope is invalid.
+
+- `:start_source` with a different source ID starts the replacement before
+  stopping the current source and keeps the current one if the start fails.
+  With the same ID the current source still stops first; implement
+  `validate/1` to protect it. Relays already admitted from a source that its
+  owner stopped or replaced are discarded for the runtime timeout instead of
+  reaching the owner (ingress outcome `:source_retired`).
+
+### Documentation
+
+- Added the [Keyed actors and teams](guides/actors.md) and [Signals, Bus,
+  Journal and webhooks](guides/signals.md) guides, [Actor recipes](guides/recipes/coordination-actors.md), and the
+  `exagent-actors` package skill (12 skills in total). The coordination guide
+  now routes to these pages.
+- Added the checkout-only `coordload32` qualification suite for coordinated
+  jobs on direct Anthropic Haiku 5.5. It measures provider concurrency,
+  cancellation at four boundaries, checkpoint recovery on private PostgreSQL,
+  repeated workflow resume, process relay retirement and ten minutes of
+  mixed traffic. [Cases and budget](../test/support/live_qualification/README.md#coordination-under-load-on-direct-anthropic-haiku-55)
+
+- Added the checkout-only `stress32` qualification suite for the agent loop
+  with direct Anthropic Haiku 5.5. Its receipts compare each Messages response
+  with the host's accounting and record long-history restoration, retention,
+  tool execution and stream cancellation. [Cases and budget](../test/support/live_qualification/README.md#agent-core-stress-on-direct-anthropic-haiku-55)
+
+- Added the checkout-only `coord32` qualification suite for coordinated agents
+  on Anthropic Haiku 5.5. Its seven cases cover keyed job delivery, topology,
+  workflow resume, actor checkpoint recovery, bounded fan-out, tool errors and
+  in-flight cancellation. Offline mode exercises the same paths with synthetic
+  responses. [Runner and budget](../test/support/live_qualification/README.md#coordination-on-direct-anthropic-haiku-32)
+
+- Documented [durable coordination of domain events](guides/recipes/framework-integrations.md#coordinate-a-long-lived-entity-from-domain-events) using host-owned entity state and Oban delivery, with ExAgent jobs and approvals for the steps that need an agent.
+- Documented how to verify recovery after losing the host VM between the external commit and the local confirmation.
+- Documented how the host reports a recoverable C7 review to the entity while it awaits resolution.
+- Documented how a recovered shipment distinguishes a booking that may still be active from one that requires reconciliation.
+- Included an offline supervisor example that routes results from background model work and declines admission when its job slot is full.
+
 ## [3.1.0] - 2026-12-04
 
 ExAgent 3.1.0 is a strictly additive minor release over 3.0.0: all stable 3.0
@@ -4946,9 +5287,8 @@ Historical implementation and fix evidence, before the final receipt:
 ### 2026-09-22 design replan — official stock ReqLLM, pending implementation
 
 - Adopt design8.22: own runtime/minimal Model over an official ReqLLM release,
-  without fork, vendoring, patch, monkeypatch, private wire parser or Jido runtime.
-  Jido AI2.3.0 locks ReqLLM1.17.1; inspected main locks1.22.0 and does not solve
-  invalid-arguments normalization, usage presence, hard RAM or atomic continuation.
+  without fork, vendoring, patch, monkeypatch, private wire parser or
+  third-party agent runtime.
   Durable source/version evidence is in framework-direction§9; prior comparison
   and test counts remain dated evidence, not fresh acceptance.
 - First R1.2 gate: mandatory generic `{arguments: object}` envelope, still an
@@ -5071,7 +5411,7 @@ Historical implementation and fix evidence, before the final receipt:
 
 - Record the user's request to adopt ReqLLM and prioritize ExAgent as a reusable
   personal foundation for future Elixir applications, independent of current
-  proof-of-concept consumers. Compare Jido, LangChain, Nous and Ash AI and recommend
+  proof-of-concept consumers. Compare existing Elixir agent frameworks and recommend
   retaining a focused ExAgent runtime over ReqLLM's one-interaction boundary.
 - Plan H3.0 for the common adapter, contract acceptance and removal of duplicated
   provider transport. Usage availability, streaming bounds, continuation metadata,

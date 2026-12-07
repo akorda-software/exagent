@@ -1,7 +1,17 @@
 defmodule ExAgent.TelemetryMetricsTest do
   use ExUnit.Case, async: true
   alias ExAgent.Telemetry, as: Events
+  alias ExAgent.Coordination.Actors
   alias ExAgent.Message.{Part, Response, Usage}
+
+  defmodule StoppingActor do
+    @behaviour ExAgent.Coordination.Actor
+    def init(data), do: data
+    def handle_signal(:started, _, data), do: {data, [{:stop, :done}]}
+    def terminate(:done, _), do: :ok
+  end
+
+  def record(event, %{count: 1}, %{actor_id: id}, {id, pid}), do: send(pid, {id, event})
 
   def record(_event, measurements, %{agent: "metric-values"} = metadata, pid),
     do: send(pid, {:measurement, measurements, metadata})
@@ -12,16 +22,21 @@ defmodule ExAgent.TelemetryMetricsTest do
     sources = Path.wildcard(Path.expand("../../lib/exagent/**/*.ex", __DIR__))
 
     inventory =
-      Enum.reduce(sources, MapSet.new(), fn file, events ->
+      Enum.reduce(sources, observed_lifecycle_events(), fn file, events ->
         {_, events} =
           file
           |> File.read!()
           |> Code.string_to_quoted!()
           |> Macro.prewalk(events, fn
-            {{:., _, [{:__aliases__, _, [:ExAgent, :Telemetry]}, :execute]}, _, [name | _]} = node,
-            set
-            when is_list(name) ->
+            {{:., _, [{:__aliases__, _, alias}, :execute]}, _, [name | _]} = node, set
+            when is_list(name) and alias in [[:ExAgent, :Telemetry], [:Telemetry]] ->
               {node, MapSet.put(set, [:exagent | name])}
+
+            # Actor events go through its private event/3 helper.
+            {:event, _, [_, name, _]} = node, set when is_atom(name) ->
+              if String.ends_with?(file, "coordination/actor.ex"),
+                do: {node, MapSet.put(set, [:exagent, :actor, name])},
+                else: {node, set}
 
             node, set ->
               {node, set}
@@ -45,6 +60,7 @@ defmodule ExAgent.TelemetryMetricsTest do
                  :stage,
                  :mode,
                  :reason,
+                 :reason_class,
                  :kind,
                  :verdict,
                  :command,
@@ -52,11 +68,31 @@ defmodule ExAgent.TelemetryMetricsTest do
                  :usage_status,
                  :source,
                  :outcome,
-                 :key
+                 :key,
+                 :store_label,
+                 :trigger,
+                 :mode
                ] == []
     end
 
     assert length(Enum.uniq_by(metrics, & &1.name)) == length(metrics)
+  end
+
+  # The actor composes event names at runtime. Observe its actual emissions
+  # alongside the literal Telemetry.execute/3 sites checked by the inventory.
+  defp observed_lifecycle_events do
+    id = make_ref()
+    events = [[:exagent, :actor, :stop], [:exagent, :actor, :terminate]]
+    :ok = :telemetry.attach_many(id, events, &__MODULE__.record/4, {id, self()})
+    on_exit(fn -> :telemetry.detach(id) end)
+    rt = %Actors{registry: __MODULE__.Registry, supervisor: __MODULE__.Supervisor}
+    start_supervised!({Actors, rt})
+    {:ok, _} = Actors.start(rt, id, StoppingActor, nil)
+
+    for event <- events, into: MapSet.new() do
+      assert_receive {^id, ^event}, 1000
+      event
+    end
   end
 
   test "fixed attempt series use only their own bounded event dimensions" do

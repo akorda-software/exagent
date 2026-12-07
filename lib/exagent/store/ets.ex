@@ -95,6 +95,25 @@ defmodule ExAgent.Store.ETS do
 
   @impl true
   @doc false
+  def load_actor_checkpoint(table, key) do
+    case :ets.lookup(table, {:actor_checkpoint, key}) do
+      [{_, rev, writer, bytes}] -> {:ok, rev, writer, bytes}
+      [] -> :not_found
+      _ -> {:error, :invalid_checkpoint}
+    end
+  end
+
+  @impl true
+  @doc false
+  def cas_actor_checkpoint(table, key, expected, writer, body) do
+    case record_owner(table) do
+      nil -> {:error, :unsupported_store_capability}
+      owner -> GenServer.call(owner, {:actor_checkpoint, key, expected, writer, body})
+    end
+  end
+
+  @impl true
+  @doc false
   def finalize_format(table, change) do
     case record_owner(table) do
       nil -> {:error, :unsupported_store_capability}
@@ -460,6 +479,28 @@ defmodule ExAgent.Store.ETS do
 
   @impl true
   def handle_call(:isolated_table, _from, {table, _, _} = state), do: {:reply, table, state}
+
+  def handle_call({:actor_checkpoint, key, expected, writer, body}, _from, {table, _, _} = state) do
+    reply =
+      case {expected, load_actor_checkpoint(table, key)} do
+        {:absent, :not_found} when is_binary(body) ->
+          :ets.insert(table, {{:actor_checkpoint, key}, 1, writer, body})
+          :ok
+
+        {{rev, token}, {:ok, rev, token, previous}} ->
+          bytes = if body == :claim, do: previous, else: body
+          :ets.insert(table, {{:actor_checkpoint, key}, rev + 1, writer, bytes})
+          :ok
+
+        {_, {:error, _} = error} ->
+          error
+
+        _ ->
+          {:error, :conflict}
+      end
+
+    {:reply, reply, state}
+  end
 
   def handle_call(
         {:turn_admission, {:admission, id} = physical, key, action},

@@ -119,7 +119,7 @@ unit = opts[:reserve_usd] || minimum_unit
 true =
   max_count in 1..80 and max_usd > 0 and max_usd <= 5 and unit >= minimum_unit and unit <= max_usd
 
-true = to_string(Application.spec(:req_llm, :vsn)) == "1.31.0"
+true = to_string(Application.spec(:req_llm, :vsn)) == "1.32.0"
 key_name = if direct, do: direct.key, else: "OPENROUTER_API_KEY"
 key = if live, do: System.fetch_env!(key_name), else: "synthetic-not-a-credential"
 true = byte_size(key) > 0

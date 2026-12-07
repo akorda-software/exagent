@@ -102,13 +102,21 @@ defmodule ExAgent.Mix.CatalogLockTest do
     nested = %{secret => {[%{dsn: escaped}], :fixture}}
 
     File.cd!(dir, fn ->
+      {ref, _, _} = item = entry("nested")
+      select(ref, [item])
+      assert {:ok, ^ref} = CatalogLock.write(:exagent, "priv/exagent/catalog.lock")
+
+      assert_raise Mix.Error, ~r/active Mix project root/, fn ->
+        Mix.Tasks.Exagent.Catalog.Lock.run([])
+      end
+
       Application.put_env(:exagent, :exagent_catalog_lock, {__MODULE__, :raise_nested, [nested]})
 
       error =
         assert_raise Mix.Error,
                      ~r/callback failed \(ArgumentError\): missing catalog fixture/,
                      fn ->
-                       Mix.Tasks.Exagent.Catalog.Lock.run([])
+                       Mix.Tasks.Exagent.Catalog.Lock.run(["--check"])
                      end
 
       assert error.message =~ "[redacted]"
@@ -119,7 +127,7 @@ defmodule ExAgent.Mix.CatalogLockTest do
 
       error =
         assert_raise Mix.Error, ~r/callback failed \(ErlangError\)/, fn ->
-          Mix.Tasks.Exagent.Catalog.Lock.run([])
+          Mix.Tasks.Exagent.Catalog.Lock.run(["--check"])
         end
 
       refute error.message =~ secret

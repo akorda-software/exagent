@@ -1566,6 +1566,101 @@ defmodule ExAgent.SequenceRunTest do
 
   defp frame(record), do: record["execution"]["progress"]["runtime"]
 
+  test "ToolStep resumes after its owner dies at the committed first step", c do
+    alias ExAgent.Coordination.ToolStep
+    alias ExAgent.Tool
+    owner = self()
+    fault = start_supervised!({Agent, fn -> {"step_output", :hold} end})
+
+    store =
+      Store.scoped({FaultStore, %{table: __MODULE__, owner: owner, fault: fault}}, "tool-steps")
+
+    config = %{c.config | store: store, lease_ms: 500, active_time_limit_ms: nil}
+    refs = %{definition: c.config.policy, policy: c.config.policy}
+
+    steps =
+      for id <- ~w(first second) do
+        tool =
+          Tool.new(
+            name: id,
+            takes_ctx: false,
+            call: fn %{"n" => n} ->
+              send(owner, {:effect, id, n})
+              %{"n" => n + 1}
+            end
+          )
+
+        ToolStep.new(id, tool, refs)
+      end
+
+    definition = Composition.new(id: "steps", version: "1", steps: steps)
+
+    {pid, monitor} =
+      spawn_monitor(fn -> Composition.run(definition, ~s({"n":1}), continuation: config) end)
+
+    assert_receive {:effect, "first", 1}, 2_000
+    assert_receive {:held_input, writer}, 2_000
+    writer_monitor = Process.monitor(writer)
+    Process.exit(pid, :kill)
+    assert_receive {:DOWN, ^monitor, :process, ^pid, :killed}
+    assert_receive {:DOWN, ^writer_monitor, :process, ^writer, _}
+    assert {:ok, %{record: saved}} = Continuation.get(store, config.id, diagnostics: true)
+    assert frame(saved)["cursor"] == "between_steps"
+
+    Process.sleep(
+      max(0, saved["execution"]["lease_until"] - System.system_time(:millisecond) + 1)
+    )
+
+    assert {:ok, %{record: ready}} =
+             Continuation.recover(store, config.id,
+               record_id: saved["record_id"],
+               revision: saved["revision"],
+               operation_id: "recover",
+               actor: :host,
+               authorize: fn :host, :recover, _ -> {:ok, "host"} end,
+               diagnostics: true
+             )
+
+    reference = ContinuationRecord.runtime_reference(ready, config.id)
+
+    assert {:ok, %{output: ~s({"n":3})}} =
+             Composition.resume(definition, reference, continuation: config)
+
+    assert_received {:effect, "second", 2}
+    refute_received {:effect, _, _}
+  end
+
+  test "a ToolStep that returns a tool error fails as the last leaf of a sequence or flow", c do
+    alias ExAgent.Coordination.{Flow, ToolStep}
+
+    tool =
+      ExAgent.Tool.new(
+        name: "refuse",
+        takes_ctx: false,
+        call: fn _ -> {:tool_error, "conflict"} end
+      )
+
+    refs = %{definition: c.config.policy, policy: c.config.policy}
+    step = ToolStep.new("refuse", tool, refs)
+
+    for module <- [Composition, Flow] do
+      opts = [id: "strict", version: "1", steps: [step]]
+
+      opts =
+        if module == Flow, do: [kind: :parallel, failure_policy: :fail_fast] ++ opts, else: opts
+
+      config = %{c.config | id: inspect(module)}
+
+      assert {:error,
+              %RunError{
+                reason:
+                  {:model_request_failed,
+                   %ExAgent.RequestError{reason: {:tool_step_status, "tool_error"}}}
+              }} =
+               module.run(module.new(opts), "{}", continuation: config)
+    end
+  end
+
   defp scope_owned_by(owner) do
     {:monitored_by, monitors} = Process.info(owner, :monitored_by)
 

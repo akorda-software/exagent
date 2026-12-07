@@ -1670,6 +1670,16 @@ defmodule ExAgent.Continuation do
   already recorded. A malformed binding, key or acceptance returns
   `{:error, :invalid_effect_retry}`.
 
+  The error does not say which check failed. The causes are a binding that
+  does not match a retryable effect of the record, a missing
+  `accept_duplicate_risk: true` for a model effect or unconfirmed write, a
+  missing or malformed `:idempotency_key` when the original attempt recorded
+  none, a key that differs from the recorded one, an effect that only accepts
+  reconciliation, and an intent changed since `get/2`. For each refusal
+  detected before the Store transition, `Logger.debug/1` names the failed
+  check without option values. Enable debug logging for the calling process,
+  for example with `Logger.put_process_level(self(), :debug)`.
+
   For a new model retry, pass `:agent` and its `:continuation` binding as
   for `reconcile_model/5`. Use the trusted definition, policy, model reference
   and codec for the effect's `:leaf` from `get/2`. After authorization, the
@@ -1727,7 +1737,7 @@ defmodule ExAgent.Continuation do
         &Retry.preflight(&1, &2, opts, store)
       )
     else
-      _ -> {:error, :invalid_effect_retry}
+      _ -> Retry.refuse(:binding)
     end
   end
 

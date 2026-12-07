@@ -3,7 +3,23 @@ defmodule ExAgent.Models.ReqLLM.ModelSpec do
 
   @local_chat_providers [:ollama, :lmstudio, :vllm]
 
+  # Direct Messages restrictions omitted by some llm_db entries. Explicit
+  # catalogue values and host-supplied inline capabilities take precedence.
+  @external_resource Path.expand("../../../../priv/anthropic-unforced-tools.txt", __DIR__)
+  @unforced_tools @external_resource |> File.read!() |> String.split()
+
   def local_provider?(provider), do: provider in @local_chat_providers
+
+  def forced_tool_choice?(model) do
+    case get_in(model.capabilities || %{}, [:tools, :forced_choice]) do
+      value when is_boolean(value) ->
+        value
+
+      _ ->
+        model.provider != :anthropic or
+          (model.provider_model_id || model.id) not in @unforced_tools
+    end
+  end
 
   def resolve(spec) do
     case resolve_local(spec) do

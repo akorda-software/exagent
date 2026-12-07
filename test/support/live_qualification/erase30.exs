@@ -29,13 +29,13 @@ defmodule G3.Erase30 do
     :ok = File.chmod(artifacts, 0o700)
 
     source = G3.Source.fingerprint()
-    true = to_string(Application.spec(:req_llm, :vsn)) == "1.31.0"
+    true = to_string(Application.spec(:req_llm, :vsn)) == "1.32.0"
     true = model(@model, "offline", reasoning_mode: :disabled).profile == :anthropic_messages_v1
 
     write_json(Path.join(artifacts, "manifest.json"), %{
       source: source,
       model: @model,
-      req_llm: "1.31.0",
+      req_llm: "1.32.0",
       live: live,
       budget_usd: budget,
       reserved_usd: @reservation_usd

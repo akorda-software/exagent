@@ -7,17 +7,19 @@ defmodule ExAgent.RuntimeTask do
 
     Task.Supervisor.async_nolink(
       ExAgent.TaskSupervisor,
-      fn ->
-        worker = self()
-        ready = make_ref()
-        spawn_link(fn -> watch(owner, worker, ready) end)
-
-        receive do
-          {^ready, :ready} -> fun.()
-        end
-      end,
+      fn -> with_owner(owner, fun) end,
       shutdown: :brutal_kill
     )
+  end
+
+  def with_owner(owner, fun) do
+    worker = self()
+    ready = make_ref()
+    spawn_link(fn -> watch(owner, worker, ready) end)
+
+    receive do
+      {^ready, :ready} -> fun.()
+    end
   end
 
   defp watch(owner, worker, ready) do

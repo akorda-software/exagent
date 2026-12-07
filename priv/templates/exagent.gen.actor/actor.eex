@@ -1,0 +1,39 @@
+defmodule <%= @module %> do
+  @moduledoc """
+  A keyed actor supervised by `ExAgent.Coordination.Actors`.
+
+  `handle_signal/3` is pure: it returns the next data and a list of
+  directives, and the runtime executes them. Start it with
+  `ExAgent.Coordination.Actors.get_or_start/5` and test it without processes
+  with `ExAgent.Coordination.Testing.run_handler/3`.
+  """
+  @behaviour ExAgent.Coordination.Actor
+
+  # Stop after this many rejected directives (the max_errors recipe).
+  @max_errors 3
+  @heartbeat_ms 60_000
+
+  @impl true
+  def init(input), do: %{input: input, errors: 0, events: 0}
+
+  @impl true
+  def handle_signal(:started, _payload, data), do: {data, arm(data)}
+
+  # A checkpoint restores the data and cron entries. Timers, sources, children
+  # and owned processes are volatile, so arm them again on every recovery.
+  def handle_signal(:recovered, %{from: _from}, data), do: {data, arm(data)}
+
+  def handle_signal(:heartbeat, _payload, data), do: {data, []}
+
+  def handle_signal(:directive_failed, _failure, data) do
+    data = %{data | errors: data.errors + 1}
+
+    if data.errors >= @max_errors,
+      do: {data, [{:stop, {:max_errors, data.errors}}]},
+      else: {data, []}
+  end
+
+  def handle_signal(_type, _payload, data), do: {%{data | events: data.events + 1}, []}
+
+  defp arm(_data), do: [{:repeat, :heartbeat, @heartbeat_ms, {:heartbeat, nil}}]
+end

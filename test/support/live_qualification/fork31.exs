@@ -30,7 +30,7 @@ defmodule G3.Fork31 do
     :ok = File.mkdir(artifacts)
     :ok = File.chmod(artifacts, 0o700)
     source = G3.Source.fingerprint()
-    "1.31.0" = to_string(Application.spec(:req_llm, :vsn))
+    "1.32.0" = to_string(Application.spec(:req_llm, :vsn))
 
     write_json(Path.join(artifacts, "manifest.json"), %{
       source: source,

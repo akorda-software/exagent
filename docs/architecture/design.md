@@ -1,7 +1,7 @@
 # Diseño de ExAgent
 
-Contratos vigentes por subsistema tras la publicación de 3.0.0, en evolución
-aditiva hacia 3.1.0 (rama `3.1.0`). Es un documento vivo: describe lo que el
+Contratos vigentes por subsistema tras la publicación de 3.1.0, en evolución
+aditiva hacia 3.2.0 (rama `3.2.0`). Es un documento vivo: describe lo que el
 código hace hoy, sus invariantes y las decisiones que siguen en pie. Cuando
 cambie un contrato, actualiza la sección del subsistema y añade una entrada
 breve al [registro de decisiones](#12-registro-de-decisiones).
@@ -122,6 +122,8 @@ Criterios para congelar la 3.0.0:
   persistidos versionados y documentación que separa lo probado de lo futuro.
   Al particionar, el gate del paquete compara miembros, cabeceras y metadatos
   de Hex aunque el sistema de archivos enumere las rutas en otro orden.
+  Las VMs de la suite comparten el presupuesto de CPUs del host y el recibo
+  registra los schedulers efectivos del [gate particionado](../development/verification.md#rutina-local-bincheck).
   G4 comprueba los metadatos de la versión y el inventario del TAR de Hex.
   Las candidatas `-rc.N` pasan por la misma verificación de paquete y tag.
 
@@ -146,6 +148,25 @@ heredan el nivel. Los campos, opciones y variantes candidatas se identifican
 en la documentación del contrato. Una integración candidata conserva su nivel
 si se usa a través de un módulo estable. Las migraciones de APIs candidatas deben
 respetar las reglas de restauración de [§8](#8-persistencia-y-continuaciones-c7-aprobación-y-continuación-persistidas).
+
+`Coordination.Actors.get_or_start/5` es la entrada candidata para una raíz
+gestionada por clave y partición. La activación comparte una carga y comprueba
+la política ya registrada. Con `attach: pid` el éxito incluye un tercer elemento,
+el vínculo opaco que libera `Actors.detach/2`. Cada encarnación mantiene un
+monitor por cliente y admite hasta 1.024 clientes. El último cliente que se
+desconecta o muere permite armar el plazo de reposo. El reinicio, la elegibilidad
+para dormir y el cierre del supervisor se detallan en [R1](#2026-12-05--raíces-gestionadas-y-reposo-por-inactividad-r1).
+W2 añade la señal uniforme de recuperación desde checkpoint, la parada desde
+un lote, la limpieza acotada y el inventario paginado de la partición.
+W4 incorpora procesos OTP con dueño y el relevo ligado a su generación.
+
+`Coordination.Actors.Topology` valida equipos de procesos y planifica oleadas
+con dueño y prerrequisitos. `reconcile/4` materializa los nodos eager,
+`ensure_node/5` activa una clausura lazy y `status/3` compara la propiedad
+esperada con la observada. Cada clave es `{root_id, node.key}` en la partición
+([R2](#2026-12-05--topología-y-reconciliación-de-equipos-de-actores-r2)). El
+runtime acepta además presupuestos optativos por lote, recursos y bytes de
+checkpoint ([R4 y R7](#2026-12-05--reemplazo-seguro-de-fuentes-y-presupuestos-opcionales-del-actor-r4-y-r7)).
 
 Para promover un contrato a estable, registra un ensayo de adopción en una
 aplicación y una cualificación del mismo recorrido con el proveedor o backend
@@ -195,6 +216,7 @@ identifican la extensión con **Candidate API.** encima del bloque.
 | Superficie | Estable | Candidata |
 |---|---|---|
 | Núcleo | `ExAgent`, `Result`, `RunContext`, `RunError`, `RunPaused`, `RequestError`, `ModelRetry`, `UsageLimits`, `CostGuard` | `ExAgent.preview_request/3`, `Result.citations/1` |
+| Acciones sin modelo | — | `Tool.execute/3`, `Tool.execute_many/2`, `Tool.chain/3`, `Tool.Receipt`, `Coordination.ToolStep` |
 | Mensajes | `Message`, `Message.Request`, `Message.Response`, `Message.Usage`, `Message.Part`, `Message.Part.JobNotice`, `Message.Part.Retry`, `Message.Part.System`, `Message.Part.Text`, `Message.Part.Thinking`, `Message.Part.ToolCall`, `Message.Part.ToolReturn`, `Message.Part.User`. El historial y su códec JSON son portables y versionados. | `Message.Citation`, `Message.Citation.Range`, `Message.Part.User.file_reference/4`, `Message.Response.citations/1`, `Message.Usage.with_estimated_cost/2`, `Message.Usage.service_tier/1`, `Message.Usage.cache_hit_ratio/1` |
 | Modelos y cuotas | `Model`, `ModelProfile`, `ModelSettings`, `ModelRequestParameters`, `Models.ReqLLM`, `Models.Fallback`, `Models.Test`, `RateLimiter`, `RateLimiter.Adapter`, `RateLimiter.Postgres`. Los perfiles ReqLLM tienen la cobertura indicada en la [guía de modelos](../guides/models-and-limits.md). | Opciones `:service_tier`, TTL de OpenAI y `:reasoning_summary` de Responses |
 | Presupuesto compartido | `UsageLimits.Budget`, `UsageLimits.Budget.Adapter`, `UsageLimits.Budget.ETS`, `UsageLimits.Budget.Postgres` | `UsageLimits.WrapUp` |
@@ -204,13 +226,14 @@ identifican la extensión con **Candidate API.** encima del bloque.
 | Embeddings y rerank | — | `Embeddings`, `Embeddings.Embedding`, `Embeddings.Reranking`, `Embeddings.Error` |
 | Runtime y eventos | `Server`, `Server.Snapshot`, `Server.regenerate/2`, `Server.regeneration_target/2`, `AgentSupervisor`, `Conversations`, `Conversations.Registry`, `Runtime`, `PubSub`, `PubSub.Local`, `PubSub.None`, `PubSub.Phoenix`, `Event`, `Telemetry` | `Steering`, `Server.steer_run/3`, `Conversations.fork/3`, `Conversations.discard_fork/2`, eventos `:child_run_stopped` y `:job_started` |
 | Chat y transportes | `Chat`, `Chat.Reader`, `Chat.InputForm` | `Chat.SSE`, `Chat.AISDK`, `Chat.AGUI`, `Chat.AGUI.Input` |
-| Sesiones y workflows | `Session`, `Session.Snapshot`, `Session.StateCodec`, `Session.Participant`, `Session.SharedState`, `Session.TurnPolicy`, `Session.TurnPolicy.Initiative`, `Session.TurnPolicy.RoundRobin`, `Session.TurnPolicy.SupervisorPolicy`, delegación de `Coordination` | `Handoff`, `Coordination.Composition`, `Coordination.Flow`, `Coordination.Result`, `Coordination.subagent_tool/2` |
-| Persistencia y Jobs | `Store`, `Store.ETS`, `Store.Postgres`, `Store.namespace/1`, `Continuation`, `Continuation.ApprovalRequest`, `CheckpointError`, `Jobs`, `Jobs.Job`, `Jobs.Durable`, `Jobs.Durable.recovery/2`, `Catalog`, `Catalog.cast/1`, `Continuation.DeferredCall`, `Continuation.Recovery`, `Continuation.Recovery.Policy`, `Continuation.adopt/4`, `Continuation.census/2`, `Continuation.reconcile_tool/4`, `Retention`, `Store.Postgres.Maintenance`. Los requisitos de SQL y Oban están en las guías de [persistencia](../guides/durability-and-approvals.md) y [Jobs](../guides/recipes/continuation-jobs.md). | `Store.ContractCase`, `Store.agent_key_in_namespace?/2`, `Store.retention_subject/3`, `Store.Postgres.check_recovery_schema/1`, `Jobs.Durable.definition/1`, `Jobs.Durable.delivery_queue/2` |
+| Sesiones y workflows | `Session`, `Session.Snapshot`, `Session.StateCodec`, `Session.Participant`, `Session.SharedState`, `Session.TurnPolicy`, `Session.TurnPolicy.Initiative`, `Session.TurnPolicy.RoundRobin`, `Session.TurnPolicy.SupervisorPolicy`, delegación de `Coordination` | `Handoff`, `Coordination.Composition`, `Coordination.Flow`, `Coordination.Result`, `Coordination.subagent_tool/2`, `Coordination.Actors`, `Coordination.Actor`, `Coordination.Actors.Calendar`, `Coordination.Actors.CheckpointStore`, `Coordination.Actors.Topology`, `Coordination.Router`, `Coordination.Signal`, `Coordination.Bus`, `Coordination.Journal`, `Coordination.Webhook`, `Coordination.Testing` |
+| Procesos vivos de actores | — | `{:spawn_process, tag, child_spec}`, `Actors.relay(handle, signal)` y la señal `:process_exit` |
+| Persistencia y Jobs | `Store`, `Store.ETS`, `Store.Postgres`, `Store.namespace/1`, `Continuation`, `Continuation.ApprovalRequest`, `CheckpointError`, `Jobs`, `Jobs.Job`, `Jobs.Durable`, `Jobs.Durable.recovery/2`, `Catalog`, `Catalog.cast/1`, `Continuation.DeferredCall`, `Continuation.Recovery`, `Continuation.Recovery.Policy`, `Continuation.adopt/4`, `Continuation.census/2`, `Continuation.reconcile_tool/4`, `Retention`, `Store.Postgres.Maintenance`. Los requisitos de SQL y Oban están en las guías de [persistencia](../guides/durability-and-approvals.md) y [Jobs](../guides/recipes/continuation-jobs.md). | `Store.ContractCase`, `Store.agent_key_in_namespace?/2`, `Store.retention_subject/3`, `Store.load_actor_checkpoint/2`, `Store.cas_actor_checkpoint/5`, `Store.Postgres.check_recovery_schema/1`, `Jobs.Durable.definition/1`, `Jobs.Durable.delivery_queue/2` |
 | Contexto | `Memory`, `Memory.ETS`, `Memory.Postgres`, `Skill`, `Skills`, `Skills.Gate`, `Skills.Restore` | `Memory.erase_scope/2`, `Compaction`, `Compaction.Summary`, `Compaction.Memo`, `Compaction.ClearToolResults`, `Plan`, `Workspace`, `Workspace.Backend`, `Workspace.Directory`, `Workspace.Memory`, `Workspace.Results`, `Workspace.Scratch` |
 | MCP y Sandbox | `MCP.Client`, `MCP.Protocol`, `MCP.Server`, `MCP.Server.Plug` para los perfiles de la [guía MCP](../guides/mcp.md) | `MCP.Client.Tasks`, `Sandbox`, `Sandbox.Backend`, `Sandbox.Docker`, `Sandbox.Memory`, `MCP.OAuth`, `:mrtr_approval`, `{:input, responses}`, `:mcp_input_required`, `supply_result/4`, `MCP.Client.snapshot/1`, `MCP.Snapshot` de supply_result |
 | Pruebas y evaluación | `Case`, `Testing`, `Fixture`, `Eval`, `Eval.Case`, `Eval.Evaluator`, `Eval.Report`, `Eval.Result`, `Eval.Suite`, `Eval.Online` con su cola local | `Case.assert_stable_prefix/3`, `Eval.output_checks/1`, `Eval.tool_sequence/2`, `Eval.budget/1`, `Eval.calibration/3`, `Eval.judge/1`, `Eval.Case.from_run/2`, `Eval.Suite.capture/1`, `Eval.Suite.labels/0`, `Eval.Online.Durable`, `Eval.Scenario`, `Eval.Simulator`, `Eval.Capture`, `Optimize`, `Optimize.Result` |
 | Observabilidad | `Observability.BoundedProcessor`, `Observability.OpenTelemetry` | `Observability.ReqLLM`, `Observability.ReqLLM.Maintenance`, `Observability.ReqLLM.Metrics` |
-| Tareas de Mix | `mix exagent.doctor`, `mix exagent.install` con `--chat`, `--model`, `--auth`, `--no-auth` y `--scope`, `mix exagent.gen.live`, `mix exagent.gen.agent`, `mix exagent.gen.approvals`, `mix exagent.eval`, `mix exagent.catalog.lock` | `mix exagent.mcp.lock`, `mix exagent.eval.capture`, `mix exagent.qualify` |
+| Tareas de Mix | `mix exagent.doctor`, `mix exagent.install` con `--chat`, `--model`, `--auth`, `--no-auth` y `--scope`, `mix exagent.gen.live`, `mix exagent.gen.agent`, `mix exagent.gen.approvals`, `mix exagent.eval`, `mix exagent.catalog.lock` | `mix exagent.mcp.lock`, `mix exagent.eval.capture`, `mix exagent.qualify`, `mix exagent.gen.actor` |
 | Paquetes del checkout | — | `KinoExAgent`, `ExAgentAsh`, `mix exagent_ash.install` |
 | Evolución del Store | `Migration` | `Store.format_level/1`, `Store.finalize_format/2`, `mix exagent.upgrade` |
 | Seguimientos programados | — | `Tool.FollowUp`, `Jobs.Durable.FollowUps` |
@@ -241,7 +264,7 @@ Variantes candidatas dentro de contratos estables:
 |---|---|
 | Tool y contexto | Los campos y opciones de `Tool` `reservation_cents` y `max_heap_bytes`, y el campo `mcp_input` del cliente MCP de julio. El `:call_ref` proyectado en solicitudes de aprobación y llamadas diferidas conserva su nivel candidato. |
 | Evaluación | El uso de escenarios como entrada, sus campos en resultados e informes, la opción `:step` de los evaluadores de tools y el sustituto `:delegate` de `Testing` para un hijo durable. |
-| Modelos y mensajes | `ModelProfile.reasoning_binding` y `file_references`, `Message.Response.citations` y `Message.Usage.units`. La continuación de un terminal de solo narración en Responses sigue pendiente de evidencia. |
+| Modelos y mensajes | `ModelProfile.reasoning_binding`, `file_references` y `forced_tool_choice`, `Message.Response.citations` y `Message.Usage.units`. La continuación de un terminal de solo narración en Responses sigue pendiente de evidencia. |
 | Doctor | `--base-url`, `--service-tier` y el aviso `model.service_tier_retirement` para la retirada de niveles de servicio. |
 | Límites y gasto | Los overrides `:usage_limits` por llamada en el núcleo y Server. La integración `:spend_budget` en el agente, sus variantes de error de run y los eventos bajo `[:exagent, :usage_limits, :budget]` son candidatos. También lo son `:thresholds` en los adaptadores y la atribución `:labels` en la reserva y el recibo. |
 | Permisos | `args:` bajo `:rules`, con globs y comparadores `:command`, `:url` y `:path`. También `permission_rule` en la aprobación y su evento. Las reglas por nombre y `Permissions.decide/2` son estables. |
@@ -330,6 +353,15 @@ liquida sus peticiones abiertas con la evidencia disponible y libera sus callbac
 El lote proyecta progreso
 solo si hay un consumidor. El coste de los recorridos del historial y del ledger
 se mide con la [sonda de carga](../guides/observability.md#offline-load-measurements).
+
+La suite opt-in `stress32` contrasta el núcleo con Anthropic Messages. Para
+cada solicitud conserva los contadores de uso recibidos y el tamaño enviado.
+Compara el historial JSON antes y después de pasar por Store.ETS y contrasta
+las firmas del proveedor con las que viajan en la siguiente petición. Al
+interrumpir un stream mide la salida de los procesos y observa el cierre de
+la conexión del cliente en un relé local. El coste facturado y la duración
+del trabajo remoto tras el cierre quedan desconocidos.
+[Casos y reproducción](../../test/support/live_qualification/README.md#agent-core-stress-on-direct-anthropic-haiku-55)
 
 **Responsabilidad.** Ejecutar una definición de agente contra un prompt: pasos
 modelo ⇄ tools hasta un output validado, una pausa confirmada o un error con
@@ -1458,7 +1490,7 @@ umbral antes de emitir la alerta. La entrega puede perderse tras un corte.
 - `max_tokens` en stream ≤4096, razonamiento incluido, lo que se queda corto con effort alto.
 - No hay cota de RAM predecode: `process_stream` es O(respuesta) y las colas upstream pueden adelantarse.
 - Los siblings de tool call que stock borra no se pueden detectar. Un refusal perdido junto a JSON válido puede producir un output válido.
-- En buffered, OpenAI Chat de ReqLLM 1.31 no expone `Retry-After`.
+- En OpenAI Chat buffered, un `Retry-After` válido llega a `RequestError.retry_after_ms` desde ReqLLM 1.32.
 - Fallback:
   - `estimate_cost` recibe el grupo y `model_name`/`system` informan del primer candidato.
   - Los reintentos anidados se multiplican.
@@ -3425,6 +3457,24 @@ como tool dentro del ámbito del padre, ejecutar secuencias, routers y fan-out/f
 durables definidos por el host (`Composition`, `Flow`), lanzar trabajo volátil fuera
 del run (`Jobs`) y medir la calidad de un agente sobre casos repetibles (`Eval`).
 
+La suite opt-in `coord32` verificó estas capas con Haiku 5.5 y ReqLLM 1.31.0
+y 1.32.0. Ambas ejecuciones pasaron los 41 oráculos con 17 admisiones.
+El 5 de diciembre de 2026, una composición reanudada desde ETS conservó el
+efecto del primer ToolStep y completó su paso de modelo. Ocho actores con
+jobs simultáneos consumieron un turno de proveedor por vez. Durante una
+petición ya enviada, `Actors.stop/2` retiró la entrega a la encarnación
+anterior y `Jobs.cancel/2` canceló el job independiente. El recibo conservó
+el uso desconocido. [Casos y límites](../../test/support/live_qualification/README.md#coordination-on-direct-anthropic-haiku-32)
+
+En la cualificación de carga `coordload32`, 64 actores recibieron su
+respuesta de Haiku una vez, con un pico de 16 peticiones enviadas a la
+espera de respuesta. Las 50 paradas explícitas bajo la semántica de W4
+retiraron el trabajo en curso y su entrega. Un crash del trabajador durante
+la espera HTTP permitió al reemplazo recibir el resultado tras restaurar
+su checkpoint en PostgreSQL 18.7. Una composición de doce pasos conservó
+los resultados confirmados al matar al dueño en tres límites de escritura.
+[Casos y alcance](../../test/support/live_qualification/README.md#coordination-under-load-on-direct-anthropic-haiku-55)
+
 **Módulos.**
 - `ExAgent.Coordination`: `delegation_tool/2` (agente como tool).
 - `ExAgent.Handoff`: destinos que un modelo puede pedir para terminar un turno.
@@ -3958,6 +4008,8 @@ vuelta de la cola sin trabajo pendiente antes de verificar la plaza libre.
 - La entrada de cada rama es siempre el input raíz. Motivo: sin aristas de salida previa no hace falta mapear entradas de grafo.
 - `error_phase` se proyecta desde el `host_error` confirmado, con mensajes fijos. Motivo: diagnosticar sin persistir excepciones ni argumentos.
 - Delegar es una composición válida y la mensajería OTP entre Servers es su complemento. No hay cadena fija de investigador, trabajador y revisor.
+- La [coordinación de entidades por eventos](../guides/recipes/framework-integrations.md#coordinate-a-long-lived-entity-from-domain-events) es una integración del host. El Repo de la aplicación es dueño del estado, los recibos de entrada y los timers de negocio. `Jobs.Durable` participa en la transacción de admisión y C7 conserva la autoridad sobre sus tools. El host confirma al broker tras el commit y concilia los efectos externos que despacha.
+- `Coordination.Actors` ofrece supervisión lógica local optativa. El contrato de ChatApp con Jido 2.4.0 cubre señales, ciclo de vida de hijos, fuentes, aislamiento, calendario e hibernación. `Coordination.Actor` reserva una plaza por ejecución admitida en `Jobs` hasta el consumo del resultado o la salida del destino. Tras una caída, la entrega requiere una encarnación activa al terminar el job. Una parada explícita retira la identidad. La compuerta FIFO limita las señales admitidas y aplica un plazo común a admisión y espera. El estado del actor y el diario de un trabajo C7 tienen ciclos de vida distintos. La política candidata de reinicio de raíces, clientes e hibernación automática figura en §12, R1.
 - Jobs es volátil y está separado del loop y del Server. Motivo: persistirlo exigiría un contrato de reanudación de efectos que no existe.
 - Un agente en segundo plano que pausa termina el job como `:failed` y remite a su continuación. Motivo: un estado `:paused` sugeriría que Jobs puede reanudarlo.
 - Las opciones de `agent_tool` usan la validación de `ExAgent.run/3`: las estáticas al construir y las dinámicas antes del alta.
@@ -4366,6 +4418,14 @@ Reabrir uno exige una entrada en el registro de decisiones.
 - **Sin motor genérico de grafos o FSM** al estilo pydantic-graph o LangGraph.
   Composition y Flow cubren workflows durables acotados; el resto es código de
   la aplicación.
+- **El razonamiento con búsqueda o refinamiento se compone en el host.**
+  En W9, ninguna estrategia de Jido alcanzó la mejora de diez puntos a
+  coste de hasta 2× frente a la mejor receta en las mismas tareas. La
+  repetición con el parche local de uso de Jido (L2) tampoco alcanzó D2.
+  TRM completó sus búsquedas. En ToT, Haiku rechazó la última petición
+  en los 60 casos. En L4 con Sonnet 5.5, ReAct superó al mejor de tres
+  por 5 puntos (50/60 frente a 47/60). D2 exige al menos 10. Sonnet
+  rechazó las 120 peticiones de ToT. Los soportes e intervalos figuran en §12.
 - **Sin RAG, embeddings ni vectores en el núcleo.** La recuperación externa es
   una tool o una capability ([receta](../guides/recipes/external-retrieval.md)).
   *(Nota 2026-11-30: `ExAgent.Embeddings` entró como módulo candidato en 3.0
@@ -4385,6 +4445,873 @@ Reabrir uno exige una entrada en el registro de decisiones.
   [Roadmap](../development/roadmap.md)
 
 ## 12. Registro de decisiones
+
+### 2026-12-07 — Resolución sin colisión de la tabla de checkpoints de actor en `ExAgent.Migration` v2 (R1/R2)
+
+- **Problema:** La auditoría independiente R1 de compatibilidad de `3.2.0`
+  demostró que `ExAgent.Migration.up(table: "exagent_actor_checkpoints")` y
+  `ExAgent.Migration.up(memory_table: "exagent_actor_checkpoints")` (configuraciones
+  válidas y estables en `3.0.0` y `3.1.0`) fallaban con `ArgumentError`
+  (`"the actor checkpoint table name is already in use"`) tanto en instalación
+  nueva con versión por defecto (v2) como al actualizar a v2 una base v1 con
+  datos. Además, una lectura de checkpoints contra una base v1 con ese nombre
+  podía consultar la tabla de snapshots o memoria en lugar de devolver
+  `{:error, {:unified_migration_required, 2}}`.
+- **Decisión:** Mantener `"exagent_actor_checkpoints"` en todas las instalaciones
+  donde `:table` y `:memory_table` no ocupan ese nombre (DDL v2 idéntico en el
+  caso normal, DDL v1 idéntico bit a bit y sin columnas nuevas en
+  `exagent_schema_migrations`). Cuando `:table` o `:memory_table` ya usan
+  `"exagent_actor_checkpoints"`, `ExAgent.Migration.actor_checkpoint_table/2`
+  elige de forma determinista el primer nombre libre en
+  `["exagent_actor_checkpoints", "exagent_actor_checkpoints_2", "exagent_actor_checkpoints_3"]`.
+  `ExAgent.Migration` usa esa relación al instalar v2 y al hacer rollback a v1/v0,
+  y `ExAgent.Store.Postgres` lee `(version, snapshot_table, memory_table)` de
+  `#{current_schema}.exagent_schema_migrations` para resolver la misma relación
+  (manteniendo aislamiento estricto de `search_path` y devolviendo
+  `{:error, {:unified_migration_required, 2}}` cuando falta el ledger o
+  `version < 2`). Se añaden además los metadatos `validated_options` a
+  `ExAgent.Jobs.start_link/1` en `priv/api-stability.exs`.
+- **Alternativas:** (a) Reservar `"exagent_actor_checkpoints"` y documentarlo
+  como ruptura — descartado por la política de estabilidad Stable de §2.1;
+  (b) añadir una opción nueva `:checkpoint_table` — insuficiente sin resolución
+  automática para llamadas existentes sin modificar y ampliaría innecesariamente
+  el contrato Stable; (c) dejar el default de `up/1` en v1 — seguiría rompiendo
+  `up(version: 2, table: ...)` en actualizaciones v1→v2.
+- **Impacto y migración:** Sin cambios para instalaciones existentes ni para
+  lectores 3.0/3.1; no añade columnas ni altera el formato 1 del Store.
+  Documentado en `ExAgent.Migration`, `docs/guides/migration.md` y
+  `docs/changelog.md`.
+- **Evidencia:** Regresiones PostgreSQL en `test/exagent/migration_test.exs`
+  (instalación nueva con `table`, `memory_table` y ambos en colisión;
+  actualización v1→v2 con snapshots y memoria existentes y rollback v2→v1→v0),
+  `test/exagent/actors_checkpoint_store_test.exs`, y verificación completa en
+  `.exagent-local/coordination/w32-jido/R2-logs/` (sin segunda revisión
+  independiente, según `docs/development/execution-flow.md`).
+
+### 2026-12-06 — D2 y no inferioridad por modelo (L4)
+
+En las 60 tareas W9, Sonnet 5.5 resolvió 50/60 con ReAct de Jido 2.4.0
+y 47/60 con el mejor de tres de ExAgent, líder en ese soporte. ReAct costó
+US$0,660098–0,779182 frente a US$1,515030. La diferencia fue +5 puntos
+(IC95 pareado −5 a +15). D2 exige una ventaja observada ≥10 puntos con
+coste ≤2×. Ninguna estrategia alcanzó ambos umbrales con Haiku ni con Sonnet.
+Con el parche local de uso, ToT recibió 120 rechazos en 120 peticiones
+y acabó en la raíz de los 60 árboles. TRM acertó 18/40 en su soporte
+frente a 27/40 del mejor de tres, a 3,78× su coste. Se mantiene §11.
+
+La no inferioridad se evaluó por separado en los mismos 120 IDs de L2.
+En Haiku, el nativo de ExAgent obtuvo 73/120 frente a 68/120 de ReAct y
+cumplió el margen a menor coste (IC95 simultáneo −6,67 a +15 puntos).
+En Sonnet, el nativo fue la receta elegible con mayor acierto, 72/120 por
+US$0,813682 frente a 87/120 de ReAct por US$1,422084–1,779348. La
+diferencia ExAgent menos Jido fue −12,50 puntos (IC95 puntual −21,67
+a −3,33 y simultáneo −25 a 0). **Sonnet no demostró no inferioridad** porque
+el límite inferior debía superar −10 puntos. El mejor de tres logró 79/120
+por US$2,410426 y excedió el coste de referencia. Los intervalos describen
+la mezcla de manos y rutas en una sola pasada por modelo.
+[Resultados por modelo](../guides/recipes/reasoning.md#compare-reasoning-recipes-by-model)
+
+L5 localizó la brecha de Sonnet en Game of 24: ReAct acertó 14 de las 18
+manos que el nativo perdió por `stop_reason: "refusal"`, y esas manos
+explican 13 de los 15 aciertos de diferencia global. Al repetir el cuerpo
+nativo contra la API, Anthropic devolvió 20 rechazos en 36 envíos, todos con
+la categoría `reasoning_extraction` en `stop_details`. ReAct de Jido no
+registró rechazos en sus 54 terminaciones conocidas. Su sobre difiere en
+el prompt de sistema, la ausencia de `thinking` y el streaming. No se buscó
+qué campo del sobre evita ese control del proveedor: es una salvaguarda
+explícita de Anthropic y ExAgent no ajusta sus valores por defecto para
+esquivarla. Los envíos fueron HTTP 200 y no hay evidencia de que el
+adaptador envíe una petición incorrecta, así que no cambian los defaults.
+ReqLLM 1.32 normaliza `refusal` a `:content_filter` y descarta
+`stop_details`, de modo que la categoría no llega al host; exponerla
+requiere un cambio upstream.
+
+### 2026-12-06 — Elección forzada de herramientas en Anthropic Messages
+
+En las seis tareas piloto de L4 el clasificador obtuvo HTTP 400 con Sonnet 5.5.
+La API oficial confirmó el mismo error en un agente con salida `:tool` y
+razonamiento predeterminado. Sonnet rechaza tanto `any` como una herramienta
+con nombre. El adaptador consulta `capabilities.tools.forced_choice` y completa
+las omisiones del catálogo para los modelos directos documentados por Anthropic.
+Cuando la capacidad está desactivada usa la elección automática que ya utiliza
+el modo de razonamiento habilitado. Una respuesta de texto consume el presupuesto
+habitual de reintentos de salida y puede terminar en `:output_retries_exhausted`.
+
+El campo candidato aditivo `ModelProfile.forced_tool_choice` expone la decisión
+efectiva. El host puede declarar la capacidad en su modelo inline de llm_db.
+Las aplicaciones con salida tipada reciben el resultado por el contrato existente.
+Retirar las entradas suplementarias al actualizar a un catálogo que declare
+la capacidad en todos esos modelos. [Errores de Messages](https://platform.claude.com/docs/en/api/errors#forced-tool-use-not-supported)
+
+### 2026-12-06 — No inferioridad a igual o menor coste y búsqueda de Jido (L2)
+
+Antes de las llamadas se fijaron el margen de no inferioridad de 10 puntos,
+la selección por acierto a coste igual o menor y el manifiesto de 60 manos
+nuevas de Game of 24 y 60 rutas (semilla 320012, SHA256
+`9816ee617fd83c8c00d3ca298ce0903b37b0e7fbe76e8d1eb60f45f37a8b900e`).
+En la única pasada con Haiku 5.5, el nativo de ExAgent acertó 73/120 por
+US$0,0941176 y ReAct de Jido 68/120 por US$0,1035151. Quince tareas solo
+las resolvió el nativo y diez solo ReAct. La diferencia fue +4,17 puntos,
+con IC95 pareado de −4,17 a +12,50. El intervalo simultáneo ajustado por
+los seis pares posibles fue de −6,67 a +15,00. Su límite inferior supera
+−10 puntos. Se cumple la no inferioridad para la mezcla de tareas y el
+presupuesto registrados. El intervalo incluye cero.
+
+En las sesenta tareas originales de W9, refine con un criterio concreto
+y plain acertaron 36/60 cada uno, y best3 acertó 43/60. Los diez casos D6
+devolvieron el primer código alfabético por ambos lados con dos peticiones
+por caso. El contexto mínimo redujo la razón de coste de 1,59× a 1,47×.
+La [guía de razonamiento](../guides/recipes/reasoning.md) desglosa los
+aciertos por tarea y los tokens del selector.
+
+**Jido 2.4.0 + parche local de uso.** Una copia aislada de Jido AI
+agregó los mapas de precio de ReqLLM en los acumuladores de ToT y TRM.
+Sobre las tareas originales, ToT obtuvo 0/60 frente a 47/60 del nativo
+W9, con 0,124× su coste. Las 60 búsquedas acabaron con un solo nodo.
+Haiku devolvió `refusal` en 118/120 peticiones, incluida la última
+de cada caso. Esta pasada mide el resultado operativo de ToT con Haiku
+y deja abierta su calidad cuando el proveedor permite desarrollar el árbol.
+TRM completó las 60 búsquedas y resolvió 15/20 manos, 0/20 rutas y
+0/20 casos con herramientas. Su macro carece de binding de acciones.
+En sus 40 casos de soporte común acertó 15/40 frente a 27/40 del
+nativo, diferencia −30 puntos (IC95 pareado −45 a −17,5), a 7,64×
+el coste. Ninguna estrategia alcanza D2. Se mantiene la decisión de §11.
+El informe, los recibos y el presupuesto están en
+`.exagent-local/coordination/w32-jido/L2-report.md`.
+
+### 2026-12-06 — Precisión de la FIFO y de las recetas tras V2 (F1)
+
+La negativa de la encarnación al despachar una entrada de la FIFO certifica
+`:not_started` incluso si el aviso de retirada llega después de liberar una
+plaza. El marcador de interrupción en vuelo conserva `:unknown`. La admisión
+directa mantiene el diagnóstico anterior. El estado OTP y `Runtime.info/2`
+exponen `:queued` y `:max_queued`. La métrica candidata de profundidad separa
+los stores por `:store_label`. Para una serie persistente, el host puede usar
+el nombre registrado o fijar una etiqueta en el store anónimo. El PID sirve
+de etiqueta por defecto en ese último caso. Los lectores de la candidata
+deben seleccionar la etiqueta o agregar explícitamente las series.
+
+La cadena Oban calcula el sucesor desde el mayor de la hora de ejecución y
+el instante programado. La prueba ejecuta la guía contra PostgreSQL. La
+receta de revisión recupera el último borrador como dato pendiente de
+verificación. D6 conserva el selector hijo y le envía solo la regla y el enum.
+W9 midió dos HTTP por caso en ambos lados. L2 midió el coste del contexto
+reducido en esos diez casos. Las correcciones de V2 se verificaron sin segunda revisión
+independiente.
+
+### 2026-12-06 — Recetas de razonamiento y umbral D2 (W9)
+
+D2 compara la estrategia de Jido con la mejor receta de ExAgent en las
+mismas tareas. Reabrir §11 requiere al menos diez puntos porcentuales más
+de acierto verificado y un coste de lista de hasta el doble. Se usaron
+veinte manos de Game of 24, veinte rutas con óptimo verificable y veinte
+tareas con recibos de herramientas. CoT, GoT y TRM se comparan sobre las
+cuarenta tareas que admiten. El piloto de seis tareas queda fuera de las
+sesenta puntuables.
+
+En la primera pasada, ReAct de Jido resolvió 45/60 y el enrutador de
+ExAgent 46/60. En las cuarenta sin herramientas, CoT obtuvo 28/40 y el
+enrutador 26/40, con una razón de coste de 0,92 y diferencia de +5 puntos
+(IC pareado del 95 % de −10 a +20). GoT pasó de 15/40 a 24/40 al ampliar
+la salida y el plazo. Esa variante costó 2,29 veces lo que el enrutador.
+ToT y TRM fallaron al sumar mapas de coste de dos llamadas en Jido AI
+2.4.0 con ReqLLM 1.24.0. Este resultado identifica una limitación de esas
+versiones y deja sin medir su calidad algorítmica cuando llegan a término.
+
+La repetición mantuvo la pareja CoT/enrutador en 25/40 cada uno
+(diferencia 0 puntos, IC 95 % de −12,5 a +12,5). El razonamiento nativo
+fue la mejor receta de esa pasada con 27/40 y 47/60. ReAct obtuvo 43/60.
+**D2 mantiene cerrado §11 para estas estrategias.** Ninguna superó ambos
+umbrales en ninguna pasada. Las muestras son pequeñas y los intervalos
+no excluyen una ventaja en otras tareas o versiones. Las dos pasadas,
+sus herramientas, verificadores e intervalos están en
+`.exagent-local/coordination/w32-jido/W9-report.md`.
+
+D6 obtuvo 10/10 códigos dentro del conjunto devuelto en cada framework.
+El segundo HTTP llevó el enum observado en los veinte casos. En ExAgent,
+la capacidad lee `ToolReturn` confirmados, construye un agente hijo con
+ese esquema y devuelve su respuesta a la raíz volátil. En Jido, la
+herramienta escribe `StateOp.SetState` y `request_transformer` configura
+`output_config.format` para el turno siguiente. El ajuste se realiza con
+APIs existentes. [Recetas ejecutables](../guides/recipes/reasoning.md)
+
+**L3, salida nativa del selector D6.** El hijo usa `:native` cuando su
+perfil declara `supports_json_schema_output` y `:tool` en los demás perfiles
+con herramientas. El enum se deriva del último `ToolReturn` exitoso de
+`seen_codes`; un resultado posterior fallido impide la selección. La prueba
+offline observa el borrado en la proyección por compactación y comprueba el
+esquema del hijo. En los diez casos de Haiku 5.5 el segundo HTTP llevó el
+enum exacto en `output_config.format` y cero herramientas. Cada selección
+usó 243 tokens de entrada y 11 de salida, frente a 638/48 con la tool en L2.
+Ambos frameworks acertaron 10/10. Las veinte peticiones nuevas sumaron
+US$0,0010590, el 94,6 % de los US$0,0011190 de Jido en los mismos casos
+de L2. [Desglose por turno](../guides/recipes/reasoning.md#restrict-the-next-answer-to-observed-tool-values)
+
+### 2026-12-06 — Cola FIFO optativa de Jobs (W8, D1)
+
+C2 midió 56 rechazos en 64 envíos con ocho plazas. Para webhooks, tools y
+funciones del host, el store volátil admite ahora `:max_queued` al arrancar.
+El valor por defecto es cero y conserva la respuesta `:busy`, los eventos y
+la telemetría de 3.1. Al activarla, la admisión reserva un ID y, si procede,
+una plaza de notificación. Se devuelve `:queued` cuando las plazas de
+ejecución están ocupadas. La FIFO llena o la falta de plaza de notificación
+producen `:busy`. Se retienen la función y sus capturas hasta el despacho,
+la cancelación o la caducidad. La cota es de entradas.
+
+El plazo y `started_at` parten de la admisión. La caducidad previa al
+despacho produce `:timeout` sin invocar la función. `wait/3` abarca ambas
+fases. `cancel/2` retira un encolado con `:cancelled`. La directiva del
+actor usa el mismo store. Ownership le envía el token W4 al retirar la
+encarnación, incluso si el watcher está suspendido. La tarea comprueba la encarnación antes de entrar al código del
+host. Una retirada en cola informa `effect: :not_started`. Los trabajos
+interrumpidos en ejecución mantienen el diagnóstico W4. La telemetría mide
+altas, salidas por motivo, espera y profundidad restante.
+
+La adopción solo requiere manejar `:queued` en la aplicación que activa la
+opción. La cola vive en un proceso local. Para persistencia y reparto entre
+réplicas se usa Jobs.Durable con Oban. RateLimiter sigue regulando las
+peticiones al modelo. La regresión `jobs_queue_test.exs` mide el orden de
+entrada a la función, la cancelación, el vencimiento y la reserva de avisos.
+
+Comparación con Jido 2.4.0, misma carga local de 64 trabajos de 800 ms con
+ocho plazas: ExAgent con `max_queued: 56` completa 64/64 en 6,4 s. El
+`WorkerPool` de Jido completa 56/64 con su préstamo por defecto de 5 s y
+64/64 en 6,4 s con un préstamo de 120 s. Con ese ajuste el rendimiento es
+**igual**; la diferencia es que ExAgent no necesita ajustar un plazo de
+préstamo y certifica `:not_started` al retirar un encolado.
+
+### 2026-12-06 — Pruebas sin procesos, generador de actores, inventario de telemetría y recetas (W7)
+
+Un callback de actor es una función pura de señal y datos a datos y
+directivas, pero probarlo exigía arrancar un runtime. U22 añade la candidata
+`Coordination.Testing`. `run_handler/3` pliega `handle_signal/3` sobre una
+lista de señales y devuelve los datos finales y las directivas en orden, sin
+procesos. Se detiene tras el primer lote con `{:stop, reason}` y rechaza con
+`ArgumentError` una señal o un resultado mal formados. `assert_signal/3` es
+una macro sobre `assert_receive/3` para los mensajes `{:signal, %Signal{}}`
+del Bus. El módulo vive en `lib/` porque las dependencias se compilan en
+`:prod`. Un helper en `test/support` no llegaría a las aplicaciones.
+
+U24 añade la tarea candidata `mix exagent.gen.actor`. Es una plantilla EEx
+sin Igniter que escribe el actor y su prueba. El actor arma un heartbeat en
+`:started` y en cada `:recovered`, y se detiene tras el tercer
+`:directive_failed` (receta U08). La prueba generada usa `run_handler/3` y
+pasa tal cual. Una prueba la ejecuta en un subproceso. La tarea no
+sobrescribe: si existe un destino, no escribe nada y lo nombra. La FSM queda
+en una receta para que la plantilla siga siendo pequeña. Es el único
+generador que emite APIs candidatas (`Coordination.Actor`, `Actors` y
+`Testing`). La prueba de contrato de plantillas lo admite solo para esta
+tarea, y los generadores de 3.0 siguen limitados al manifiesto estable.
+
+U20 añade el evento candidato `[:exagent, :actor, :topology, :reconcile]`.
+Cada `reconcile/4` y `ensure_node/5` emite uno con duración, nodos
+arrancados, parados, pendientes, inciertos y en conflicto. Lleva `mode` y un
+`outcome` acotado (`:converged`, `:partial`, `:conflict` o `:error`).
+`metrics/0` añade las series candidatas de W1–W6 (actor, topología, router,
+Bus, journal y la duración del webhook), con las etiquetas no atómicas
+reducidas a `:other`. Tres eventos que ya se emitían en 3.1.0 entran en la
+documentación de `ExAgent.Telemetry`:
+
+- `[:exagent, :continuation, :recovery]`;
+- `[:exagent, :mcp, :validation_error]`;
+- `[:exagent, :usage_limits, :wrap_up]`.
+
+El manifiesto de API cambia en consecuencia. La prueba de inventario recorre
+el AST de `lib/` y exige que todo evento esté documentado. Todo evento de
+3.2.0 debe estar además en `metrics/0`. Los doce eventos de 3.1.0 sin métrica
+forman una lista cerrada: añadirles una serie es otra decisión.
+
+E-o1 conserva `{:error, :invalid_effect_retry}` de
+`Continuation.retry_effect/4`. Cada comprobación fallida emite un
+`Logger.debug` con un motivo fijo, sin valores, clave ni argumentos. Cambiar
+la forma del error rompería a los llamantes que ya la comparan.
+
+Las recetas de `guides/recipes/coordination-actors.md` (G2, D5 y D6) no añaden
+API: ráfagas de modelo con `Jobs` y `RateLimiter`, subequipos con guardián,
+inquilinos, FSM en tabla, efectos del host, estado derivado de `ToolReturn`,
+partes por delegación, pools y cron durable con Oban. `Jobs` sigue sin cola:
+a capacidad rechaza con `:busy`. Un limitador con `shared:` rechaza en vez
+de encolar. Todo el cambio es aditivo y no altera formatos persistidos.
+
+### 2026-12-06 — Journal volátil y política de publicación (W6)
+
+Un consumidor que cae entre publicaciones necesita una posición común al
+replay y al aviso en vivo. D3 incorpora un suscriptor PID ordinario, con
+anillo ETS privado ordenado por la secuencia de llegada. Un cursor combina
+la época aleatoria de la encarnación con la secuencia. La expulsión, una
+señal mayor que el límite de bytes y el cambio de época se detectan como
+`:cursor_expired`. El publicador observa un buzón saturado mediante el
+recibo `:busy`. Las consultas filtran tópico, correlación y causación.
+El recorrido causal termina en raíz, ancestro ausente o límite de profundidad.
+
+El aviso de un solo uso, acotado y monitorizado, se envía tras actualizar el
+anillo e identifica la posición sin copiar el sobre. El lector se arma antes
+de consultar y confirma el cursor con su efecto. El outbox transaccional
+aporta historia y recuperación cuando cae el journal o el Bus pierde una
+admisión. El journal únicamente devuelve lecturas. El host concilia las
+escrituras inciertas por ID de evento.
+
+D4 sitúa el único `before_publish` en la instantánea del Bus. Un proceso
+breve propiedad del llamante valida y transforma el lote completo dentro
+del plazo de la publicación; el plazo puede interrumpirlo aunque el hook se
+bloquee. Ese proceso no produce efectos: el llamante enruta y envía después
+lo admitido, igual que sin hook. Así se conserva el orden de envío por par
+llamante-destino y no hay un estado de publicación incierta. La directiva
+del actor ya pasa por la misma función. Un envoltorio del host dejaba esa vía abierta.
+Las guardas y la selección de actor siguen en cada suscripción. Una espera
+U05 usa otro PID por llamada y un único plazo, incluso mientras consulta
+el estado ya alcanzado.
+
+Estas extensiones candidatas son aditivas. Quien active el hook recibe el
+rechazo de todo el lote también como `:directive_failed`. El consumidor
+conserva época y secuencia en su checkpoint. La guía prueba la caída en la
+señal 30 con guardado CAS en ETS y PostgreSQL, y la caída tras el commit
+del outbox con un worker Oban. No requieren cambiar los formatos del Store.
+
+### 2026-12-06 — Espera indicada por OpenAI Chat en buffered
+
+ReqLLM 1.32.0 conserva la cabecera `Retry-After` que 1.31.0 descartaba.
+El adaptador existente la proyecta como duración y Fallback aplica su regla
+de espera también en buffered. Una aplicación que dependa del número de
+reintentos debe revisar su plazo y `max_backoff_ms` al actualizar el lock.
+La regresión HTTP en `req_llm_timeout_test.exs` comprueba 429 y 503, una sola
+petición por error y la redacción del cuerpo y de las cabeceras privadas.
+
+### 2026-12-06 — CloudEvents y entrega de webhooks (W5)
+
+Los consumidores externos necesitan identificar una señal y distinguir un
+rechazo de una entrega cuyo acuse se perdió. El fixture de jido_signal 2.3.2
+usa `1.0.2`, con `tenantid` en la raíz y una marca de versión del serializador.
+Su dispatch HTTP hizo tres POST ante un 422 y otros tres al perder el acuse.
+
+La candidata Signal exporta CloudEvents 1.0 y lee 1.0 y sus versiones de
+parche por la misma ruta. Exige fuente URI-reference, timestamp y contenido
+JSON representable. Las extensiones llevan nombres string. Las claves
+reservadas y los valores JSON complejos en metadata se conservan dentro de
+la extensión string `exagentmetadata`. Las claves átomo requieren conversión
+explícita, salvo `:traceparent`, que tiene representación reversible. El
+límite de entrada por defecto es 1 MiB y precede al decodificador binario.
+
+La candidata Webhook emite un POST binario o estructurado desde un job. Req
+usa una sola conexión Mint HTTP/1 con el mismo transporte privado que MCP
+emplea para credenciales. Una compuerta atómica distingue un fallo anterior al
+envío de uno incierto, incluso si vence el plazo durante la conexión. Un
+estado final 2xx confirma la entrega; los estados 3xx–5xx devuelven el código.
+El cuerpo de respuesta se descarta. La firma opcional HMAC-SHA256 cubre el
+timestamp, el contexto CloudEvents, el tipo de contenido y el cuerpo exacto.
+El receptor concilia por ID y deduplica. La telemetría propia expone el host,
+la duración, el resultado y el estado. Las recetas de suscriptor PID permiten
+que el publicador entregue a los demás destinos bajo su plazo habitual.
+
+La adopción es aditiva en 3.2.0. El emisor configura su fuente y proyecta
+sus datos a JSON antes de exportar. Los consumidores que necesiten persistir
+el efecto externo usan una tool de escritura con Jobs.Durable y C7.
+La guía incluye ambas modalidades HTTP y el formato de firma.
+
+### 2026-12-05 — Procesos supervisados y cancelación de jobs de actores (W4)
+
+U11 permite que un actor sea dueño de un suscriptor, socket o puerto encapsulado
+en un proceso OTP. La directiva candidata `{:spawn_process, tag, spec}` inicia un
+hijo temporal bajo un supervisor OTP privado que vigila al PID del actor. Acepta
+un child spec estándar o una función pura que lo construye con el handle de
+relevo. El inicio de un reemplazo precede a la retirada del anterior. Un fallo
+de arranque llega como `:directive_failed` con `{:start_failed, %{callback: m,
+error: clase}}`. El dueño y el recurso anterior siguen activos.
+
+El tag comparte el espacio de hijos y `{:stop_child, tag}` efectúa la retirada.
+El proceso cuenta en ambos presupuestos del lote. Un relevo espera el consumo
+en la compuerta del PID original y comprueba la generación del proceso en ese
+momento. Un relevo tardío a otra encarnación o generación devuelve
+`:source_retired`. Una salida observada por el actor activo genera una señal
+`:process_exit` con tag y razón. La telemetría solo exporta la clase de razón.
+El actor decide si vuelve a conectar. El checkpoint sigue en v1 y omite los
+procesos y los handles. La señal `:recovered` rearma los necesarios.
+
+Los procesos U11 permiten el reposo. Los hijos actor, las fuentes y demás
+guardas R1 conservan sus condiciones de elegibilidad. El proceso sigue activo
+durante un intento de guardado y sobrevive a un fallo reintentable. En una
+salida ordenada, el actor intenta primero el checkpoint que proceda, retira la
+identidad, detiene su supervisor privado y llama al `terminate/2` del host
+con el tiempo restante. La salida del vigilante cierra el supervisor privado
+tras `:kill`. El runtime espera esos subárboles al apagar, incluso si OTP
+agotó el plazo del actor. Cada hijo tiene una espera de apagado acotada por el presupuesto
+del actor. Las recetas U12 ejercitan `:repeat` con `:parent` y con `:job`, y
+una suscripción PubSub que sobrevive a un reemplazo inválido.
+
+L1 observó una petición Haiku en vuelo después de que W2 retirase la entrega.
+W4 cambia el resultado observable de la candidata previa. Toda ejecución
+volátil nacida de `{:job, ...}` pertenece a la encarnación lógica, también
+cuando tiene ID explícito o lectores en `Jobs.wait`. Antes de ejecutar la
+función, la tarea registra su PID y una marca de interrupción bajo el token
+de la reserva. La retirada mata esas ejecuciones precisas y espera sus salidas.
+Una admisión tardía con un token retirado termina antes de invocar la función.
+Los lectores reciben `:cancelled` con diagnóstico `actor_stopped`. Un efecto
+interrumpido queda `:unknown`, sin replay. Uso y coste permanecen desconocidos.
+La entrega sigue informando `:actor_stopped`. Un resultado que ya terminó
+conserva su estado real.
+
+El monitor de ejecución es independiente del watcher de entrega. La pérdida del
+watcher conserva el diagnóstico B2 `:result_unconfirmed`. Una caída del actor permite
+la entrega al reemplazo según R1. Las entregas pendientes siguen impidiendo
+idle e hibernación. El trabajo compartido se inicia desde el host con
+`Jobs.start/4`. La persistencia, la aprobación y la conciliación de efectos
+externos corresponden a `Jobs.Durable` y C7.
+
+### 2026-12-05 — Persistencia compartida de actores (W3, U13)
+
+Dos réplicas Phoenix pueden activar la misma entidad durante un despliegue. El
+constructor candidato `Actors.CheckpointStore.store/2` implementa el contrato
+`load`/`save` mediante dos callbacks opcionales de `ExAgent.Store`. El Store ETS
+serializa las mutaciones en el dueño de la tabla. PostgreSQL confirma cada
+mutación mediante una sentencia condicional fuera de una transacción del
+llamante. La migración unificada 2 añade `exagent_actor_checkpoints`, con la
+tabla del Store y un digest binario como clave primaria, revisión bigint,
+token de escritor de 16 bytes y cuerpo bytea. El digest SHA256 cubre ETF
+determinista (minor version 2) de `{namespace, {partition, id}}`. La vuelta a
+la versión 1 exige vaciar la relación. El DDL y los formatos de v1 permanecen
+reproducibles por las migraciones publicadas.
+
+El adaptador califica la relación con el primer esquema del Repo. En un
+esquema aún en v1, la carga devuelve `{:unified_migration_required, 2}`
+aunque otro esquema posterior del search path ya tenga checkpoints.
+
+El nivel de escritura del Store es 1. Los dos primeros bytes del cuerpo
+identifican la versión 1 y el códec (0 ETF, 1 JSON). El sobre interno v1
+contiene `version`, `data` y `calendar`. W2 rearma fuentes e intervalos en
+`:recovered`. ETF exige átomos existentes y rechaza bytes sobrantes.
+Ambos códecs validan el estado portable antes de guardar y después de leer.
+La revisión y el token forman metadatos separados del cuerpo y del presupuesto
+E1. Una versión futura se rechaza antes del claim o de armar el calendario.
+
+La primera escritura de una clave exige ausencia. Una restauración con fila
+compara la revisión y el token observados, cambia el token e incrementa la
+revisión conservando los bytes. Cada guardado posterior compara ambos y
+avanza una revisión. Un competidor obsoleto recibe `:conflict` y para con
+`{:shutdown, :checkpoint_conflict}` en su primer intento explícito o idle.
+R1 conserva la revisión cuando falta el acuse. El siguiente CAS detecta
+una escritura anterior que sí llegó a confirmarse en el backend.
+La exclusión cubre el checkpoint. La ejecución y los efectos del handler
+siguen siendo locales. La guía incluye el caso de clave ausente y la receta
+Redis para escritor único. File queda descartado tras la carrera J-3.
+
+Las regresiones ejercitan veinte guardados por revisión, dos runtimes sobre
+un mismo PostgreSQL, recuperación con cron y fuente, datos no portables,
+aislamiento de claves binarias, rechazo de formatos y migración reversible.
+La sonda local compara los adaptadores ETS y File de Jido 2.4.0.
+
+### 2026-12-05 — Ciclo de vida e inventario de actores (W2)
+
+- Un handler que desiste devuelve `{:stop, reason}`. Cada parada cuenta en
+  el presupuesto del lote. Tras ejecutar las directivas del lote aceptado,
+  la primera parada retira la encarnación por `Ownership.stop_target`, el
+  mismo camino de `Actors.stop/2`. La salida OTP es normal también en una
+  raíz transitoria. Los jobs pendientes informan `:actor_stopped`. El
+  handler puede contar sus señales `:directive_failed` y parar al llegar al
+  umbral de su aplicación. La métrica de parada solo distingue átomo, tupla
+  u otro término.
+- El sobre v1 recuperaba datos y calendario, pero el actor perdía las
+  fuentes y los intervalos activos en una caída. Toda carga desde checkpoint
+  entrega ahora una sola señal `:recovered` con `%{from: :checkpoint}` tras
+  restaurar datos y cron, incluso en `thaw` y tras idle. Los handlers de la
+  candidata previa deben aceptar esa señal sobre el estado guardado y rearmar
+  los recursos volátiles necesarios. El mismo tag de cron reemplaza la
+  programación anterior. Un recurso con política de parada ligado al dueño
+  muerto puede estar terminando con su ID ocupado. Si el mismo dueño lógico
+  lo solicita, espera la salida de aquel PID hasta el plazo del runtime.
+- Todos los actores atrapan salidas. El callback opcional
+  `terminate(reason, data)` recibe el motivo de la directiva o la razón OTP
+  y se ejecuta una vez en un proceso monitorizado. El contexto para liberar
+  recursos viaja en los datos. El plazo de limpieza es el menor de
+  `runtime.timeout` y 5 s. En apagado el plazo incluye el drenado y el intento
+  de checkpoint de R1. El callback recibe el tiempo restante. En idle o hibernación la limpieza sucede después de
+  confirmar el guardado. Un error de escritura mantiene vivo al actor en
+  ambos casos. En apagado un error de escritura permite continuar la salida.
+  La sustitución de fuentes aplica el mismo callback. Un guardián retira un
+  callback bloqueado también si OTP mata al actor durante la limpieza. La
+  telemetría registra el resultado sin razón ni excepción del host. Un
+  `:kill` directo omite el callback. Un escritor que agota todo el plazo de
+  apagado puede impedir que empiece.
+- `Actors.count/1` y `list/2` consultan el Registry de la partición. La
+  posición monótona de registro permite acotar las filas que copia cada
+  `Registry.select/2` con `count_select/2`, sin un segundo índice. La página
+  (1–1.000 filas) contiene `{id, pid, callback}` y un cursor opaco. La
+  paginación observa altas y bajas entre lecturas.
+- El actor sale del Registry al final de `terminate/2`, después del checkpoint
+  de apagado y de la limpieza del host. Así `Actors.stop/2`, `{:stop, _}`,
+  idle y `hibernate` vuelven con el inventario ya actualizado. Antes el
+  recuento dependía de la limpieza asíncrona de la partición del Registry, y
+  la suite completa observó 505 registros tras 500 paradas. Tras un `:kill` o
+  un crash sin `terminate`, esa limpieza sigue siendo el único camino y el
+  inventario puede ir un instante por detrás.
+- La señal existente evita otro evento de activación. La receta evita un
+  segundo mecanismo de políticas de error. Las regresiones de
+  `actors_stop_recovery_test.exs` cubren orden, retirada de jobs, recuperación
+  con recursos, limpieza y 1.000 arranques con 500 paradas. En Jido 2.4.0
+  el sensor dinámico y su intervalo se perdieron tras cargar los datos de
+  Storage.ETS. Ambos runtimes llamaron a la limpieza una vez al sustituir
+  la fuente y cero veces al matarla.
+
+### 2026-12-05 — Componer acciones sin modelo (W1)
+
+El dueño reabrió la composición de acciones para 3.2 tras las sondas con
+`jido_action` 2.4.0. Una escritura que precede a un timeout se ejecutó dos
+veces con sus reintentos por defecto. Un workflow paralelo devolvió éxito
+global con un paso fallido. PR2 eligió reutilizar el modelo local de una
+llamada de Jobs para conservar una sola implementación de permisos, validación,
+plazos y clasificación de efectos. La superficie es candidata.
+
+| Uso | API | Evidencia y recuperación |
+|---|---|---|
+| Una acción volátil | `Tool.execute` | Recibo del `ToolReturn` en la historia, con uso opcional. Un timeout de escritura tras despacho queda incierto. |
+| Lote concurrente o cadena lineal volátiles | `Tool.execute_many`, `Tool.chain` | Recibos en orden de entrada. Tras un fallo se intenta una compensación por éxito configurado, en orden inverso de confirmación. La pérdida del dueño termina el trabajo local y puede dejar efectos externos. |
+| Hoja durable de secuencia, router, map o paralelo | `Coordination.ToolStep` en Composition o Flow | C7 conserva las fronteras confirmadas. La recuperación de la autoridad y la conciliación de efectos inciertos son explícitas. |
+
+El adaptador de la hoja entrega contenido exitoso como texto JSON y falla ante
+los demás estados. El trabajo durable existente conserva su módulo, referencia
+`exagent-tool-job` v1, códec de etapa y sobre JSON con estado y contenido. No
+hay migración de registros. Al adoptar una hoja nueva, el host versiona sus
+referencias y pasa un objeto JSON codificado como texto. Las fases volátiles se
+expresan con `with` sobre lotes planos. Se mantiene la decisión de §11 sobre
+motores de grafos y la biblioteca sigue sin depender de Jido.
+
+Las regresiones cubren muerte del dueño, reanudación ETS, compensación tras
+fallos, retención y telemetría marcada `standalone: true`. La comparación
+ejecutable con Jido está en `.exagent-local/coordination/w32-jido/W1-probes/`.
+
+### 2026-12-05 — Correcciones de la revisión V1 (B2)
+
+- **Problema:** La revisión única V1 del delta de coordinación 3.2.0 reprodujo 19 hallazgos
+  (`V1-review.md`; 18 pruebas en `V1-probes/v1_findings_test.exs`, 0/18 en la base). Dos eran bloqueantes.
+  `Actors.stop/2` en el hueco de una caída devolvía `:not_found` y la siguiente encarnación heredaba el job
+  (F04). Un fallo de adopción dejaba vivo como raíz un nodo recién arrancado, y el equipo no convergía (F02).
+  El resto afectaba a ciclo de vida, configuración, calendario, recibos y sobres.
+- **Decisión (contratos candidatos que cambian):**
+  - **Identidad y supervisión.** `stop_target` retira una encarnación que solo conserva trabajo pendiente
+    y responde `:ok` (F04). El relevo `{:parent, signal}` va ligado al PID del padre. Si la clave ya pertenece
+    a otro PID, se rechaza con el resultado de ingreso `:parent_retired` y el hijo recibe `:directive_failed`
+    (F05). Cuando muere el watcher de un job, el actor vivo recibe `:directive_failed` con
+    `%{target: {:job, tag}, reason: {:result_unconfirmed, job_id}}` y `:job_stop` informa `:unconfirmed`
+    (F11).
+  - **Topología.** `Ownership.observe` devuelve también el callback y el ciclo de vida de cada actor vivo.
+    Una discrepancia es conflicto `%{expected: {:callback | :lifecycle, ...}, observed: {...}}` y el actor
+    no se toca (F01). Si falla la adopción de un nodo que este reconcile arrancó, `Ownership.withdraw`
+    comprueba PID, encarnación y que el iniciador del vuelo sea el reconciliador, y después el nodo se para.
+    Queda en `failures` y el mismo intent converge. Si la parada no se confirma, queda en `uncertain` como
+    `{:withdraw, :stop_unconfirmed}`. Una raíz que ya existía sigue siendo conflicto (F02). La adopción solo
+    comprueba `:max_resources` (F13). El Store no guarda entradas vacías. Reconciliar una topología sin nodos
+    para el equipo y olvida su entrada con el mismo CAS `expected_revision:`. El informe da
+    `applied_revision: nil` y el siguiente intent usa `expected_revision: nil` (F08).
+  - **Configuración del runtime.** `Actors.init/1` guarda la configuración validada en el meta del
+    `Registry`, y esa configuración es la autoridad. Del struct del llamante solo cuentan `:registry` y
+    `:partition`, así que basta un struct reconstruido con `registry`/`supervisor`. Un runtime que no está
+    en marcha lanza `ArgumentError` (F06). Un `idle_timeout` finito sin `checkpoint_store` lanza
+    `ArgumentError` en `get_or_start/5`, en `Topology.reconcile/4` y en `Bus.subscribe_actors/3` (F07).
+  - **Arranque.** Un fallo de `init/1` se normaliza en una sola función (`Actors.start_failure/2`) a
+    `{:start_failed, %{callback: module, error: exception_module | :exit | :throw}}`, sin semilla ni
+    stacktrace. Se aplica en `start/4`, `get_or_start/4,5`, los recibos del Bus y `:directive_failed`, y
+    sustituye a la forma interna `{:activation_failed, reason}` (F09). Al escribir esta prueba apareció otro
+    defecto: un `throw` desde `init/1` del callback llegaba a `gen_server`, que lo tomaba como valor de
+    retorno de `init`. Daba `bad_return_value`, y con `{:ok, x}` arrancaba el actor con un estado ajeno.
+    Ahora sale como `{:nocatch, value}` y se clasifica como `:throw`. `init/1` debe ser rápido, porque
+    se ejecuta serializado en el `DynamicSupervisor` del runtime. Mientras tanto, una activación
+    independiente puede devolver `:activation_unconfirmed`, pero no deja huérfanos (F10, documentado).
+  - **Ciclo de vida.** Una raíz recuperada desde la semilla, sin checkpoint, recibe `:recovered` con
+    `%{from: :input}` después de `init/1`, en lugar de omitir la señal (F14). W2 amplía la señal
+    a toda restauración desde checkpoint con `%{from: :checkpoint}`. Antes de guardar por
+    `hibernate`, idle o apagado, el actor procesa sus `:directive_failed` y `:resource_started` propios ya
+    encolados, como máximo `max_pending`. En el apagado conserva solo los datos y descarta las directivas
+    (F12). Al vencer idle, el actor atiende antes los `attach` encolados y, si hay alguno, no duerme. Tras un
+    guardado correcto responde `:hibernating` a los que lleguen después (F16).
+  - **Calendario.** Una entrada cron que no se puede armar al restaurar o al rearmarse se queda en el
+    calendario y en los checkpoints siguientes. El actor recibe `:directive_failed` una vez y la entrada se
+    reintenta con backoff de 1 s a 60 s. `{:cancel_timer, tag}` la elimina (F03).
+  - **Publicación desde un actor.** Se reabre la directiva `{:publish, tag, bus, signal | [signal]}`, que
+    CONTRACTS-3.2 había descartado a falta de consumidor. La evidencia de V1 F15 es que dos actores que se
+    publican con `Bus.publish/3` dentro del handler se bloquean hasta el plazo y no aplican nada. La
+    publicación corre en una tarea del runtime fuera del handler, con plazo `runtime.timeout`. Cuenta en
+    `max_directives_per_signal`. Admite como máximo `max_pending` publicaciones en curso por actor; con más
+    responde `:busy`. Los recibos vuelven como `:published` (`%{tag, deliveries}`) por la vía de relevo y
+    ligados al PID publicador. Un error llega como `:directive_failed` con target `{:publish, tag}`, y la
+    telemetría lo cuenta con `kind: :publish`. Idle espera a las publicaciones en curso. Con `hibernate` o
+    `stop` sus recibos se descartan.
+  - **Sobre y Bus.** `Signal.time` se normaliza a UTC. Un `correlation_id` explícito distinto de `nil`
+    debe ser texto no vacío: `child/4` lanza `ArgumentError` como `new/3`, y solo `nil` hereda. El `id` de
+    ruta explícito distinto de `nil` se conserva tal cual, incluido `false` (C-2, `route_id :: term()`), y
+    `remove(router, false)` lo borra. `Bus.publish/3` valida el sobre y lanza `ArgumentError` ante un
+    struct modificado. El plazo de publicación empieza cuando arranca la tarea de preparación en el
+    `ExAgent.TaskSupervisor` compartido (F17, documentado) (F18).
+- **Alternativas descartadas:** Lanzar `ArgumentError` si el struct del llamante difiere del runtime
+  (F06), porque rompe los structs reconstruidos legítimos y las direcciones bastan. Registrar en el Store
+  los nodos «arrancados sin adoptar» (F02), porque añade estado persistente. Validar los ids de ruta como
+  texto no vacío (F18), por decisión del coordinador: C-2 permite cualquier término. Reintentar un cron
+  sin cota (F03). Esperar a las publicaciones en `hibernate` o `stop`, porque no tienen plazo propio. Mover
+  la preparación del Bus fuera del supervisor compartido (F17), porque no hay un arreglo trivial y acotado.
+- **Impacto y migración (APIs candidatas):**
+  - Un `stop/2` en el hueco de una caída devuelve `:ok` en vez de `{:error, :not_found}`.
+  - Los fallos de arranque cambian de forma. Quien comparaba la tupla OTP debe emparejar
+    `{:start_failed, %{callback: _, error: _}}`.
+  - Los structs con `timeout`, presupuestos o almacén distintos del runtime ya no cambian el
+    comportamiento. Para un plazo menor por llamada, el Bus usa una vía interna. Las pruebas que
+    sobrescribían el struct deben arrancar un runtime con esa configuración.
+  - Un `idle_timeout` finito exige almacén.
+  - Las raíces `:transient` deben armar sus calendarios también en `:recovered`.
+  - Una topología vacía olvida el equipo, así que el siguiente CAS es `expected_revision: nil`.
+  - `Signal.child(..., correlation_id: false)` lanza `ArgumentError`, y `id: false` en una ruta deja de
+    generar un id.
+  - La telemetría añade el resultado de ingreso `:parent_retired`, `kind: :publish` en `:directive_failed`
+    y el outcome `:unconfirmed` en `:job_stop`.
+
+  El sobre v1, C7 y las APIs estables de 3.1.0 no cambian.
+- **Evidencia:**
+  - `V1-probes/v1_findings_test.exs` pasa 18/18. En F10, F14, F15, F17 y F18 la aserción se ajustó al
+    contrato decidido.
+  - `test/exagent/actors_v1_regressions_test.exs` tiene 21 pruebas, todas etiquetadas por hallazgo. Una
+    mutación por hallazgo (dos en F09 y cuatro en F18) devuelve el comportamiento anterior al fix, y las 20
+    hacen fallar su prueba (`B2-logs/mutations/`). F10 y F17 no tienen mutación porque solo cambia la
+    documentación.
+  - Se ajustaron cuatro pruebas existentes al contrato de F06 y F08.
+  - El informe está en `B2-report.md`.
+  - Límites: F10 y F17 quedan documentados, sin cambiar el comportamiento. No hubo segunda revisión
+    independiente.
+
+### 2026-12-05 — Topología y reconciliación de equipos de actores (R2)
+
+- Un equipo configura procesos OTP con un dueño y un orden de disponibilidad.
+  El grafo se valida antes de la activación. Los límites por defecto son 64
+  nodos, 256 aristas, 16 niveles y 8 activaciones concurrentes. Los ciclos
+  mixtos y los prerrequisitos lazy de un nodo eager se rechazan al construirlo.
+  Es un grafo de **procesos** de un equipo, no un motor de workflows: no
+  transporta datos entre nodos ni ejecuta pasos, por lo que no reabre el
+  no-goal de §11.
+- El llamante ejecuta el plan. Cada alta usa `Actors.get_or_start/5` y el dueño
+  registra al hijo mediante la misma adopción que usa la directiva del host.
+  El hijo lleva el tag `{:topology, name}` y la política de pérdida de padre
+  `:stop`, `:continue` o `:emit_orphan`. Los hijos adoptados requieren reinicio
+  temporal. La raíz puede delegar el reinicio transitorio en Ownership. La
+  adopción reservada respeta solo `:max_resources` del dueño. Si se excede, el
+  nodo que este reconcile arrancó se para tras comprobar PID y encarnación, y
+  queda como fallo `{:capacity, :resources, n}`. Si la parada no se confirma,
+  queda incierto. Una raíz previa sigue siendo conflicto, igual que una clave
+  viva con otro callback o ciclo de vida (B2).
+- El supervisor del runtime conserva la especificación aplicada por partición
+  y equipo, un monitor del escritor activo y recibos de operaciones en curso.
+  Comprueba `expected_revision` antes de emitir efectos. Un fallo detiene las
+  oleadas siguientes. Una retirada comprueba encarnación y dueño en Ownership.
+  Un reintento observa las bajas inciertas por PID y las altas por identidad y
+  dueño. Si la evidencia sigue siendo insuficiente, conserva la incertidumbre.
+- Frente a `Jido.Pod` 2.4.0 (sonda P7–P9): ambos conservan PIDs y respetan
+  oleadas; Jido acepta un escritor con revisión obsoleta tras un lote y, ante
+  un `:stop_timeout`, arranca el sustituto con el antiguo vivo. ExAgent
+  rechaza ambas escrituras sin efectos y no arranca el sustituto hasta
+  observar la salida del PID antiguo.
+- La revisión y los recibos duran lo que el runtime. Para recuperarse tras
+  perderlo, el host conserva la intención. El Store no guarda entradas vacías.
+  Una topología sin nodos para el equipo y olvida su entrada (B2). Superficie candidata aditiva en
+  3.2.0, sin telemetría propia todavía (el evento de cierre propuesto queda
+  pendiente de un consumidor). Una especificación previa al candidato R2r que
+  declarase un hijo transitorio debe usar `restart: :temporary` o declararlo
+  raíz.
+
+### 2026-12-05 — Reemplazo seguro de fuentes y presupuestos opcionales del actor (R4 y R7)
+
+- **Problema:** `:start_source` con un tag ocupado paraba la fuente anterior antes de arrancar la nueva.
+  Una configuración inválida dejaba el tag vacío. Los relays que la fuente retirada ya había admitido se
+  aplicaban al dueño después de `:start_source` o `:stop_source`: tres de tres casos en la base INT1.
+  El lote de directivas, los recursos propios y el checkpoint no tenían cota. En A2 P10/P14, Jido 2.4.0 pierde
+  el sensor anterior si la configuración falla en `init`, aplica la muestra tardía y, ante un overflow de
+  directivas, conserva el estado nuevo y descarta las directivas.
+- **Decisión:** `Actor` gana el callback opcional `validate/1`, que `:start_source` llama antes de tocar la
+  fuente viva. Si devuelve un error, la anterior sigue y el dueño recibe `:directive_failed`. Con un ID
+  distinto, la nueva arranca antes de parar la anterior, y si falla la anterior se conserva. Con el mismo
+  ID, el nombre registrado es único, así que solo `validate/1` protege la fuente. La generación es el PID:
+  durante `runtime.timeout` se descartan los relays admitidos de una fuente parada o sustituida, con el
+  resultado de ingreso `:source_retired`. `%Actors{}` añade `:max_directives_per_signal`, `:max_resources` y
+  `:max_state_bytes`, por defecto `:infinity`, validados con `ArgumentError` en `Actors.init/1`. Desde B2,
+  esa configuración guardada es la autoridad para todos los actores del runtime. Los dos primeros se
+  comprueban antes de ejecutar el lote. La adopción de Topology solo comprueba `:max_resources`. `:max_resources` usa el pico de hijos y fuentes
+  rastreados. Si se excede, no se aplica ninguna directiva, se conservan los datos previos y el actor recibe
+  `:directive_failed` con `%{target: :batch, reason: {:capacity, :directives | :resources, count}}`. La señal
+  se consume. `:max_state_bytes` mide `:erlang.external_size/1` del mapa v1 solo al guardar o restaurar. Al
+  guardar por encima no se escribe, la admisión sigue abierta y se devuelve
+  `{:error, {:capacity, :state_bytes, bytes}}`. Idle no reintenta hasta la siguiente señal. Al restaurar por
+  encima, `init` falla antes de armar el calendario y del registro.
+- **Alternativas descartadas:** Un `%Actors.Source{}` con runner y generación explícita, porque no tiene
+  consumidor y el PID basta. Arrancar siempre antes de parar, porque es imposible con el mismo ID. Reiniciar
+  la fuente anterior tras un arranque fallido. Medir bytes en cada transición, porque cuesta O(estado) por
+  señal. Reintentar idle ante capacidad. Cambiar la respuesta de `Actors.call` al rechazar un lote.
+- **Impacto y migración:** Es aditivo y los valores por defecto no miden nada. Hay dos cambios observables
+  sin opciones. Un reemplazo con otro ID que falla conserva ahora la fuente anterior. Los relays de una
+  fuente retirada ya no llegan al dueño. La telemetría añade `:source_retired` (`:signal`), `:batch`
+  (`:directive_failed`) y `:capacity` (`:checkpoint`).
+- **Evidencia:** `actors_sources_budgets_test.exs` (14 pruebas) junto con `event_actors_test.exs` y
+  `actors_lifecycle_test.exs` pasaron en 10 semillas (55/55). Las seis sondas A1 salieron con 0. La suite
+  offline completa pasó. La sonda E1 P10/P14 compara con Jido 2.4.0. Límites: si se reemplaza con el mismo
+  ID sin `validate/1` y falla `init`, la fuente se pierde. Un lote rechazado consume su señal, incluido un
+  resultado de job. Su `:directive_failed` se procesa antes de guardar por `hibernate`, idle o apagado
+  (B2). El límite de bytes no es una cota de memoria y un apagado por encima no guarda.
+
+### 2026-12-05 — Fan-out local desde el publicador (`Coordination.Bus`, S2, 3.2.0)
+
+Los tipos jerárquicos de una señal pueden dirigir el mismo evento a varias claves, incluso frías. Para conservar el progreso de publicadores independientes, el host supervisa un Bus que mantiene suscripciones volátiles en ETS y monitoriza los PID. El publicador toma una instantánea, recorre los candidatos en orden de Router y comparte un plazo entre todos. Activa mediante `Actors.get_or_start/5` y entrega mediante `Actors.dispatch/4`, manteniendo el single-flight y la admisión por encarnación. Cada destino queda identificado en un recibo, incluida la incertidumbre tras cancelar una espera. Una publicación puede tener resultados parciales. La adopción es optativa. El consumidor configura las suscripciones y vuelve a registrarlas al reiniciar el Bus. SP3/SP4/SP8 y las pruebas de limpieza, átomos y concurrencia verifican el comportamiento local. Desde B2, `publish/3` valida el sobre de cada señal. Un fallo de activación aparece como `{:error, {:start_failed, ...}}` en el recibo. Las opciones de ciclo de vida se validan al suscribir. El plazo empieza al arrancar la tarea de preparación. Un actor publica con la directiva `{:publish, ...}`, no desde su handler.
+
+### 2026-12-05 — Sobre de señal y enrutador puro de coordinación (`Coordination.Signal` y `Coordination.Router`, S1, 3.2.0)
+
+- **Problema demostrado:** `Coordination.Actors` solo direccionaba señales punto a punto con `{atom(), term()}` sin enrutado declarativo por patrones ni sobre de correlación/causación entre actores. Al evaluar `jido_signal 2.3.2` (A3), su enrutador mostró seis defectos reproducibles (P1a–P1f): fuga de prefijo literal, divergencia entre `route/2` y `matches?/2` en `a.**.b` y `user.*.foo.**`, orden FIFO roto a igual especificidad, validación de guardas contra una señal ficticia y pérdida de especificidad en rutas con guarda.
+- **Beneficio general:** Aporta un sobre mínimo (`ExAgent.Coordination.Signal`, candidato) y un enrutador puro (`ExAgent.Coordination.Router`, candidato) sin dependencias nuevas, reutilizables por `Coordination.Bus` y cualquier consumidor OTP que enrute flujos jerárquicos de dominio hacia actores.
+- **Decisiones y alternativas:**
+  - **Separación frente a `ExAgent.Event`:** `Signal` modela una **entrada** de dominio dirigida a actores; `Event` modela un **hecho de ejecución** emitido por un run/Server/Session. No se convierten implícitamente.
+  - **Puente seguro con `Actor`:** La entrega de `%Signal{}` usa un átomo fijo declarado por suscripción (por defecto `:signal`, `handle_signal(:signal, %Signal{}, state)`). Nunca se convierte `signal.type` a átomo.
+  - **Sin trie prematuro:** `Router` compila cada patrón a segmentos y evalúa un único matcher `O(P * T)` compartido por `matches?/2` y `route/2`, acotado por `max_routes` (defecto `1024`). Un trie solo se reabrirá si una medición concreta lo justifica.
+  - **Exclusiones aplazadas (criterio de reapertura: un consumidor concreto):** `validate_data/2` en `Signal` (una línea con `ExAgent.Schema` en el host), generación de spans OTel en `child/4` (solo copia `metadata[:traceparent]` sin modificarlo) y CloudEvents completo.
+- **Impacto y migración:** 100 % aditivo; todos los contratos estables de `3.0.0`/`3.1.0` permanecen intactos.
+- **Evidencia:** 32 pruebas unitarias y 2 propiedades StreamData (equivalencia `route/2` ↔ `matches?/2` ↔ oráculo regex independiente y orden total determinista) pasadas en 10 semillas, 10 000 tipos distintos sin crecimiento de `:atom_count`, sonda SP1/SP2 frente a `jido_signal 2.3.2` con 0 discrepancias, Dialyzer del núcleo y `mix docs --warnings-as-errors` limpios.
+
+### 2026-12-05 — Calendario cron/TZ optativo para `Coordination.Actors` (R5)
+
+- **Problema:** `Actors` exige que el host calcule `:next_fire`. ChatApp mantiene su propio `cron.ex` y
+  Jido 2.4.0 trae el cálculo integrado. Con la misma base Tz, Jido omite los disparos de la segunda pasada
+  de un pliegue cuando el reloj está en la primera. También salta los muros inexistentes de un hueco y el
+  primer muro tras él, y agota su búsqueda (`:schedule_resolution_limit`) con una expresión por segundo
+  dentro del pliegue.
+- **Decisión:** Se añade el candidato `Coordination.Actors.Calendar` con `new/1`, `next_fire/3`, `delay/3` y
+  `scheduler/1`. Acepta cron de 5 campos, de 6 con segundos delante y los alias habituales salvo
+  `@reboot`. Devuelve el primer instante UTC estrictamente posterior al reloj inyectable. La política
+  `:fold` es obligatoria: `:first` dispara en la ocurrencia anterior y `:second` en la posterior. Un muro
+  inexistente dispara una vez en la transición. Crontab es una dependencia opcional (`~> 1.2`). El host
+  aporta la base IANA. `new/1` lanza `ArgumentError` sin Crontab, con `UTCOnlyTimeZoneDatabase` o con
+  opciones inválidas. Una expresión o zona inválida devuelve `{:error, reason}`, que el actor notifica como
+  `:directive_failed`.
+- **Alternativas descartadas:** Ofrecer un `:fold` por defecto, porque quitarlo después sería una ruptura.
+  Copiar la regla de Jido para el hueco, porque pierde un disparo diario. Usar el modo `DateTime` de
+  Crontab, porque solo consulta la base global. Hacer obligatoria una base de zonas.
+- **Impacto y migración:** Es aditivo y no cambia el actor, Ownership ni el sobre v1. Los hosts pueden
+  sustituir su función `:next_fire` por `Actors.Calendar.scheduler(fold: ...)` si añaden `{:crontab, "~> 1.2"}`
+  y una base IANA. Un cliente de ChatApp que migre de su `cron.ex` cambia la regla del hueco: pasa de
+  saltar a disparar en la transición.
+- **Evidencia:** `actors_calendar_test.exs` contiene 14 vectores de pliegue y hueco en Madrid, New York y
+  Lord Howe con la columna de Jido. Una propiedad con oráculo minuto a minuto alrededor de seis
+  transiciones comprueba el mínimo estrictamente futuro. También cubre la frontera de entradas y la
+  configuración. `actors_calendar_actor_test.exs` ejecuta la directiva `:cron` real, su error y la
+  restauración tras `hibernate`/`thaw`. `without_crontab.exs` compila sin Crontab y comprueba el error al
+  configurar. Limitación: un reloj del sistema que retrocede puede duplicar un disparo.
+
+### 2026-12-05 — Raíces gestionadas y reposo por inactividad (R1)
+
+Se reabre para las raíces gestionadas y el auto-idle la exclusión de
+«Supervisión por clave como API candidata», explicitada en el punto 4 del
+cierre de HOLDs. En A2, P1 mostró que Jido 2.4.0 reemplaza la raíz caída
+sin otra consulta. P2 observó la vinculación de clientes y P3 mostró que
+un error de almacenamiento durante el reposo podía perder el incremento.
+El coordinador aceptó C-3 en CONTRACTS-3.2 tras la revisión previa. La
+aplicación podrá optar por reinicio transitorio por clave y reposo con
+checkpoint confirmado. La aridad cuatro conserva el arranque bajo demanda.
+
+- `restart: :temporary` e `idle_timeout: :infinity` son los valores por
+  defecto. `:transient` reinicia desde el último checkpoint v1 confirmado
+  o ejecuta `init/1` con la semilla original. En la recuperación automática
+  por semilla no se entrega `:started`, para no repetir directivas iniciales.
+  Desde B2 se entrega en su lugar `:recovered` con `%{from: :input}`, para
+  rehacer de forma idempotente los calendarios volátiles.
+  Desde W2 la carga de un checkpoint entrega `:recovered` con
+  `%{from: :checkpoint}` una vez restaurados datos y cron.
+  La señal interrumpida cae con el proceso. Los clientes se vinculan a cada
+  PID nuevo. Una política distinta en una activación en curso o una clave viva
+  devuelve `{:error, {:conflict, :lifecycle}}`.
+- El presupuesto por clave permite `max_restarts` (3) dentro de
+  `max_seconds` (5). Los intentos fallidos de restauración también lo consumen.
+  Agotarlo suspende la recuperación de esa clave. Durante una ventana completa
+  devuelve `{:error, :restart_limit}`. Al vencer, una consulta puede iniciar
+  otro ciclo. `Actors.stop/2` también libera la clave, incluso mientras espera
+  una carga o tras agotar el presupuesto. La autoridad comparte el límite de
+  32 cargas simultáneas y conserva los reinicios pendientes por clave.
+- Las señales consumidas renuevan el plazo. Las lecturas de estado y los
+  temporizadores obsoletos lo conservan. Clientes, padre, recursos propios,
+  temporizadores volátiles y entregas de Jobs pendientes impiden dormir.
+  Un cron se guarda en el sobre v1, también si no se pudo armar (B2). Un
+  `idle_timeout` finito exige `checkpoint_store` (B2). Al vencer el plazo, el
+  actor atiende antes los `attach` encolados y procesa sus `:directive_failed`
+  pendientes. El actor cierra la admisión hasta su salida después de guardar. Si el escritor falla, conserva PID y datos, reabre la
+  admisión y reintenta a los 100 ms con espera exponencial hasta 5 s. El
+  almacén del host debe admitir escrituras idempotentes del checkpoint.
+- Durante el apagado ordenado del supervisor, cada raíz con reinicio
+  transitorio o idle finito intenta guardar datos y cron si tiene almacén y
+  carece de trabajos pendientes y padre. OTP limita el tiempo total de salida
+  del hijo al menor de `runtime.timeout` y 5 s. Si el escritor se bloquea, OTP
+  mata el actor. El host debe reconciliar una escritura externa incierta.
+  Desde W2 la limpieza opcional usa los datos finales y el tiempo que
+  quede después del intento de guardado.
+  La comparación de P3 y del apagado de `InstanceManager` en Jido 2.4.0 obtuvo
+  contador 0 en ambos casos. En ExAgent ambos recorridos restauraron 1. La
+  parada explícita por clave sigue retirando la identidad sin guardar.
+- A1-D conserva un intervalo observable. Tras registrarse el reemplazo la
+  sonda entregó el resultado una vez sin otro `get`. Si el trabajo termina
+  con la carga de recuperación detenida antes del registro, el resultado es
+  `:undelivered`. La autoridad liquida la reserva en ese momento.
+
+### 2026-12-05 — Cierre de HOLDs en `Coordination.Actors`: vigilancia ligada a ejecución, encarnación lógica y compuerta acotada
+
+- **Problema:** La revisión independiente del candidato inicial 3.2.0 emitió HOLD por tres defectos reproducidos contra el TAR: (1) `Actor` registraba la espera con `Jobs.wait/3` después de `Jobs.start/4`, permitiendo que una expulsión FIFO perdiera el resultado o que la reutilización del ID entregara un trabajo ajeno; además, una admisión incierta (`{:delivery_unconfirmed, id}`) liberaba la reserva de inmediato y habilitaba replay; (2) `prune_jobs/1` en `hibernate` consultaba `Jobs.status/2` y borraba la reserva de un resultado ya encolado en el buzón del actor tras expulsión FIFO, guardando un checkpoint v1 sin ese efecto; además, ligar trabajos solo a la clave sin distinguir parada explícita de caída hacía que un actor nuevo tras `Actors.stop/2` heredara cuota y resultados de otro ciclo; (3) `Task.Supervisor.start_child/2` en `Ingress` usaba plazo `:infinity`, por lo que una compuerta bloqueada superaba el plazo de señal (`204 ms` para `20 ms`).
+- **Decisión:**
+  1. **Vigilancia ligada a la ejecución en `Jobs` (interna/aditiva):** `ExAgent.Jobs` añade `start_watched/7` (`@doc false`) y el mapa interno `exec_watchers` indexado por `task.ref`, sin alterar firmas estables ni el contrato 3.1 de `:notify`/cancelación. El watcher se inicia y monitoriza el PID de `Jobs` antes de enviar `start_watched`, recibe `{:exagent_job_terminal, token, job}` directamente al finalizar la ejecución admitida (para `:succeeded`, `:failed`, `:timeout` y `:cancelled`) y `{:exagent_job_rejected, token, reason}` ante rechazo tardío, sin ocupar plaza de `:notify` (conservando el encadenamiento con `max_running: 1`). Si la admisión queda `{:delivery_unconfirmed, id}`, la reserva y el watcher se conservan para impedir replay e hibernación prematura hasta confirmación o caída del store; si `Jobs` muere, el watcher no consulta un store reiniciado por ID y reporta `{:result_unconfirmed, id}`.
+  2. `Ownership` reserva por encarnación y token de ejecución. Al terminar el job (también si se pierde el store), el watcher transfiere su reserva a una petición OTP monitorizada al actor activo. El acuse al sacar el mensaje del buzón o la muerte del destino resuelven la entrega una vez y producen un único `:job_stop`. El acuse precede a las nuevas directivas del mismo actor, permitiendo encadenar trabajos con una plaza. `hibernate` devuelve `{:error, :jobs_pending}` mientras quede una entrega pendiente, incluso después del plazo de señal o de la expulsión FIFO.
+     Una caída conserva la encarnación para trabajos aún en curso. El host debe reactivar la clave antes de que el watcher enrute el resultado terminal. Si sigue inactiva, el resultado es `:undelivered` y se libera la plaza. Una parada explícita o salida normal retira la encarnación. Retener resultados para futuras activaciones exigiría definir capacidad, caducidad y qué hacer en la siguiente parada. La entrega local es volátil y el host puede usar `Jobs.Durable` para trabajo persistido.
+  3. La compuerta FIFO conserva cada plaza hasta que el receptor consume la señal o termina. El plazo cubre admisión y espera. Las señales `:call` y `:dispatch` requieren llamante vivo al consumirlas. Un `:send` ya admitido conserva su plazo aunque el emisor termine. El consumo registra `:accepted`. La expiración registra `:timeout` y la salida del destino antes del acuse registra `:delivery_unconfirmed`. En los dos últimos casos cada relé informa al emisor vivo mediante `:directive_failed`, incluso si el destino sale por `:kill` o `:shutdown`.
+     Una petición de hibernación cuyo plazo vence o cuyo llamante muere antes de iniciarla se descarta al salir del buzón. Una escritura iniciada puede completarse después del timeout. Si el guardado tiene éxito, `get_or_start` e Ingress observan `:hibernating` sobre el PID desde el cierre hasta `:DOWN`. Un fallo del escritor reabre la admisión.
+  4. **Alcance respecto a Jido 2.4.0 (reescrito en B2):** Este cierre no añadía Pods, idle ni bus, y las entradas posteriores del mismo día los incorporan a 3.2.0 como candidatos:
+     - raíces gestionadas con reposo por inactividad y `attach`/`detach` (R1);
+     - equipos declarativos reconciliados con revisión (`Actors.Topology`, R2), comparables a `Jido.Pod`;
+     - un bus local con patrones `*`/`**` (`Coordination.Signal`, `Coordination.Router` y `Coordination.Bus`, S1/S2) y la directiva `{:publish, ...}` (B2).
+
+     Siguen fuera de 3.2.0, con reapertura ante un consumidor concreto:
+     - los pools de workers precalentados (`WorkerPool`);
+     - el journal, el replay y el middleware del bus (reabiertos en W6 el 2026-12-06);
+     - `delivery: :demand`;
+     - el registro global y CloudEvents completo.
+- **Alternativas descartadas:** Ligar entregas únicamente al PID original del actor (rompe la recuperación probada tras una caída); usar el callback público `:notify` de `Jobs` (ocupa plazas de notificación, provoca carreras con `max_running: 1` y se omite al cancelar); añadir Pods/pools/bus parciales antes de cerrar los invariantes base de concurrencia.
+- **Impacto y migración.** Las aplicaciones que dependan del resultado volátil tras una caída deben reactivar la clave antes de terminar el job. Una directiva `:job` inválida devuelve al actor `:directive_failed` con `:invalid_job` antes de reservar. La configuración inválida del runtime sigue fallando en el arranque. Se conservan las APIs estables de 3.1.0, `:notify` y cancelación de `Jobs`, Store v1, C7 y el sobre `%{version: 1, data: state, calendar: entries}`.
+- **Evidencia de A1/B1.** El TAR anterior `452b5bf061159817c44731975ea61b87f059da507b59ac817b1ac4ce6692e9ae` pasó `bin/check` (19 gates) y compatibilidad C7 entre dos VMs. La revisión A1 reprodujo pérdida del resultado encolado, descarte de relés y devolución del PID en cierre en ese mismo TAR. En el checkout B1, 29 focales en diez semillas cubren esos hallazgos, la salida del destino, el job perdido y el rechazo de directivas inválidas. La sonda S4 observó cero PIDs antiguos tras `:hibernating` en 200 ensayos. La prueba con una barrera en `terminate/2` cubre activación e Ingress hasta `:DOWN`. La evidencia de empaquetado corresponde al TAR anterior.
+
+### 2026-12-05 — Supervisión por clave como API candidata
+
+El piloto necesitaba distribuir un runtime OTP privado para arrancar actores,
+adoptarlos y despertar una clave con estado. Se añade `Coordination.Actors`
+al paquete y se mantiene el árbol de supervisión a cargo del host. El coste
+de la API son dos módulos candidatos y seis campos de configuración además
+de los nombres y la partición. Se conserva la compatibilidad de las APIs
+existentes. El puente con `Jobs`, la admisión por actor y la identidad en
+telemetría hacen reutilizable el trabajo de modelo fuera del proceso que
+enruta. Se evaluaron la receta y un paquete compañero. La receta sigue
+cubriendo la entrega durable y el paquete principal entrega el puente.
+
+Las activaciones simultáneas de la misma clave comparten el resultado. Una
+plaza de admisión se mantiene hasta que el receptor consume la señal. Un
+timeout de entrega es ambiguo si el callback ya empezó. El actor descarta
+solicitudes aún en cola que superaron su plazo. Un trabajo pendiente impide
+hibernar su clave. El host codifica y guarda el sobre `%{version: 1, data,
+calendar}`. Esta primera versión candidata lee el sobre v1 del piloto y
+rechaza versiones desconocidas. El host calcula el siguiente disparo del
+calendario. La operación es local a la BEAM y las señales son volátiles.
+`Jobs.Durable` y C7 conservan su propio almacenamiento y autoridad.
+
+### 2026-12-05 — Criterio de publicación para la coordinación por eventos
+
+ChatApp valida el patrón local sobre la API pública de ExAgent. La comparación
+con Jido 2.4.0 mide el ciclo lógico de los actores y la entrega local. El caso
+de pedidos prueba además la conciliación de efectos C7 y la recuperación
+del envío en una segunda VM mediante Lifeline. El ejemplo distribuido usa
+`Jobs.start/4` para demostrar admisión acotada en memoria y entrega del resultado
+por ID mientras el supervisor sigue atendiendo consultas.
+
+Para publicar esta capacidad en 3.2.0, el consumidor debe poder instalarla y
+ejecutar sus ejemplos desde un entorno nuevo. La admisión de señales requiere
+límites y resultados explícitos, incluido el plazo durante la admisión. Las
+llamadas a modelos y los efectos externos se ejecutan bajo supervisión fuera
+del proceso que enruta las señales. La entrega del resultado corresponde
+a la ejecución admitida aunque se compacte el historial y se reutilice su ID.
+Con una sola plaza, el callback puede encadenar el siguiente trabajo. El
+contrato publicado distingue la admisión local de una entrega durable.
+La salida se decide con la evidencia del
+[roadmap de 3.2.0](../development/roadmap.md#estado).
 
 ### 2026-12-04 — Dependencias de la publicación 3.1.0
 

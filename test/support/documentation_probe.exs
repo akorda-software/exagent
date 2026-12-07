@@ -288,14 +288,14 @@ defmodule DocumentationProbe do
     assert tool.call.(args) == "A-17"
   end
 
-  test "all 11 coding-agent skills execute their canonical complete snippets offline" do
+  test "all 12 coding-agent skills execute their canonical complete snippets offline" do
     skills =
       @root
       |> Path.join("usage-rules/skills/*/SKILL.md")
       |> Path.wildcard()
       |> Enum.sort()
 
-    assert length(skills) == 11
+    assert length(skills) == 12
 
     for file <- skills do
       rel = Path.relative_to(file, @root)

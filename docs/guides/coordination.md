@@ -2,8 +2,9 @@
 
 Single agents go a long way — often further than you expect when paired with
 good tools and Skills. Reach for multi-agent coordination when distinct roles
-need **separate instructions, models, permissions or state ownership**, or when
-you want deterministic Elixir control over a multi-step pipeline.
+need **separate instructions, models, permissions or state ownership**, when
+you want deterministic Elixir control over a multi-step pipeline, or when
+long-lived keyed entities react to domain signals.
 
 **What ExAgent simplifies:**
 
@@ -14,24 +15,48 @@ you want deterministic Elixir control over a multi-step pipeline.
 - **Honest subtree accounting:** Parent results roll up every child's requests,
   tool calls and token usage once without double-counting.
 - **One durability model everywhere:** Delegations, handoffs, sequential
-  `Composition`s and parallel `Flow`s all plug into the same PostgreSQL
-  `ExAgent.Continuation` pause, approval and crash-recovery engine.
+  `Composition`s, parallel/map `Flow`s, and model-free `ToolStep` leaves all
+  plug into the same PostgreSQL `ExAgent.Continuation` pause, approval and
+  crash-recovery engine.
+- **Composable OTP actors and signals (added in 3.2.0, candidate):** Opt into
+  keyed actors (`Coordination.Actors`), team reconciliation (`Actors.Topology`),
+  and local pattern-routed signals (`Signal`, `Router`, `Bus`, `Journal`,
+  `Webhook`) without adopting a separate runtime framework.
 
 ## Choosing the right coordination pattern
 
-| Pattern | Entry point | Who decides the next step? | Best for |
-|---|---|---|---|
-| **Delegation** | `Coordination.delegation_tool/2`, `ExAgent.run_child/4` | Parent LLM calls specialist like a tool. | Research, summarization or multimodal sub-tasks that report back to a coordinator. |
-| **Advisor** | `ExAgent.Tool.Advisor.new/1` | Fast LLM consults a stronger model on tough steps. | Keeping latency/cost low while letting the agent phone a frontier model when stuck. |
-| **Handoff** *(candidate)* | `ExAgent.Handoff.new/1` | Triage LLM transfers the user's turn via `transfer_to_<id>`. | Customer support routing (billing vs. tech support) where the specialist replies directly. |
-| **Shared-state Session** | `ExAgent.Session` | Pluggable `TurnPolicy` (round-robin, supervisor, initiative). | Humans and agents collaborating over one supervised Elixir state struct. |
-| **Durable Sequence** | `ExAgent.Coordination.Composition` | Your Elixir code (fixed ordered steps). | Deterministic multi-stage pipelines (extract → validate → draft → approve). |
-| **Router & Parallel Flow** | `ExAgent.Coordination.Flow` | Your Elixir router + bounded fan-out/fan-in. | Batch document review, parallel specialist analysis, map/reduce workflows. |
+Start with the simplest primitive that answers who controls the next step and
+what needs to survive a restart:
+
+| Pattern | Entry point | Tier | Who decides the next step? | Best for | Guide |
+|---|---|---|---|---|---|
+| **Delegation** | `Coordination.delegation_tool/2`, `ExAgent.run_child/4` | Stable | Parent LLM calls specialist like a tool. | Research, summarization or multimodal sub-tasks returning to a coordinator. | [Below](#delegate-inside-the-parent-s-scope) |
+| **Subagent catalog** | `Coordination.subagent_tool/2` | Candidate | Parent LLM picks one of 1–32 specialists in one closed tool. | Compact tool lists with `strict_tools: true`, bounded transcripts and `max_depth:`. | [Below](#subagent-catalogs-bounded-transcripts-and-depth-limits) |
+| **Advisor** | `ExAgent.Tool.Advisor.new/1` | Candidate | Fast LLM consults a stronger model on hard steps. | Keeping latency/cost low while letting an agent phone a frontier model. | [Below](#consult-a-stronger-model) |
+| **Handoff** | `ExAgent.Handoff.new/1` | Candidate | Triage LLM transfers the user's turn via `transfer_to_<id>`. | Customer support routing where the specialist replies directly. | [Below](#let-a-model-hand-off-the-turn) |
+| **Shared-state Session** | `ExAgent.Session` | Stable | Pluggable `TurnPolicy` (round-robin, supervisor, initiative). | Humans and agents collaborating over one supervised Elixir state struct. | [Below](#give-shared-state-one-writer) |
+| **Durable Sequence & Flow** | `Coordination.Composition`, `Coordination.Flow`, `Coordination.ToolStep` | Candidate | Your Elixir code (fixed sequence, router, parallel or map). | Deterministic multi-stage pipelines and batch reviews with C7 durability. | [Below](#add-durable-orchestration) |
+| **Keyed actors & teams** | `Coordination.Actors`, `Actor`, `Actors.Calendar`, `Actors.Topology` | Candidate | Host-supervised runtime delivers volatile signals to pure callbacks. | Per-entity state, cron timers, live OTP children, background jobs and teams. | [Keyed actors and teams](actors.md) |
+| **Domain signals, Bus, Journal & webhooks** | `Coordination.Signal`, `Router`, `Bus`, `Journal`, `Webhook` | Candidate | Wildcard patterns (`*`, `**`) fan out inputs to actors and PIDs. | Webhooks, causal fan-out, resumable consumers and CloudEvents 1.0 I/O. | [Signals, Bus, Journal and webhooks](signals.md) |
+
+Not sure whether you need a **keyed actor**, a **`Server`**, a **`Flow`**, or
+**`Jobs.Durable`**?
+
+- Pick **`ExAgent.Server` + `Conversations`** when you are supervising a
+  multi-turn chat conversation with history and UI streaming.
+- Pick **`ExAgent.Jobs` / `Jobs.Durable`** when you just need detached
+  background work (use `Jobs :max_queued` for node-local non-LLM bursts, or
+  `Jobs.Durable` with Oban for restart-safe cross-replica queues).
+- Pick **`Composition` / `Flow`** when Elixir controls a bounded DAG of model
+  or `ToolStep` leaves that must pause for approvals and survive crashes.
+- Pick **`Coordination.Actors` *(candidate)*** when you need long-lived
+  keyed entities driven by domain signals, timers or live OTP children.
 
 > #### Need exact workflow manifest schemas or C7 frame rules? {: .info}
 >
-> For complete durable delegation bindings, Flow error shapes and recovery
-> invariants, see [Runtime & ops contracts](llm/runtime-and-ops-contracts.md).
+> For complete durable delegation bindings, Flow error shapes, actor/signal
+> contracts and recovery invariants, see
+> [Runtime & ops contracts](llm/runtime-and-ops-contracts.md).
 
 ## Delegate inside the parent's scope
 
@@ -197,8 +222,8 @@ and [Plan and workspace](memory.md#give-a-run-a-plan-and-a-workspace).
 ## Consult a stronger model
 
 Run your main loop on a fast, inexpensive model and give it a bounded
-`ExAgent.Tool.Advisor` tool to consult a frontier reasoning model only when it
-hits a hard edge case:
+`ExAgent.Tool.Advisor` *(candidate)* tool to consult a frontier reasoning model
+only when it hits a hard edge case:
 
 ```elixir
 advisor = ExAgent.Tool.Advisor.new(model: strong_model, max_uses: 3)
@@ -292,12 +317,16 @@ version your state map if human forms need optimistic concurrency checks.
 When **your Elixir code** should control the workflow graph instead of asking
 an LLM to plan every step, use:
 
-- **`ExAgent.Coordination.Composition`** — fixed sequential pipelines where
-  each step maps the previous step's validated output into the next agent's
-  prompt, with full checkpointing and human approvals at any step.
-- **`ExAgent.Coordination.Flow`** — versioned Elixir routers and bounded
-  parallel fan-out/fan-in (with ordered results and `:fail_fast` or `:collect`
-  error modes).
+- **`ExAgent.Coordination.Composition` *(candidate)*** — fixed sequential
+  pipelines where each step maps the previous step's validated output into the
+  next agent's prompt, with full checkpointing and human approvals at any step.
+- **`ExAgent.Coordination.Flow` *(candidate)*** — versioned Elixir routers and
+  bounded parallel fan-out/fan-in (with ordered results and `:fail_fast` or
+  `:collect` error modes).
+- **`ExAgent.Coordination.ToolStep` *(candidate, added in 3.2.0)*** — turns a
+  local function `ExAgent.Tool` into a durable `Composition` or `Flow` leaf
+  without calling a model or requiring Oban. See
+  [Compose tools without a model](tools-and-output.md#compose-tools-without-a-model).
 
 See [Coordination recipes](recipes/coordination-recipes.md) (and the runnable
 `examples/coordination_workflows.exs` in the repository) for sequential
@@ -407,6 +436,15 @@ For uncertain leaf effects, follow
 [Reconcile an effect](durability-and-approvals.md#reconcile-an-effect) or
 `Continuation.retry_effect/4` before resuming.
 
+## Related guides and recipes
+
+- **Keyed actors, checkpoints, Calendar and Topology *(candidate)*:** [Keyed actors and teams](actors.md)
+- **Domain signals, Router, Bus, Journal and webhooks *(candidate)*:** [Signals, Bus, Journal and webhooks](signals.md)
+- **Sequential Composition and router workflows:** [Coordination recipes](recipes/coordination-recipes.md)
+- **Actor bursts, subteams, tenants, state machines, pools and Oban Cron:** [Actor recipes](recipes/coordination-actors.md)
+- **Best of N, refinement, routing, beam search and observed-code selection:** [Reasoning recipes](recipes/reasoning.md)
+
 API: `ExAgent.Coordination`, `ExAgent.Coordination.Composition`,
-`ExAgent.Coordination.Flow`, `ExAgent.Handoff`, `ExAgent.Session`,
-`ExAgent.Tool.Advisor`, `ExAgent.run_child/4`.
+`ExAgent.Coordination.Flow`, `ExAgent.Coordination.ToolStep`,
+`ExAgent.Handoff`, `ExAgent.Session`, `ExAgent.Tool.Advisor`,
+`ExAgent.run_child/4`.

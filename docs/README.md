@@ -15,6 +15,8 @@ in HexDocs. This documentation covers [ExAgent 3.1.0](https://hex.pm/packages/ex
 | A conversation or streaming UI | [Runtime and events](guides/runtime-and-events.md) |
 | A restart or human decision | [Durability and approvals](guides/durability-and-approvals.md) |
 | Several agents or shared state | [Coordination](guides/coordination.md) |
+| Keyed actors, checkpoints, cron and teams *(candidate)* | [Keyed actors and teams](guides/actors.md) |
+| Domain signals, Bus, Journal and webhooks *(candidate)* | [Signals, Bus, Journal and webhooks](guides/signals.md) |
 | Deterministic application tests | [Testing](guides/testing.md) |
 | Traces and backend diagnosis | [Observability](guides/observability.md) |
 | External tools over stdio or HTTP | [MCP](guides/mcp.md) |
@@ -32,6 +34,8 @@ the same sources as the human-facing site.
 | Queue jobs and human approval | [Persisted continuation jobs](guides/recipes/continuation-jobs.md) |
 | Phoenix, LiveView and Oban | [Framework integrations](guides/recipes/framework-integrations.md) |
 | Extraction, specialists and review | [Coordination recipes](guides/recipes/coordination-recipes.md) |
+| Actor tests, teams, tenants, state machines and pools | [Actor recipes](guides/recipes/coordination-actors.md) |
+| Candidate verification, refinement, routing and native reasoning | [Reasoning recipes](guides/recipes/reasoning.md) |
 | External data as an application tool | [Retrieval](guides/recipes/external-retrieval.md) |
 | MCP with stable approval identity | [MCP continuation binding](guides/recipes/mcp-continuation-binding.md) |
 | OTLP with an owned process lifecycle | [Isolated exporter](guides/recipes/otlp-isolated-transport.md) |

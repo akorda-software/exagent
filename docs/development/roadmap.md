@@ -1,7 +1,7 @@
 # Roadmap de ExAgent
 
-Tablero de ExAgent para el ciclo aditivo **`3.1.0`** sobre `3.0.0`. La rama
-`3.1.0` reúne los cambios integrados en `main` para la publicación.
+Tablero de ExAgent para el ciclo aditivo **`3.2.0`** sobre `3.1.0`. La rama
+`3.2.0` reúne los cambios para la próxima publicación.
 Cada unidad es un objetivo funcional con un
 criterio de cierre comprobable, y se ejecuta según
 [el flujo de trabajo](execution-flow.md). Al cerrar una unidad, actualiza su
@@ -14,6 +14,215 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
 (`01`–`07`, sección «Candidatos 3.0»), e `I:<informe>` a su investigación.
 
 ## Estado
+
+- **R1/R2 · Auditoría de compatibilidad y estabilidad 3.2.0 y correcciones (checkout 3.2.0).**
+  La auditoría independiente R1 (`.exagent-local/coordination/w32-jido/R1-review.md`)
+  comparó el checkout contra los TAR publicados de `3.0.0` y `3.1.0` (0
+  eliminaciones públicas, DDL v1 idéntico bit a bit, actualización y
+  reanudación C7 con datos reales 3.1 → 3.2 en PostgreSQL 18.7, 4 pasadas
+  completas sin fallos intermitentes en Elixir 1.20/OTP 29 y 1.18.4/OTP 28,
+  estrés 51×2 de coordinación offline y PG) y halló 1 *blocker*, 2 *important*
+  y 2 *minor*. El dueño aplicó las correcciones en el repositorio sin segunda
+  revisión independiente (según `execution-flow.md`):
+  - *Blocker* (`ExAgent.Migration` / `Store.Postgres`): resolución determinista
+    sin colisión (`exagent_actor_checkpoints` → `_2` / `_3`) cuando `:table` o
+    `:memory_table` ya ocupa ese nombre, resuelta por el ledger en
+    `current_schema()` tanto en instalación nueva como en actualización v1→v2,
+    lectura/escritura de checkpoints y rollback v2→v1→v0, con regresiones PG en
+    `test/exagent/migration_test.exs`. [Diseño §12](../architecture/design.md#2026-12-07--resolución-sin-colisión-de-la-tabla-de-checkpoints-de-actor-en-exagentmigration-v2-r1r2)
+  - *Important* (documentación Mythos 5.1/5.2): aclarado en guías, changelog,
+    contratos LLM y skills que en el catálogo fijado `llm_db` los IDs por
+    cadena devuelven `{:unsupported, :tools}` antes de HTTP y requieren un
+    catálogo con tools o un mapa `LLMDB.Model` inline (con ejemplo verificado).
+  - *Important* (runner E2E offline de ChatApp): los 13 casos rojos son
+    idénticos en `3.1.0` publicado y en `3.2.0` (0 regresiones de 3.2.0); no se
+    toca la aplicación consumidora sin petición explícita.
+  - *Minor*: guía de migración actualizada (`mix deps.update exagent req_llm`,
+    pin `~> 3.1.0` y migración v2 generada en instalaciones nuevas) y
+    `validated_options` añadidos a `ExAgent.Jobs.start_link/1` en
+    `priv/api-stability.exs`.
+  - Verificación en `.exagent-local/coordination/w32-jido/R2-logs/`:
+    `mix format --check-formatted`, `mix compile --warnings-as-errors` (test y
+    dev), pruebas afectadas (`188 passed`), pruebas PostgreSQL (`49 passed`,
+    incluidas regresiones de colisión v1→v2 y recetas), `mix docs --warnings-as-errors`,
+    `documentation_site.py` (`0` errores en 245 HTML / 244 MD / 243 EPUB),
+    `documentation_probe.exs` (`53 passed`), ejemplo inline de Mythos y
+    `./bin/check --partitions 9` en verde (`.exagent-local/checks/20261207T034132Z-3543605/`,
+    9/9 particiones, 4.968/4.968 casos offline, 4 Dialyzer limpios sin filtros
+    obsoletos, 573 ficheros en el TAR con SHA256
+    `b1d43094f33825959ada02ddd7f5ec2e682c530bbc1335051a1c33765068a198`,
+    coincidencia byte a byte y aislamiento PASS).
+  - Cualificación live final sobre el checkout R2 con Anthropic (Haiku 5.5 y
+    Sonnet 5.5, ReqLLM 1.32.0, coste acumulado ~US$3,45):
+    - `g3-haiku-r2-01` (12/12, 15 admisiones), `coord32-r2-01` (7/7, 17 admisiones),
+      `coordload32-r2-01` (**6/6 completo** con PostgreSQL 18.7, 141 admisiones,
+      soak de 10 min con delta de procesos `[-1, 0]`, memoria máx. `+5,96 MB` y
+      `0` tablas ETS nuevas), `erase30-r2-01`, `media-anthropic-r2-01` (PDF/TXT/PNG
+      + C7 buffered/stream), `citations` (2/2), `integration` (12/12) y
+      `evalk33-r2-02`: **100 % PASS**.
+    - `r2-sonnet55-full-01` (9/9 PASS en Sonnet 5.5 live: texto sync/stream,
+      tools + reasoning firmado, Ecto `:native` + `output_strict: true` en 1 turno
+      sync/stream, JSON Schema cerrado `:tool` en 1 turno sync/stream, tools + Ecto
+      estricto). Diagnóstico A/B (`r2-sonnet55-envelope-01`): con schemas abiertos
+      (como Ecto en `:tool`), Sonnet 5.5 puede anidar `arguments` en el primer
+      turno (5/6 vs 0/3 con `"additionalProperties" => false`), documentado en
+      `docs/guides/models-and-limits.md`.
+    - `stress32-r2-01`: **60/61 oráculos** (8/9 casos completos PASS, 193
+      admisiones, US$0,235; en `large_context` 390.107 tokens recuperó 4/4 agujas
+      en orden pero añadió prosa defensiva). Diagnóstico controlado
+      `r2-large-context-01` (7 ensayos, US$3,16): en un corpus realista de
+      **598.653 tokens**, Haiku 5.5 (2/2) y Sonnet 5.5 (1/1) devolvieron 4/4 con
+      formato exacto; en el relleno repetitivo de `stress32`, Sonnet 5.5 dio 1/1
+      exacto y Haiku 5.5 entró en respuesta defensiva (2/3 con prosa + 4/4, 1/3
+      rehusando listarlas), confirmando cero bugs de transporte/retención.
+  - Límites reales documentados: los demás proveedores (OpenAI, Gemini,
+    OpenRouter, Azure, Bedrock) se apoyan en ReqLLM 1.32.0 stock + pruebas
+    sintéticas/loopback sin recualificación live propia en 3.2.0.
+
+- **F1 · Correcciones de V2 (checkout 3.2.0).** La FIFO distingue una
+  negativa de arranque de una interrupción en vuelo y expone la cola por
+  store. La receta Oban conserva el sucesor ante un disparo anticipado en
+  PostgreSQL. La receta refine recupera el último borrador y D6 reduce el
+  contexto del selector. L2 recoge la remedición de ambas recetas.
+  Sin segunda revisión independiente. El informe y los recibos están en
+  `.exagent-local/coordination/w32-jido/F1-report.md`.
+
+- **Pruebas, generador y recetas de actores (W7, checkout 3.2.0).** Un actor
+  generado pasa su prueba sin procesos. Un evento de reconciliación cubre la
+  topología, y la prueba de inventario exige documentación y métrica para
+  cada evento nuevo. Nueve recetas probadas incluyen dos inquilinos con
+  subequipo y guardián tras un reinicio, y una FSM en tabla con checkpoint y
+  `:recovered`. [Guía](../guides/recipes/coordination-actors.md)
+
+- **Bus con memoria (W6, checkout 3.2.0).** Journal volátil acotado, aviso
+  posterior a la anotación, política de publicación común y espera con plazo.
+  La recuperación desde la señal 30 y la publicación de outbox tras una caída
+  se ejercitan con PostgreSQL 18 local y Oban. [Guía](../guides/signals.md#read-recent-signals-and-resume-a-consumer)
+
+- **Coordinación bajo carga con Haiku 5.5 (S2, checkout 3.2.0).** La suite
+  `coordload32` pasó 38/38 oráculos reales y offline. Midió 16 peticiones
+  simultáneas de 64 actores, 50 cancelaciones con retirada de sus tareas
+  y conexiones, dos actores recuperados desde PostgreSQL 18.7 y tres
+  reanudaciones de una composición de doce pasos. El relevo retirado
+  identificó un evento perdido. En diez minutos la memoria de BEAM subió
+  como máximo 6.763.912 bytes y quedaron cero tablas ETS nuevas. Hubo 141
+  admisiones, 25 con uso desconocido. [Casos y reproducción](../../test/support/live_qualification/README.md#coordination-under-load-on-direct-anthropic-haiku-55)
+
+- **Estrés del núcleo con Haiku 5.5 (S1, checkout 3.2.0).** La suite
+  `stress32` comparó el agregado de uso con las 31 respuestas de un run de
+  30 turnos de herramienta, restauró su historial en ETS y completó otros
+  diez turnos. Las 100 extracciones tool y las cinco peticiones de caché
+  cumplieron sus oráculos. En una entrada de 390.107 tokens el modelo devolvió
+  las cuatro agujas en orden y añadió texto, por lo que el oráculo de formato
+  exacto sigue rojo. El corte en vuelo de 20 streams verificó el cierre de
+  las tareas HTTP y de los sockets del cliente y del relé. El balance es de
+  60/61 oráculos reales y 61/61 offline. Los recibos por caso y el historial de las invocaciones
+  están en `.exagent-local/coordination/w32-jido/S1-report.md`.
+  [Suite y reproducción](../../test/support/live_qualification/README.md#agent-core-stress-on-direct-anthropic-haiku-55)
+
+- **Coordinación 3.2.0 (checkout, integración INT2).** Sobre B1 y R1 se
+  integraron el sobre de señal y el enrutador (S1), el calendario cron/TZ
+  optativo (R5), el Bus local (S2), el reemplazo seguro de fuentes y los
+  presupuestos del actor (R4 y R7) y las topologías de equipos (R2). Cada unidad
+  tiene su sonda frente a Jido 2.4.0 o jido_signal 2.3.2 en
+  `.exagent-local/coordination/w32-jido/`. La guía de coordinación cubre las seis
+  superficies. La revisión independiente única (V1) encontró 19 hallazgos, que
+  B2 corrigió sin segunda revisión. Las 18 reproducciones de V1 pasan, y las sondas
+  frente a Jido conservan sus ventajas. `./bin/check --partitions 9` pasó en
+  `.exagent-local/checks/20261205T180930Z-1296749/`: 9/9 particiones, 4.837
+  pruebas y 521 exclusiones, Dialyzer sin avisos sin filtrar, ExDoc, 551 ficheros
+  en el TAR (SHA256 `812338075b26199bb8525aa2af336de45ce63f53b87e48ef2a6f728e3b21d154`),
+  coincidencia byte a byte con la instantánea y aislamiento del paquete.
+  La cualificación L1 de coordinación con Anthropic Haiku 5.5 pasó siete casos
+  y 41 oráculos en una ejecución con 17 admisiones. La reactivación desde ETS
+  añadió cero peticiones. La petición cancelada quedó con uso desconocido.
+  [Suite y reproducción](../../test/support/live_qualification/README.md#coordination-on-direct-anthropic-haiku-32).
+  Los demás proveedores quedan sin cualificar en L1. La paridad en ChatApp
+  (unidad P) sigue pendiente de autorización del dueño.
+
+- **R1 · Raíces gestionadas (checkout 3.2.0).** Reinicio transitorio e intensidad
+  por clave, activación con cliente adjunto, idle con reintento y checkpoint
+  acotado al apagar. Las pruebas comparan 200 cierres idle, 800 lectores y el
+  contador restaurado después de un error del almacén y de apagar el supervisor.
+  La sonda D distingue la entrega tras recuperar el PID de la pérdida durante
+  la carga. [Diseño y límites](../architecture/design.md#2026-12-05--raíces-gestionadas-y-reposo-por-inactividad-r1)
+
+- **Preparación de `3.2.0` (correcciones B1 del HOLD A1 en el checkout).**
+  `Coordination.Actors` y `Coordination.Actor` son candidatos optativos del
+  paquete (`@version "3.1.0"` hasta preparación de release). Se cerraron las
+  tres causas del HOLD anterior con vigilancia de trabajos ligada a la
+  ejecución admitida (`Jobs.start_watched/7` interno, sin lecturas por ID tras
+  expulsión FIFO ni replay en admisión incierta), encarnación lógica en
+  `Ownership` y una compuerta `Ingress` FIFO acotada. A1 reprodujo pérdida
+  al hibernar con una entrega encolada y al cerrar el emisor de un relé
+  admitido. B1 conserva la reserva hasta el acuse o la salida del destino,
+  entrega los relés dentro de plazo y comunica los descartes al emisor
+  vivo. La recuperación de un job tras caída requiere que la clave esté
+  activa al terminar. En caso contrario, se registra `:undelivered`.
+  Verificación del TAR **anterior a B1** (SHA256
+  `452b5bf061159817c44731975ea61b87f059da507b59ac817b1ac4ce6692e9ae`):
+  `./bin/check --partitions 9` **19/19** (4.675 pruebas + 15 propiedades, 4
+  Dialyzer 0 sin filtrar / 0 obsoletos, ExDoc limpio, 540 ficheros con TAR
+  idéntico bit a bit y metadatos Hex fuera de `files` idénticos a `3.1.0`: 424
+  de 426 ficheros `lib/` idénticos, 2 ampliados aditivamente —`jobs.ex` y
+  `telemetry.ex`— y 4 nuevos bajo `lib/exagent/coordination/`).
+  Las 22 regresiones de ese TAR pasaron en Elixir 1.20.0/OTP 29 y
+  1.18.4/OTP 28 junto con `examples/event_supervisor.exs`. Las sondas
+  `completion`, `hibernate` e `ingress` pasaron en 1.20.0 (`25 ms` para un
+  plazo de `20 ms`). Dos consumidores con el mismo `mix.lock` ejecutaron
+  `supervised_approval`, `continuation_job` y la reanudación C7 en
+  PostgreSQL 17.4 entre dos VMs, con una sola ejecución del efecto.
+  Los comandos históricos de consumidores y coexistencia omitieron `--run`
+  para `coordination_workflows.exs`. El checkout B1 sí ejecutó el ejemplo
+  con `--run` y verificó extracción, selección de especialista, aprobación
+  y lectura del resultado completado.
+  ChatApp pasa 55 pruebas offline, 25 (ExAgent) + 17 (Jido 2.4.0) en paridad y
+  10 pruebas durables + recuperación Lifeline en PostgreSQL 17.4.
+  Medición bajo el mismo estímulo (ExAgent TAR vs Jido 2.4.0 en lock aislado):
+  (S1 ráfaga de 5 envíos con actor bloqueado) ExAgent rechaza 4 con `:busy`,
+  acota el buzón a 1 y descarta el expirado (`0` aplicados) frente a Jido con 5
+  `:ok`, buzón en `6` y `5` aplicados; (S2 llamada síncrona con plazo `30 ms`)
+  ExAgent devuelve `{:error, :delivery_unconfirmed}` en `31 ms` sin aplicar
+  tras reanudar (`0`) frente a Jido `{:exit, :timeout}` en `31 ms` con efecto
+  aplicado tras reanudar (`1`); (S3 4 activaciones concurrentes con fallo de
+  almacén) ExAgent hace `1` lectura compartida (`{:error, :storage_down}`)
+  frente a Jido con `4` lecturas (`{:error, {:thaw_failed, :storage_down}}`);
+  (S4 durante el guardado) el TAR anterior devolvió `:hibernating` y Jido
+  devolvió el PID en cierre. A1 encontró que el TAR podía devolver ese PID
+  después del guardado. En el checkout B1, una barrera tras retirar la
+  encarnación verifica que activación e Ingress siguen viendo
+  `:hibernating` hasta la salida. La sonda original devolvió el PID antiguo
+  en 0 de 200 ensayos.
+  Las 29 pruebas de `event_actors_test.exs` pasaron en diez semillas
+  registradas. La suite offline pasó 4.682 pruebas y 15 propiedades
+  (521 exclusiones). Dialyzer del núcleo pasó con los 30 avisos cubiertos
+  por filtros vigentes y cero filtros obsoletos. La verificación de
+  distribución y el nuevo TAR quedan para el cierre de la vertical.
+  En el alcance de B1 quedaban fuera los Pods declarativos, los pools de
+  workers precalentados, el auto-idle y el bus con middleware y journal/replay.
+  R1 amplía el ciclo de vida.
+  [Diseño §12](../architecture/design.md#2026-12-05--cierre-de-holds-en-coordinationactors-vigilancia-ligada-a-ejecución-encarnación-lógica-y-compuerta-acotada)
+
+- **Piloto de coordinación durable por eventos (2026-12-05).** Receta y
+  ejemplos ejecutables en el consumidor ChatApp (`exAgentTest/chat_app`).
+  Diez pruebas con PostgreSQL 17.4, Oban y el modelo de prueba cubren
+  reentregas concurrentes, rollback, recuperación de una tool C7 con estado
+  de conciliación visible en el pedido, verificación de un envío confirmado
+  por el transportista simulado, entregas simultáneas mientras una reserva
+  sigue en curso y agrupación de avisos de cámaras con temporizadores
+  persistidos. Después de reiniciar
+  Repo y Oban, las colas activas entregan los efectos pendientes y devuelven
+  al pedido el resultado del trabajo C7 aprobado. Una prueba adicional
+  mata la BEAM tras el commit del transportista y recupera el mismo envío
+  con Lifeline en una segunda VM. El transportista registra una reserva.
+  ChatApp sobre ExAgent y Jido 2.4.0 ejecutan el mismo contrato de 17 escenarios
+  de señales, supervisión lógica, sensores, temporizadores, particiones,
+  activación por clave, hibernación y trabajo en segundo plano. Las regresiones propias
+  de ChatApp cubren adopción con política de reinicio, sustitución de hijos,
+  admisión durante hibernación, cron inválido y continuidad del actor
+  durante un trabajo de modelo bloqueado. Jido usa un proyecto Mix aislado
+  con su propio lock.
+  [Receta](../guides/recipes/framework-integrations.md#coordinate-a-long-lived-entity-from-domain-events)
 
 - **Publicación de `3.1.0` (2026-12-04).** Incluye F6–F14, el workflow semanal
   de mantenimiento y la retirada de `W-01a`. Los paquetes compañeros conservan
@@ -1148,6 +1357,27 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
 
 | Unidad | Estado |
 |---|---|
+| L4 · Razonamiento con Sonnet 5.5 | D2 permanece cerrado. ReAct obtuvo 50/60 frente a 47/60 del mejor de tres. En las 120 tareas nuevas la no inferioridad a menor coste quedó sin demostrar (nativo 72, ReAct 87, IC95 simultáneo −25 a 0 pp). D6 logró 10/10 por lado a 0,789× de coste ExAgent/Jido. El adaptador selecciona herramientas por capacidad tras reproducir el HTTP 400 de Sonnet. No se identificó una redacción concreta que explique los rechazos. Cota de gasto US$24,746040 sobre US$45. [Comparación por modelo](../guides/recipes/reasoning.md#compare-reasoning-recipes-by-model) |
+| L3 · Salida nativa del selector D6 | Haiku 5.5 eligió el primer código confirmado en 10/10 casos, con el enum exacto en el esquema nativo. Las veinte peticiones de ExAgent costaron US$0,0010590, frente a US$0,0011190 de los recibos Jido de L2 (0,946×). La prueba offline cubre compactación y la alternativa con herramienta. [Receta y desglose](../guides/recipes/reasoning.md#restrict-the-next-answer-to-observed-tool-values) |
+| L2 · Remedición de razonamiento y coste | En 120 tareas nuevas el nativo cumplió el margen de no inferioridad de 10 puntos a menor coste que ReAct (73/120 y 68/120, IC95 simultáneo de −6,67 a +15). En las 60 tareas W9, refine y plain acertaron 36 y best3 acertó 43. El coste relativo de D6 bajó a 1,47×. Jido 2.4.0 + parche local de uso obtuvo 0/60 en ToT y 15/40 en el soporte común de TRM. D2 mantiene §11. [Decisión y límites](../architecture/design.md#2026-12-06--no-inferioridad-a-igual-o-menor-coste-y-búsqueda-de-jido-l2) |
+| W9 · Razonamiento y ajuste del turno (D2, D6) | Cinco recetas y una de enum dinámico con pruebas. Dos pasadas sobre 60 tareas con Haiku 5.5. En las 40 sin herramientas, la ventaja de CoT frente al enrutador pasó de +5 puntos a empate. D2 mantiene las estrategias en el host. D6 obtuvo 10/10 por lado. Coste conocido US$1,1953352 y cota US$1,2909512 sobre US$12. Matrices, intervalos y recibos en `.exagent-local/coordination/w32-jido/W9-report.md`. [Decisión](../architecture/design.md#2026-12-06--recetas-de-razonamiento-y-umbral-d2-w9) |
+| W8 · Cola volátil de Jobs (D1, E-o2) | `max_queued` optativo en el store, con plazo desde admisión, reserva de aviso y retirada por token para actores. La prueba de ráfaga comprueba 64/64 con ocho plazas y FIFO. La sonda local compara la misma carga con los dos plazos de WorkerPool: Jido completa 56/64 con su préstamo por defecto de 5 s y empata (64/64, 6,4 s) con 120 s. Evidencia en `.exagent-local/coordination/w32-jido/W8-report.md`. [Contrato](../architecture/design.md#2026-12-06--cola-fifo-optativa-de-jobs-w8-d1) |
+| S3 · Estabilidad del gate offline | En un host de 24 CPUs, el perfil B1 habilitaba ocho schedulers en cada una de nueve VMs. El gate limita cada VM a su parte de las CPUs y registra la configuración efectiva. [Reproducción y criterio de publicación](verification.md#criterio-de-publicación) |
+| U1 · Dependencias de 3.2.0 | ReqLLM stock 1.32.0, complex 1.1.0 y ex_aws_auth 1.8.0. Con Haiku 5.5 pasan G3 (12/12), integración, citas, replay, coordinación y los dos casos de carga seleccionados. Estrés pasa 59/61 oráculos. Con el mismo cuerpo HTTP de 390.107 tokens, el modelo recuperó 0/4 valores frente a 4/4 en 1.31.0. En nueve particiones pasan 4.896/4.908 casos offline. Los 12 fallidos pasan al ejecutar sus ubicaciones aisladas. [Versiones y bloqueos del resolver](dependencies.md) |
+| W7 · DX, pruebas sin procesos y recetas (U20, U22, U24, E-o1, recetas G2) | `Coordination.Testing` (`run_handler/3`, `assert_signal/3`) y `mix exagent.gen.actor` sin sobrescritura. Evento `[:exagent, :actor, :topology, :reconcile]` y series de W1–W6 en `metrics/0`. El inventario de telemetría recorre `lib/`. `retry_effect/4` conserva su error y registra el motivo en debug. Nueve recetas, cada una con su prueba. Ocho mutaciones hacen fallar sus pruebas. La sonda frente a Jido 2.4.0 compara S-4, pods anidados por partición y la FSM. Evidencia en `.exagent-local/coordination/w32-jido/W7-report.md`. [Contrato](../architecture/design.md#2026-12-06--pruebas-sin-procesos-generador-de-actores-inventario-de-telemetría-y-recetas-w7) |
+| W6 · Bus con memoria (U05, U16–U19) | Journal por secuencia, límites por entradas y bytes, caducidad explícita, consultas y aviso de una vez. La política cubre la directiva del actor y el Bus directo. Recuperación desde checkpoint en PostgreSQL y outbox con Oban probados. [Contrato](../architecture/design.md#2026-12-06--journal-volátil-y-política-de-publicación-w6) |
+| W5 · Señales hacia fuera (U14 y U15) | Códec CloudEvents candidato con límite previo a la decodificación y POST único con plazo, HMAC y conciliación por ID. La sonda local compara el fixture y los recuentos de peticiones con jido_signal 2.3.2. Las recetas de la guía se prueban contra el Bus, HTTP loopback y C7 en ETS. [Contrato](../architecture/design.md#2026-12-06--cloudevents-y-entrega-de-webhooks-w5) |
+| W4 · Procesos vivos y jobs al parar (U11, U12, L1-F1) | Los procesos OTP se retiran con el actor y el relevo comprueba su generación. La parada ordenada cancela la ejecución de cada job volátil del actor. Las regresiones cubren seis salidas del dueño, reemplazo con PubSub y un modelo bloqueado. La prueba comparativa usa Jido 2.4.0. [Contrato y migración](../architecture/design.md#2026-12-05--procesos-supervisados-y-cancelación-de-jobs-de-actores-w4) |
+| W3 · Persistencia de actores (U13) | Implementado en 3.2.0. ETS y PostgreSQL usan revisión y token por escritor. En PostgreSQL 18 por socket privado, 20 guardados con igual revisión producen 1 éxito y 19 conflictos y la réplica obsoleta sale al primer intento. Migración unificada 2, nivel de formato 1, códecs ETF y JSON del host. [Contrato](../architecture/design.md#2026-12-05--persistencia-compartida-de-actores-w3-u13) |
+| W2 · Ciclo de vida de actores (U06–U10) | Implementado en 3.2.0. Parada al final del lote y receta de fallos, recuperación desde checkpoint, limpieza acotada de actores y fuentes e inventario paginado por partición. Nueve regresiones incluyen el relevo de una fuente de ID fijo que aún se está retirando y el inventario tras 1.000 altas y 500 bajas. La sonda local compara cuatro criterios con Jido 2.4.0. Almacén de las pruebas en memoria. |
+| W1 · Acciones sin modelo (U01–U04) | Implementado en 3.2.0. Ejecución volátil, lotes y cadenas con compensación, hoja estricta en Composition/Flow y compatibilidad del trabajo Oban v1. Las regresiones verifican el número de efectos, la muerte del dueño y la reanudación en ETS. Sondas comparativas con jido_action 2.4.0 y recibos de verificación en `.exagent-local/coordination/w32-jido/W1-report.md`. [Contrato](../architecture/design.md#2026-12-05--componer-acciones-sin-modelo-w1) |
+| B2 · Correcciones de la revisión V1 3.2.0 | Implementado en el checkout, sin segunda revisión independiente. Corrige los 19 hallazgos de V1: 16 con cambios de código y 3 de documentación (F10, F17 y F19). Los hallazgos de V1 pasan 18/18. 21 regresiones permanentes están etiquetadas por hallazgo, y 20 mutaciones que deshacen cada fix las hacen fallar. Las pruebas de coordinación pasan en diez semillas (211 por semilla). Las sondas A1 y las comparativas de V1 conservan las ventajas frente a Jido. Pasan Dialyzer del núcleo y ExDoc estricto. Suite offline: 4.837 pasadas (22 propiedades y 4.815 pruebas), 521 excluidas. [Contrato](../architecture/design.md#2026-12-05--correcciones-de-la-revisión-v1-b2) |
+| R2 · Topologías de equipos de actores 3.2.0 | Implementado en el checkout. Plan puro de oleadas, reconciliación eager, activación lazy, adopción por el padre real con presupuesto de recursos y revisión por equipo. P7–P9 se compararon con `Jido.Pod` 2.4.0. 70 pruebas y 4 propiedades por semilla en diez semillas en el worktree. [Contrato](../architecture/design.md#2026-12-05--topología-y-reconciliación-de-equipos-de-actores-r2) |
+| R4 y R7 · Fuentes y presupuestos del actor 3.2.0 | Implementado en el checkout. `validate/1` opcional, arranque previo con un ID distinto y descarte de relays de fuentes retiradas. Presupuestos opcionales de lote, recursos y bytes de checkpoint. P10 y P14 se compararon con Jido 2.4.0. 14 pruebas propias más event/lifecycle en diez semillas (55/55). Suite offline: 4.771 pasadas. [Contrato](../architecture/design.md#2026-12-05--reemplazo-seguro-de-fuentes-y-presupuestos-opcionales-del-actor-r4-y-r7) |
+| S2 · Bus local de coordinación 3.2.0 | Implementado en el checkout. Suscripciones en ETS con monitores; el publicador enruta y entrega con un plazo único y un recibo por destino. SP3, SP4 y SP8 se compararon con el Bus de jido_signal 2.3.2. Suite offline: 4.768 pasadas. [Contrato](../architecture/design.md#2026-12-05--fan-out-local-desde-el-publicador-coordinationbus-s2-320) |
+| S1 · Señal y enrutador de coordinación 3.2.0 | Implementado en el checkout. `Signal` sin átomos dinámicos y `Router` con un único matcher para `*` y `**`, orden total y `:max_routes`. Cero discrepancias en las sondas frente a los defectos P1a–P1f de jido_signal 2.3.2. [Contrato](../architecture/design.md#2026-12-05--sobre-de-señal-y-enrutador-puro-de-coordinación-coordinationsignal-y-coordinationrouter-s1-320) |
+| R5 · Calendario cron/TZ 3.2.0 | Implementado en el checkout con `crontab` optativo. Pliegue de hora repetida explícito, hora saltada disparada una vez y expresiones por segundo. Comparado con el cron de Jido 2.4.0. [Contrato](../architecture/design.md#2026-12-05--calendario-crontz-optativo-para-coordinationactors-r5) |
+| R1 · Raíces gestionadas 3.2.0 | Implementado en el checkout. P1–P3 y el apagado se compararon con Jido 2.4.0. Las 12 regresiones propias y las 29 de B1 pasaron en diez semillas. La suite offline pasó 4.694 pruebas y 15 propiedades. Dialyzer del núcleo y ExDoc pasaron. [Contrato](../architecture/design.md#2026-12-05--raíces-gestionadas-y-reposo-por-inactividad-r1) |
 | Ola 41 · Correcciones de QA-w40 | La bandeja valida la autorización del chat, usa Oban nombrado y salta páginas sin pendientes. El ciclo de captura y reset queda probado. C7 conserva el recibo sin metadatos del inspector al rozar el límite y rechaza el suministro que lo desborda. [Diseño](../architecture/design.md#2026-11-27--correcciones-de-qa-w40-ola-41) |
 | Ola 42 · Dialyzer y calidad del host (Q7) | Se corrigen specs y accesos a tipos opacos. `bin/check` y la CI manual analizan el núcleo y los tres compañeros. La prueba con un spec incompatible detuvo `bin/check` en Dialyzer. `gen-live` incorpora las tareas de calidad del host con chat, agente y bandeja. [Diseño](../architecture/design.md#2026-11-27--dialyzer-y-calidad-del-host-phoenix-ola-42-q7) · [Rutina](verification.md#rutina-local-bincheck) |
 | Ola 42 · Estabilidad del recorrido de adopción (Q3) | Promoción para 3.0 de los generadores, las opciones de instalación y catálogo, la regeneración, el kit de pruebas y Eval básico y el contrato de efectos. Goldens y sonda sobre las reglas y las ocho skills contrastan el manifiesto. QA-w42 H4–H5 cubre los retornos de regeneración y comprueba con mutaciones que un switch o una opción literal desconocidos fallan la sonda. Adopción con PostgreSQL y Oban en `gen-live` y QA-w40, y desde el TAR en Q6. La fase G3 conserva el recorrido final pendiente de autorización. [Diseño](../architecture/design.md#2026-11-27--estabilidad-del-recorrido-de-adopción-q3) |

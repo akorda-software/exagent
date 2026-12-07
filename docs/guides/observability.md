@@ -121,6 +121,50 @@ Attach `ExAgent.Telemetry.metrics/0` directly to your application's
 `Telemetry.Metrics` supervisor to graph run durations, tool failures, queue
 depth, checkpoints and usage counters immediately.
 
+### Coordination, Jobs queue and standalone tool telemetry
+
+Added in 3.2.0, `ExAgent.Telemetry` documents and exports series for the new
+Jobs queue, model-free tools, and candidate coordination subsystems:
+
+- **Jobs FIFO queue (`ExAgent.Jobs`):** `[:exagent, :job, :enqueue]`,
+  `[:exagent, :job, :dequeue]` (tagged by `:reason`: `:running`, `:cancelled`,
+  `:timeout`, `:actor_stopped`, or `:watcher_down`), and
+  `[:exagent, :job, :queue_depth]`. The candidate gauge
+  `exagent.job.queue_depth.depth` tags by `:store_label` (defaulting to the
+  store's registered name, or its PID text for an anonymous store — pass a
+  fixed `:store_label` on anonymous stores and select or aggregate this tag in
+  dashboards).
+- **Model-free tools *(candidate)*:** `Tool.execute/3`, `execute_many/2`,
+  `chain/3`, and `Coordination.ToolStep` tag run, tool-stop, and model events
+  with `standalone: true`. Built-in model request and attempt counters exclude
+  `standalone: true` calls; `exagent.tool.standalone.count` counts them by tool
+  `:status`.
+- **Actors, Topology, Router, Bus, Journal and Webhooks *(candidate)*:**
+  - `[:exagent, :actor, :signal]` (tagged by ingress `:outcome`, including
+    `:source_retired` for late relays from a replaced or stopped source and
+    `:parent_retired` for `{:parent, signal}` relays whose parent was replaced),
+    `:directive_failed`, `:process_exit`, `:stop`, `:terminate`, `:checkpoint`,
+    `:job_start`, `:job_stop`;
+  - `[:exagent, :actor, :topology, :reconcile]` (duration and confirmed
+    `:started`, `:stopped`, `:pending`, `:uncertain`, `:conflicts` counts,
+    tagged by `:mode` and `:outcome`);
+  - `[:exagent, :coordination, :router, :predicate_error]`;
+  - `[:exagent, :coordination, :bus, :publish]` and `:delivery`;
+  - `[:exagent, :coordination, :journal, :append]`;
+  - `[:exagent, :webhook, :deliver]` (count and duration tagged by `:outcome`).
+- **Filtering `Telemetry.metrics/0`:** `metrics/0` now includes the candidate
+  coordination, webhook, standalone tool, and job queue series automatically.
+  High-cardinality IDs (actor IDs, partitions, routes, subscriptions) remain in
+  event metadata and stay out of built-in metric tags. Filter `metrics/0` by
+  name prefix if your reporter should omit candidate series.
+- **Additional documented events & debug logging:** `ExAgent.Telemetry` also
+  documents `[:exagent, :continuation, :recovery]`,
+  `[:exagent, :mcp, :validation_error]`, and `[:exagent, :usage_limits, :wrap_up]`
+  (already emitted in 3.1.0). When `ExAgent.Continuation.retry_effect/4`
+  returns `{:error, :invalid_effect_retry}`, it logs a fixed content-free
+  reason at `:debug` level — enable per-process diagnostics with
+  `Logger.put_process_level(self(), :debug)`.
+
 ## 3. Privacy before export
 
 Prompt text, model replies and tool payloads stay off by default (`content: false`).

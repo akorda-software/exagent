@@ -2,8 +2,9 @@
 name: exagent-jobs
 description: >
   Use this skill when running a long tool or background agent in ExAgent 3,
-  retrieving a job result, routing completion notices, or choosing a durable
-  job with Oban and continuation recovery.
+  bounding bursts with an opt-in FIFO queue, retrieving a job result, routing
+  completion notices, or choosing a durable job with Oban and continuation
+  recovery.
 ---
 
 # Run a background agent
@@ -12,13 +13,19 @@ description: >
 
 | Need | Boundary |
 |---|---|
-| Bounded work that may disappear with the owner | Supervised `ExAgent.Jobs` per authorized scope |
+| Bounded work that may disappear with the owner | Supervised `ExAgent.Jobs` per authorized scope (optional `:max_queued` FIFO for non-LLM bursts) |
 | Queue delivery and persisted approvals across VM restarts | `ExAgent.Jobs.Durable` with a trusted Store and host queue |
 | Inline child whose work counts in the parent's scope | Load `exagent-coordination` |
+| Keyed actors spawning `{:job}` work or LLM bursts | Load `exagent-actors` (use `RateLimiter` `concurrency:` for LLM bursts) |
 
 ## Exact APIs
 
-- `Jobs.start_link/1` starts a volatile owner. `Jobs.start/4` returns
+- `Jobs.start_link/1` starts a volatile owner (`max_running: 8`, `max_queued: 0`,
+  `max_finished: 256`, `max_result_bytes: 65_536`, `timeout: 900_000`, optional
+  `:name`, `:namespace`, `:store_label`). With `max_queued: n > 0`, waiting jobs
+  enter a per-node FIFO queue with snapshot status `:queued` (and `"queued"` in
+  submission tools); the job deadline and `started_at` start at admission and
+  notification slots are reserved at admission. `Jobs.start/4` returns
   `{:ok, job}` on admission or `{:error, reason}`. A lost reply can carry
   `{:delivery_unconfirmed, id}`.
 - `Jobs.background/2` wraps an eligible local function tool. `Jobs.agent_tool/1`
@@ -80,6 +87,12 @@ agent = ExAgent.new(
 - Bind recovery to the saved version and exact ready reference. Host retries
   can repeat queue delivery. Reconcile uncertain external effects before
   retrying work.
+- Each volatile `Jobs` store owns its `:max_queued` FIFO on its node (use
+  `Jobs.Durable` with Oban across replicas). When an actor stops cleanly,
+  queued actor jobs report `:cancelled` with `effect: :not_started`, whereas
+  interrupted in-flight jobs report `effect: :unknown`. Set a fixed
+  `:store_label` on anonymous stores if dashboards read the candidate
+  `exagent.job.queue_depth.depth` gauge.
 
 ## Verify
 

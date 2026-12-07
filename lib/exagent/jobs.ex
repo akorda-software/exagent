@@ -57,7 +57,8 @@ defmodule ExAgent.Jobs do
   `ExAgent.run_child/4`) are closed once the starting run ends, so background
   tools must not depend on them.
 
-  Background submission tools return `"running"` on acknowledgement and
+  Background submission tools return `"running"` on immediate dispatch,
+  `"queued"` on admission to the optional FIFO, and
   `"not_started"` on a confirmed refusal or observed absence before sending.
   If the tool is still running when the store call times out (normally after
   five seconds) or exits after submission, it returns `"unknown"` with the job
@@ -75,6 +76,16 @@ defmodule ExAgent.Jobs do
     * `:max_running` — concurrent jobs (default `8`). The same number limits
       notification slots separately. A job with `:notify` occupies a notification
       slot until its callback exits or Jobs finishes the job without invoking it.
+    * `:max_queued` — additional jobs allowed to wait for an execution slot
+      (default `0`). Dispatch follows admission order. At capacity, submission
+      returns `{:error, :busy}`. Each waiting job retains its function and
+      captures, and reserves its notification slot at admission if requested.
+      An unavailable notification slot also causes an immediate `:busy`.
+      The queue belongs to this store on this node. Use `ExAgent.Jobs.Durable`
+      with Oban for persisted work processed across replicas.
+    * `:store_label` — optional nonempty UTF-8 label for the queue-depth gauge.
+      It defaults to the registered name or, for an anonymous store, its PID as
+      text. Give an anonymous store a fixed label to keep its series across restarts.
     * `:max_finished` — finished jobs kept for status queries (default `256`,
       oldest dropped first).
     * `:max_result_bytes` — result text kept per job (default `65_536`, minimum
@@ -88,6 +99,7 @@ defmodule ExAgent.Jobs do
       2,048 bytes of UTF-8 text. Invalid byte sequences become `?`.
     * `:timeout` — default job timeout in milliseconds (default `900_000`).
       Store and per-job timeouts accept `1..4_294_967_295` milliseconds.
+      A single deadline covers queueing, execution and result encoding.
 
   Telemetry: `[:exagent, :job, :start]` (`%{system_time}`) and
   `[:exagent, :job, :stop]` (`%{duration}`), with metadata `%{job_id, name}` and,
@@ -95,6 +107,9 @@ defmodule ExAgent.Jobs do
   is the VM's system time at admission.
   Duration is monotonic elapsed time in native units until the store processes
   completion, including task startup and synchronous start handlers.
+  For queued jobs the duration includes the queue wait. The optional
+  `:enqueue`, `:dequeue` and `:queue_depth` events under `[:exagent, :job]`
+  measure queue wait and depth. See `ExAgent.Telemetry.metrics/0`.
   """
 
   use GenServer
@@ -117,13 +132,17 @@ defmodule ExAgent.Jobs do
 
     **Stability — Stable.**
 
-    Volatile Jobs include `started_at` and, on completion, `finished_at`.
+    Volatile Jobs include `started_at` (admission time, including for
+    `:queued` jobs) and, on completion, `finished_at`.
     Durable Jobs include the persisted `notification` state (`"pending"`,
     `"sending"`, `"admitted"`, `"unconfirmed"`, `"disabled"` or `"abandoned"`).
     A durable job can expose a typed quota refusal or deadline in
     `:diagnostic` and bounded text for display in `:error`. A ready job with
     a certified quota wait has a UTC `:retry_at` timestamp. A pending job
     with an open timer reports its next wake or its earlier expiry in `:retry_at`.
+    A volatile job interrupted by its actor's orderly stop has status
+    `:cancelled` and diagnostic `%{type: "actor_stopped", effect: :unknown}`.
+    An actor job retired while still in the FIFO reports `effect: :not_started`.
     Terminal reports include qualified `:usage` when available.
     `:usage_status` is `:unknown` with no measured counts, `:partial` with
     known subtotals or `:complete` with full input and output coverage. A numeric
@@ -149,7 +168,7 @@ defmodule ExAgent.Jobs do
       backend: :volatile
     ]
 
-    @type volatile_status :: :running | :succeeded | :failed | :timeout | :cancelled
+    @type volatile_status :: :queued | :running | :succeeded | :failed | :timeout | :cancelled
     @type durable_status ::
             :queued
             | :starting
@@ -214,13 +233,32 @@ defmodule ExAgent.Jobs do
     @moduledoc false
     # Crash reports print callback arguments, including this state, in the stacktrace.
     @derive {Inspect, only: []}
-    defstruct [:sup, :opts, jobs: %{}, running: %{}, notices: %{}, finished: nil, waiters: %{}]
+    defstruct [
+      :sup,
+      :opts,
+      jobs: %{},
+      running: %{},
+      queue: :queue.new(),
+      queued: %{},
+      reserved_notices: 0,
+      notices: %{},
+      exec_watchers: %{},
+      finished: nil,
+      waiters: %{}
+    ]
   end
 
   @type server :: GenServer.server()
   @type notify :: (Job.t() -> term()) | nil
 
-  @defaults [max_running: 8, max_finished: 256, max_result_bytes: 65_536, timeout: 900_000]
+  @defaults [
+    max_running: 8,
+    max_queued: 0,
+    max_finished: 256,
+    max_result_bytes: 65_536,
+    timeout: 900_000
+  ]
+  @start_options [:name, :namespace, :store_label | @defaults]
   @max_timeout_ms 4_294_967_295
   @wait_call_slack 5_000
   @max_wait_ms @max_timeout_ms - @wait_call_slack
@@ -243,6 +281,7 @@ defmodule ExAgent.Jobs do
   # Process API
   # ---------------------------------------------------------------------------
 
+  @doc validated_options: {@start_options, []}
   @doc """
   Start a job store with the options listed in the module documentation.
   The optional `:name` registers the store. Unknown or duplicate keys raise
@@ -252,7 +291,7 @@ defmodule ExAgent.Jobs do
     unless Keyword.keyword?(opts), do: raise(ArgumentError, "Jobs options must be a keyword list")
 
     {name, opts} =
-      case Keyword.validate(opts, [:name, :namespace | @defaults]) do
+      case Keyword.validate(opts, @start_options) do
         {:ok, validated} ->
           Keyword.pop(validated, :name)
 
@@ -260,7 +299,10 @@ defmodule ExAgent.Jobs do
           raise ArgumentError, "unknown or duplicate Jobs options: #{inspect(keys)}"
       end
 
-    for key <- Keyword.keys(@defaults) do
+    unless is_integer(opts[:max_queued]) and opts[:max_queued] >= 0,
+      do: raise(ArgumentError, "max_queued must be a non-negative integer")
+
+    for key <- Keyword.keys(@defaults) -- [:max_queued] do
       value = Keyword.fetch!(opts, key)
 
       unless is_integer(value) and value > 0,
@@ -268,6 +310,11 @@ defmodule ExAgent.Jobs do
     end
 
     checked_timeout!(opts[:timeout])
+
+    if Keyword.has_key?(opts, :store_label) and
+         not (is_binary(opts[:store_label]) and opts[:store_label] != "" and
+                String.valid?(opts[:store_label])),
+       do: raise(ArgumentError, "invalid Jobs option :store_label")
 
     unless is_nil(opts[:namespace]) or
              (is_binary(opts[:namespace]) and opts[:namespace] != "" and
@@ -277,7 +324,7 @@ defmodule ExAgent.Jobs do
     unless opts[:max_result_bytes] >= 256,
       do: raise(ArgumentError, "max_result_bytes must be at least 256")
 
-    GenServer.start_link(__MODULE__, opts, if(name, do: [name: name], else: []))
+    GenServer.start_link(__MODULE__, {name, opts}, if(name, do: [name: name], else: []))
   end
 
   @doc """
@@ -285,7 +332,8 @@ defmodule ExAgent.Jobs do
   `:notify`, a one-argument function called with the finished `Job`. Use
   `notify: nil` (the default) for query-only delivery. The store ignores the
   callback's return value and skips it after a successful cancellation. Returns
-  `{:error, :busy}` when no job slot is free or when this job needs a notification
+  `{:ok, job}` with status `:queued` when a wait slot is used. Returns
+  `{:error, :busy}` when all execution and wait slots are occupied or this job needs a notification
   slot and all of those slots are occupied.
 
   A caller may supply an opaque `:id` of 1 to 128 visible ASCII bytes to
@@ -303,7 +351,9 @@ defmodule ExAgent.Jobs do
   exits without a reply. The job may still run. Use that ID with `status/2`
   or `wait/3` when the store is reachable before submitting the work again.
 
-  The timeout starts when the store reserves the slot and includes result
+  The timeout starts at admission. A job expiring in the queue finishes
+  with status `:timeout` and error `"Timed out before execution."`.
+  The timeout includes result
   encoding. The worker checks the deadline again after preparing its result
   and reports `:timeout` if the deadline has passed or been reached. A
   separate process can also stop the worker before it sends its result.
@@ -340,6 +390,48 @@ defmodule ExAgent.Jobs do
     submit(jobs, {command, detach(id), name, fun, notify, timeout})
   end
 
+  @doc false
+  def validate_watched!(name, fun, opts \\ []) when is_binary(name) and is_function(fun, 0) do
+    validate_opts!(opts, "Jobs.start", [:id, :timeout])
+    timeout = checked_timeout!(Keyword.get(opts, :timeout))
+
+    {command, id} =
+      case Keyword.fetch(opts, :id) do
+        {:ok, id} -> {:start_with_id, id}
+        :error -> {:start, new_id()}
+      end
+
+    ExAgent.Options.check!(
+      is_binary(id) and byte_size(id) in 1..128 and Regex.match?(~r/\A[\x21-\x7e]+\z/, id),
+      "Jobs.start",
+      :id,
+      "1..128 visible ASCII bytes"
+    )
+
+    validate_name!(name)
+    {command, detach(id), timeout}
+  end
+
+  @doc false
+  def start_watched(jobs, name, fun, watcher, token, opts, call_timeout, bind)
+      when is_binary(name) and is_function(fun, 0) and is_pid(watcher) and is_reference(token) do
+    {command, id, timeout} = validate_watched!(name, fun, opts)
+    call_timeout = CallTimeout.validate!(call_timeout)
+
+    ServerCall.call(
+      jobs,
+      {:start_watched, command, id, name, fun, timeout, watcher, token, bind},
+      call_timeout,
+      {:delivery_unconfirmed, id}
+    )
+  end
+
+  @doc false
+  def retire_execution({pid, marker}) do
+    :atomics.compare_exchange(marker, 1, 0, 2)
+    Process.exit(pid, :kill)
+  end
+
   @doc """
   Current state of a job. Returns `{:error, :unavailable}` if the store does
   not reply within five seconds: a read has no effect to confirm.
@@ -351,7 +443,8 @@ defmodule ExAgent.Jobs do
   def erase_job(jobs, id), do: ServerCall.call(jobs, {:erase_job, id}, 5_000, :result_unconfirmed)
 
   @doc """
-  Wait for a job to finish and return its state. Supply a positive
+  Wait through queueing and execution for a job to finish. If the wait
+  expires first, return the current snapshot. Supply a positive
   `timeout` in milliseconds. Use `status/2` for a single read.
   For a local store, time spent waiting in its mailbox counts toward that timeout.
   The maximum is `4_294_962_295` ms, leaving five seconds for call overhead.
@@ -391,7 +484,9 @@ defmodule ExAgent.Jobs do
   end
 
   @doc """
-  Stop a running job. A finished job is returned unchanged.
+  Stop a running job or remove a queued job before its function is called.
+  Both return a `:cancelled` snapshot on successful cancellation. A finished
+  job is returned unchanged.
 
   The relative `:timeout` (5,000 ms by default) includes store lookup.
   Absence or expiry before dispatch returns `{:error, :unavailable}`. A
@@ -406,14 +501,14 @@ defmodule ExAgent.Jobs do
   end
 
   @doc """
-  Running and retained finished jobs, newest first, as `{:ok, jobs}`.
+  Queued, running and retained finished jobs, newest first, as `{:ok, jobs}`.
   Returns `{:error, :unavailable}` if the store does not reply within five seconds.
   """
   @spec list(server()) :: {:ok, [Job.t()]} | {:error, :unavailable}
   def list(jobs), do: list(jobs, [])
 
   @doc """
-  List running and retained finished jobs, newest by `started_at` first.
+  List queued, running and retained finished jobs, newest by `started_at` first.
   Filter by one `:status` and use a non-negative `:limit` to cap the number
   of matching jobs. Both options are optional. Jobs with identical start
   times have no guaranteed relative order.
@@ -427,7 +522,8 @@ defmodule ExAgent.Jobs do
     validate_opts!(opts, "Jobs.list", [:status, :limit])
 
     Enum.each(opts, fn
-      {:status, status} when status in [:running, :succeeded, :failed, :timeout, :cancelled] ->
+      {:status, status}
+      when status in [:queued, :running, :succeeded, :failed, :timeout, :cancelled] ->
         :ok
 
       {:limit, limit} when is_integer(limit) and limit >= 0 ->
@@ -672,7 +768,7 @@ defmodule ExAgent.Jobs do
   @doc """
   Submit a finished volatile job as a new turn in a Server conversation. On admission,
   returns `:ok`. Subscribers can match the turn's `request_id` to `job.id` on
-  the conversation topic. A supplied job with status `:running` returns
+  the conversation topic. A volatile job with status `:running` or `:queued` returns
   `{:error, :job_running}` before contacting the Server. Use a fresh terminal
   snapshot from `status/2`, `wait/3` or the completion callback. Its stable
   notification key expires one day after completion. Use `notification_key/1`
@@ -693,7 +789,8 @@ defmodule ExAgent.Jobs do
   def notify_server(_server, %Job{backend: :durable}),
     do: {:error, {:unsupported, :durable_notification}}
 
-  def notify_server(_server, %Job{status: :running}), do: {:error, :job_running}
+  def notify_server(_server, %Job{status: s}) when s in [:queued, :running],
+    do: {:error, :job_running}
 
   def notify_server(server, %Job{backend: :volatile} = job),
     do: deliver_notice(server, job_notice(job), notification_key(job))
@@ -736,6 +833,9 @@ defmodule ExAgent.Jobs do
   @spec notification(Job.t()) :: String.t()
   def notification(%Job{status: :running} = job),
     do: "Background job #{job.id} (#{job.name}) is running."
+
+  def notification(%Job{backend: :volatile, status: :queued} = job),
+    do: "Background job #{job.id} (#{job.name}) is queued."
 
   def notification(%Job{} = job), do: JobNotice.text(job_notice(job))
 
@@ -791,6 +891,16 @@ defmodule ExAgent.Jobs do
       end
 
     case submit(jobs, {:start, new_id(), name, fun, notify, timeout}) do
+      {:ok, %Job{status: :queued} = job} ->
+        observe_start(ctx, job)
+
+        %{
+          "job_id" => job.id,
+          "status" => "queued",
+          "message" =>
+            "Queued for background execution. Use job_status or wait_job with this job_id."
+        }
+
       {:ok, job} ->
         observe_start(ctx, job)
 
@@ -962,9 +1072,18 @@ defmodule ExAgent.Jobs do
   # ---------------------------------------------------------------------------
 
   @impl true
-  def init(opts) do
+  def init({name, opts}) do
     {:ok, sup} = Task.Supervisor.start_link()
     :ok = ExAgent.Runtime.Index.register(:jobs, opts[:namespace], nil)
+
+    opts =
+      Keyword.put_new_lazy(opts, :store_label, fn ->
+        case name do
+          nil -> inspect(self())
+          atom when is_atom(atom) -> Atom.to_string(atom)
+          registration -> inspect(registration)
+        end
+      end)
 
     {:ok,
      %State{
@@ -974,6 +1093,7 @@ defmodule ExAgent.Jobs do
        # task ref => {id, task, {:deadline, expired_flag}, notify, started_monotonic}
        running: %{},
        notices: %{},
+       exec_watchers: %{},
        finished: :queue.new(),
        waiters: %{}
      }}
@@ -983,6 +1103,8 @@ defmodule ExAgent.Jobs do
   def format_status(%{state: state} = status) do
     ExAgent.Runtime.format_status(status, %{
       running: map_size(state.running),
+      queued: map_size(state.queued),
+      max_queued: state.opts.max_queued,
       finished: :queue.len(state.finished),
       results: :redacted
     })
@@ -999,10 +1121,38 @@ defmodule ExAgent.Jobs do
         kind: :jobs,
         running: map_size(state.running),
         max_running: state.opts.max_running,
+        queued: map_size(state.queued),
+        max_queued: state.opts.max_queued,
         finished: :queue.len(state.finished),
         jobs: jobs,
         process: ExAgent.Runtime.process_stats()
       }}, state}
+  end
+
+  def handle_call(
+        {:start_watched, :start_with_id, id, _, _, _, watcher, token, _bind},
+        _from,
+        state
+      )
+      when is_map_key(state.jobs, id) do
+    send(watcher, {:exagent_job_rejected, token, :job_id_in_use})
+    {:reply, {:error, :job_id_in_use}, state}
+  end
+
+  def handle_call(
+        {:start_watched, _command, id, name, fun, timeout, watcher, token, bind},
+        _from,
+        state
+      ) do
+    case admit_job(state, id, name, fun, nil, timeout, bind) do
+      {:reply, {:ok, job}, state} ->
+        monitor = Process.monitor(watcher, tag: {:job_exec_watcher_down, id})
+        {:reply, {:ok, job}, put_in(state.exec_watchers[id], {watcher, monitor, token})}
+
+      {:reply, {:error, reason}, _} = refusal ->
+        send(watcher, {:exagent_job_rejected, token, reason})
+        refusal
+    end
   end
 
   def handle_call({:start_with_id, id, _, _, _, _}, _from, state) when is_map_key(state.jobs, id),
@@ -1011,42 +1161,14 @@ defmodule ExAgent.Jobs do
   def handle_call({:start_with_id, id, name, fun, notify, timeout}, from, state),
     do: handle_call({:start, id, name, fun, notify, timeout}, from, state)
 
-  def handle_call({:start, id, name, fun, notify, timeout}, _from, state) do
-    if map_size(state.running) >= state.opts.max_running or Map.has_key?(state.jobs, id) or
-         (notify != nil and notices_full?(state)) do
-      {:reply, {:error, :busy}, state}
-    else
-      started = System.monotonic_time()
-      system_time = System.system_time()
-
-      {task, deadline} =
-        start_task(state.sup, fun, state.opts.max_result_bytes, timeout || state.opts.timeout)
-
-      name = detach(name)
-
-      job = %Job{
-        id: id,
-        name: name,
-        status: :running,
-        started_at: DateTime.from_unix!(system_time, :native)
-      }
-
-      ExAgent.Telemetry.execute([:job, :start], %{system_time: system_time}, %{
-        job_id: id,
-        name: name
-      })
-
-      running = Map.put(state.running, task.ref, {id, task, deadline, notify, started})
-
-      {:reply, {:ok, job}, %{state | jobs: Map.put(state.jobs, id, job), running: running}}
-    end
-  end
+  def handle_call({:start, id, name, fun, notify, timeout}, _from, state),
+    do: admit_job(state, id, name, fun, notify, timeout, nil)
 
   def handle_call({:status, id}, _from, state), do: {:reply, fetch(state, id), state}
 
   def handle_call({:erase_job, id}, _from, state) do
     cond do
-      match?(%Job{status: :running}, state.jobs[id]) ->
+      match?(%Job{status: s} when s in [:queued, :running], state.jobs[id]) ->
         {:reply, {:retained, :active_job}, state}
 
       Enum.any?(state.notices, fn {_, job_id} -> job_id == id end) ->
@@ -1072,7 +1194,7 @@ defmodule ExAgent.Jobs do
       end
 
     case fetch(state, id) do
-      {:ok, %Job{status: :running}} when timeout > 0 ->
+      {:ok, %Job{status: s}} when s in [:queued, :running] and timeout > 0 ->
         monitor = Process.monitor(pid, tag: {:job_waiter_down, id})
         timer = Process.send_after(self(), {:wait_expired, id, from}, timeout)
         {:noreply, update_in(state.waiters[id], &[{from, timer, monitor, deadline} | &1 || []])}
@@ -1082,11 +1204,16 @@ defmodule ExAgent.Jobs do
     end
   end
 
+  def handle_call({:cancel, id}, _from, state) when is_map_key(state.queued, id) do
+    state = end_queued(state, id, :cancelled)
+    {:reply, fetch(state, id), state}
+  end
+
   def handle_call({:cancel, id}, _from, state) do
     case Enum.find(state.running, fn {_ref, entry} -> elem(entry, 0) == id end) do
       {ref, {_id, task, _timer, _notify, _started} = entry} ->
         state = stop(state, ref, entry, task, :cancelled, "Cancelled.", false)
-        {:reply, fetch(state, id), state}
+        {:reply, fetch(state, id), dispatch_next(state)}
 
       nil ->
         {:reply, fetch(state, id), state}
@@ -1119,18 +1246,56 @@ defmodule ExAgent.Jobs do
   @impl true
   def handle_info({ref, outcome}, state) when is_map_key(state.running, ref) do
     Process.demonitor(ref, [:flush])
-    {:noreply, complete(state, ref, Map.fetch!(state.running, ref), outcome)}
+    {:noreply, dispatch_next(complete(state, ref, Map.fetch!(state.running, ref), outcome))}
   end
 
   def handle_info({:DOWN, ref, :process, _pid, reason}, state)
       when is_map_key(state.running, ref) do
     entry = Map.fetch!(state.running, ref)
-    {:noreply, finish_exit(state, ref, entry, reason)}
+    {:noreply, dispatch_next(finish_exit(state, ref, entry, reason))}
   end
 
   def handle_info({:job_notice_down, ref, :process, _pid, _reason}, %{notices: notices} = state)
       when is_map_key(notices, ref),
       do: {:noreply, %{state | notices: Map.delete(notices, ref)}}
+
+  def handle_info(
+        {{:job_exec_watcher_down, id}, monitor, :process, _pid, reason},
+        state
+      ) do
+    case Map.fetch(state.exec_watchers, id) do
+      {:ok, {_watcher, ^monitor, _token}} ->
+        state = %{state | exec_watchers: Map.delete(state.exec_watchers, id)}
+
+        if Map.has_key?(state.queued, id) do
+          # A retired watcher may already be gone when a delayed submission arrives.
+          outcome = if reason == :normal, do: :actor_stopped, else: :watcher_down
+          {:noreply, end_queued(state, id, outcome)}
+        else
+          {:noreply, state}
+        end
+
+      _ ->
+        {:noreply, state}
+    end
+  end
+
+  def handle_info({:retire_queued_job, id, token}, state) when is_map_key(state.queued, id) do
+    case state.exec_watchers[id] do
+      {_, _, ^token} -> {:noreply, end_queued(state, id, :actor_stopped)}
+      _ -> {:noreply, state}
+    end
+  end
+
+  # A dispatch or terminal transition can precede the ownership notification.
+  def handle_info({:retire_queued_job, _id, _token}, state), do: {:noreply, state}
+
+  def handle_info({:timeout, timer, {:queued_job, id}}, state) do
+    case state.queued[id] do
+      %{timer: ^timer} -> {:noreply, end_queued(state, id, :timeout)}
+      _ -> {:noreply, state}
+    end
+  end
 
   def handle_info({:wait_expired, id, from}, state) do
     case Map.get(state.waiters, id, []) |> List.keytake(from, 0) do
@@ -1156,21 +1321,157 @@ defmodule ExAgent.Jobs do
 
   def handle_info(_message, state), do: {:noreply, state}
 
-  defp notices_full?(state) do
-    notifying = map_size(state.notices)
+  defp admit_job(state, id, name, fun, notify, timeout, bind) do
+    full = map_size(state.running) >= state.opts.max_running
+    notices_full = state.reserved_notices + map_size(state.notices) >= state.opts.max_running
 
-    reserved =
-      Enum.count(state.running, fn {_ref, {_id, _task, _deadline, notify, _started}} ->
-        notify != nil
-      end)
-
-    notifying + reserved >= state.opts.max_running
+    if Map.has_key?(state.jobs, id) or (notify != nil and notices_full) or
+         (full and map_size(state.queued) >= state.opts.max_queued) do
+      {:reply, {:error, :busy}, state}
+    else
+      status = if full, do: :queued, else: :running
+      record_job(state, id, name, fun, notify, timeout, bind, status)
+    end
   end
 
-  defp start_task(sup, fun, max, timeout) do
+  defp record_job(state, id, name, fun, notify, timeout, bind, status) do
+    started = System.monotonic_time()
+    system_time = System.system_time()
+    deadline = System.monotonic_time(:millisecond) + (timeout || state.opts.timeout)
+
+    job = %Job{
+      id: id,
+      name: detach(name),
+      status: status,
+      started_at: DateTime.from_unix!(system_time, :native)
+    }
+
+    state = put_in(state.jobs[id], job)
+    state = if notify, do: %{state | reserved_notices: state.reserved_notices + 1}, else: state
+    work = %{fun: fun, notify: notify, bind: bind, deadline: deadline, started: started}
+
+    state =
+      case status do
+        :running ->
+          launch(state, id, work)
+
+        :queued ->
+          timer = :erlang.start_timer(deadline, self(), {:queued_job, id}, abs: true)
+
+          %{
+            state
+            | queued: Map.put(state.queued, id, Map.put(work, :timer, timer)),
+              queue: :queue.in(id, state.queue)
+          }
+      end
+
+    ExAgent.Telemetry.execute([:job, :start], %{system_time: system_time}, %{
+      job_id: id,
+      name: job.name
+    })
+
+    if status == :queued do
+      depth = map_size(state.queued)
+
+      ExAgent.Telemetry.execute([:job, :enqueue], %{count: 1, depth: depth}, %{
+        job_id: id,
+        name: job.name
+      })
+
+      queue_depth(depth, state)
+    end
+
+    {:reply, {:ok, job}, state}
+  end
+
+  defp launch(state, id, work) do
+    {task, mark} = start_task(state.sup, work, state.opts.max_result_bytes)
+
+    put_in(state.running[task.ref], {id, task, mark, work.notify, work.started})
+  end
+
+  defp dispatch_next(state) when map_size(state.queued) == 0, do: state
+
+  defp dispatch_next(state) do
+    {{:value, id}, queue} = :queue.out(state.queue)
+    work = Map.fetch!(state.queued, id)
+    state = %{state | queue: queue}
+
+    if System.monotonic_time(:millisecond) >= work.deadline do
+      state |> finish_queued(id, work, :timeout) |> dispatch_next()
+    else
+      state = dequeue(state, id, work, :running)
+      launch(put_in(state.jobs[id].status, :running), id, work)
+    end
+  end
+
+  defp end_queued(state, id, reason) do
+    work = Map.fetch!(state.queued, id)
+    reason = if System.monotonic_time(:millisecond) >= work.deadline, do: :timeout, else: reason
+    finish_queued(%{state | queue: :queue.delete(id, state.queue)}, id, work, reason)
+  end
+
+  defp finish_queued(state, id, work, reason) do
+    state = dequeue(state, id, work, reason)
+
+    {status, message, diagnostic} =
+      case reason do
+        :cancelled ->
+          {:cancelled, "Cancelled.", nil}
+
+        :timeout ->
+          {:timeout, "Timed out before execution.", nil}
+
+        :actor_stopped ->
+          {:cancelled, "Owning actor stopped before execution.",
+           %{type: "actor_stopped", effect: :not_started}}
+
+        :watcher_down ->
+          {:cancelled, "Execution watcher exited before execution.", nil}
+      end
+
+    state = put_in(state.jobs[id].diagnostic, diagnostic)
+
+    finish_job(
+      state,
+      id,
+      work.notify,
+      work.started,
+      status,
+      nil,
+      message,
+      status == :timeout,
+      nil
+    )
+  end
+
+  defp dequeue(state, id, work, reason) do
+    Process.cancel_timer(work.timer)
+    queued = Map.delete(state.queued, id)
+    depth = map_size(queued)
+
+    ExAgent.Telemetry.execute(
+      [:job, :dequeue],
+      %{duration: System.monotonic_time() - work.started, depth: depth},
+      %{job_id: id, name: state.jobs[id].name, reason: reason}
+    )
+
+    queue_depth(depth, state)
+    %{state | queued: queued}
+  end
+
+  defp queue_depth(depth, state),
+    do:
+      ExAgent.Telemetry.execute([:job, :queue_depth], %{depth: depth}, %{
+        store: self(),
+        store_label: state.opts.store_label
+      })
+
+  defp start_task(sup, %{fun: fun, deadline: deadline, bind: bind} = work, max) do
     owner = self()
-    deadline = System.monotonic_time(:millisecond) + timeout
     expired = :atomics.new(1, [])
+    # Only FIFO admissions have a timer. Preserve direct admissions' original diagnostic.
+    refused = if Map.has_key?(work, :timer), do: :actor_stopped_before_start, else: :actor_stopped
 
     task =
       Task.Supervisor.async_nolink(sup, fn ->
@@ -1180,11 +1481,16 @@ defmodule ExAgent.Jobs do
 
         receive do: (^ready -> :ok)
 
-        if System.monotonic_time(:millisecond) < deadline do
-          result = outcome(fun, max)
-          if System.monotonic_time(:millisecond) < deadline, do: result, else: :timeout
-        else
-          :timeout
+        cond do
+          bind != nil and bind.({worker, expired}) == :actor_stopped ->
+            refused
+
+          System.monotonic_time(:millisecond) >= deadline ->
+            :timeout
+
+          true ->
+            result = outcome(fun, max)
+            if System.monotonic_time(:millisecond) < deadline, do: result, else: :timeout
         end
       end)
 
@@ -1201,7 +1507,7 @@ defmodule ExAgent.Jobs do
       {:DOWN, ^worker_ref, :process, ^worker, _} -> :ok
     after
       max(deadline - System.monotonic_time(:millisecond), 0) ->
-        :atomics.put(expired, 1, 1)
+        :atomics.compare_exchange(expired, 1, 0, 1)
         Process.exit(worker, :kill)
     end
   end
@@ -1216,20 +1522,47 @@ defmodule ExAgent.Jobs do
         finish_exit(state, ref, entry, reason)
 
       nil ->
-        if expired?(entry),
-          do: complete(state, ref, entry, :timeout),
-          else: finish(state, ref, entry, status, nil, message, notify?)
+        case interruption(entry) do
+          nil -> finish(state, ref, entry, status, nil, message, notify?)
+          reason -> complete(state, ref, entry, reason)
+        end
     end
   end
 
   defp finish_exit(state, ref, entry, reason) do
-    if reason == :killed and expired?(entry),
-      do: complete(state, ref, entry, :timeout),
+    if stopped = reason == :killed && interruption(entry),
+      do: complete(state, ref, entry, stopped),
       else: finish(state, ref, entry, :failed, nil, exit_message(reason), true)
   end
 
-  defp expired?({_id, _task, {:deadline, mark}, _notify, _started}),
-    do: :atomics.get(mark, 1) == 1
+  defp interruption({_id, _task, {:deadline, mark}, _notify, _started}) do
+    case :atomics.get(mark, 1) do
+      0 -> nil
+      1 -> :timeout
+      2 -> :actor_stopped
+    end
+  end
+
+  defp complete(state, ref, entry, :actor_stopped) do
+    id = elem(entry, 0)
+    state = put_in(state.jobs[id].diagnostic, %{type: "actor_stopped", effect: :unknown})
+
+    finish(
+      state,
+      ref,
+      entry,
+      :cancelled,
+      nil,
+      "Owning actor stopped. Effects are unknown.",
+      false
+    )
+  end
+
+  defp complete(state, ref, entry, :actor_stopped_before_start) do
+    id = elem(entry, 0)
+    state = put_in(state.jobs[id].diagnostic, %{type: "actor_stopped", effect: :not_started})
+    finish(state, ref, entry, :cancelled, nil, "Owning actor stopped before execution.", false)
+  end
 
   defp complete(state, ref, entry, :timeout),
     do: finish(state, ref, entry, :timeout, nil, "Timed out.", true)
@@ -1283,6 +1616,11 @@ defmodule ExAgent.Jobs do
          notify?,
          usage \\ nil
        ) do
+    state = %{state | running: Map.delete(state.running, ref)}
+    finish_job(state, id, notify, started, status, text, error, notify?, usage)
+  end
+
+  defp finish_job(state, id, notify, started, status, text, error, notify?, usage) do
     job = %{
       Map.fetch!(state.jobs, id)
       | status: status,
@@ -1310,9 +1648,10 @@ defmodule ExAgent.Jobs do
         do: start_notice(state, notify, job),
         else: state
 
-    running = Map.delete(state.running, ref)
-    # The jobs map contains every running job and exactly the retained FIFO entries.
-    capacity = map_size(running) + state.opts.max_finished
+    {exec_watcher, exec_watchers} = Map.pop(state.exec_watchers, id)
+    notify_exec_watcher(exec_watcher, job)
+
+    capacity = map_size(state.running) + map_size(state.queued) + state.opts.max_finished
 
     {jobs, finished} =
       retain(Map.put(state.jobs, id, job), :queue.in(id, state.finished), capacity)
@@ -1321,9 +1660,18 @@ defmodule ExAgent.Jobs do
       state
       | jobs: jobs,
         finished: finished,
-        running: running,
+        reserved_notices:
+          if(notify, do: state.reserved_notices - 1, else: state.reserved_notices),
+        exec_watchers: exec_watchers,
         waiters: all_waiters
     }
+  end
+
+  defp notify_exec_watcher(nil, _job), do: :ok
+
+  defp notify_exec_watcher({watcher, monitor, token}, job) do
+    Process.demonitor(monitor, [:flush])
+    send(watcher, {:exagent_job_terminal, token, job})
   end
 
   defp start_notice(state, notify, job) do

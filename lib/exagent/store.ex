@@ -9,6 +9,9 @@ defmodule ExAgent.Store do
   keeps snapshots in ETS for development and tests. `ExAgent.Store.Postgres`
   uses the application's Repo and requires Store SQL migration 4 for
   continuation writes and run pages, and migration 5 for keyed admission.
+  The optional actor checkpoint callbacks back
+  `ExAgent.Coordination.Actors.CheckpointStore.store/2`. PostgreSQL actor
+  checkpoints require unified schema version 2.
 
   Atomic continuation operations are optional and data-only. They require a
   trusted `scoped/2` descriptor and explicit durability admission. Legacy
@@ -137,6 +140,8 @@ defmodule ExAgent.Store do
               :ok | {:error, term()}
 
   @optional_callbacks [
+    load_actor_checkpoint: 2,
+    cas_actor_checkpoint: 5,
     list_agent_headers: 4,
     save_session_snapshot: 2,
     load_session_snapshot: 2,
@@ -152,6 +157,27 @@ defmodule ExAgent.Store do
     format_level: 1,
     finalize_format: 2
   ]
+
+  @doc "Read actor checkpoint bytes, revision and writer token for the supplied opaque key."
+  @doc stability: :candidate
+  @callback load_actor_checkpoint(term(), binary()) ::
+              {:ok, pos_integer(), binary(), binary()} | :not_found | {:error, term()}
+
+  @doc """
+  Create an absent actor checkpoint or atomically compare both revision and token.
+  Success increments the revision and installs the supplied writer. A `:claim`
+  preserves the previous bytes. Return `:ok` only after commit, or
+  `{:error, :conflict}` if the expected row no longer matches.
+  """
+  @doc stability: :candidate
+  @callback cas_actor_checkpoint(
+              term(),
+              binary(),
+              :absent | {pos_integer(), binary()},
+              binary(),
+              binary() | :claim
+            ) ::
+              :ok | {:error, term()}
 
   @typedoc false
   @type record_key :: {String.t(), :agent, String.t()}

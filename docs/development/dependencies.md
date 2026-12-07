@@ -7,13 +7,14 @@ publicación anteriores están en el
 
 ## Conjunto actual
 
-Elixir `~> 1.18` (llm_db, obligatorio vía ReqLLM, exige 1.18). El lock tiene 61
+Elixir `~> 1.18` (llm_db, obligatorio vía ReqLLM, exige 1.18). El lock tiene 65
 paquetes Hex, sin dependencias Git o de path ni overrides.
 
 | Paquete | Requisito | Lock | Alcance | Motivo del mínimo publicado |
 |---|---|---|---|---|
-| req_llm | `~> 1.31.0` | 1.31.0 | runtime | Backend stock. Desde 1.31 un cargo USD informado por el proveedor (incluido cero) precede al precio de catálogo y puede detener antes un run con presupuesto; ≥ 1.29 corrige GHSA-6vww-5m28-f26v. |
-| req | `~> 0.7.4` | 0.7.5 | runtime | Opciones Finch que usa ReqLLM. |
+| req_llm | `~> 1.32.0` | 1.32.0 | runtime | Backend stock. Conserva `Retry-After` en errores de OpenAI Chat buffered y separa en Gemini los resultados de herramientas del siguiente turno de texto. |
+| ex_aws_auth | `~> 1.6`, opcional | 1.8.0 | test | Firma SigV4 en las pruebas de Bedrock. |
+| req | `~> 0.7.4` | 0.7.5 | runtime | Opciones Finch que usa ReqLLM. Webhook usa el pipeline mínimo de Req y el transporte HTTP/1 existente sobre Mint para conservar las cabeceras privadas y conciliar el inicio del envío. |
 | finch | `~> 0.24` | 0.25.0 | runtime | Cierra la conexión HTTP/1 tras un error antes de devolverla al pool. |
 | mint / hpax | `~> 1.11` / `~> 1.1` | 1.11.0 / 1.1.0 | runtime | Tratamiento del receive timeout; se adoptan junto con Finch. El lock de una biblioteca no protege a sus consumidores. |
 | jason | `~> 1.4` | 1.4.5 | runtime | — |
@@ -34,11 +35,15 @@ paquetes Hex, sin dependencias Git o de path ni overrides.
 | ecto_sql / postgrex | `~> 3.12` opcional / `~> 0.23.0` | 3.15.0 / 0.23.0 | host / test | Oban depende de Ecto SQL. El host aporta el Repo y su driver. |
 | stream_data | `~> 1.4` | 1.4.0 | test | Generación y reducción de secuencias de comandos para las propiedades de C7. |
 | ex_doc | `~> 0.40.4` | 0.40.5 | dev | Tooling de documentación. |
+| crontab | `~> 1.2`, opcional | 1.2.1 | host | Parser de expresiones de `Coordination.Actors.Calendar` (cinco campos, segundos y apodos). Sin él, `Calendar.new/1` lanza `ArgumentError`. |
+| tz | `~> 0.28.4` | 0.28.4 | test | Base IANA para las pruebas del calendario. El host elige su propia base de zonas. |
 
-Transitivas relevantes: llm_db 2026.11.6 (catálogo empaquetado, exigido por
-ReqLLM 1.31), zoi 0.19.0, nimble_options 1.2.0, splode 0.3.3, toml 0.7.0,
-websockex 0.5.1, gproc 1.2.0 (vía grpcbox 0.18.0, sólo con el exporter de test),
-tls_certificate_check 1.37.0 y complex 1.0.1 (vía Nx).
+ReqLLM 1.32.0 exige `llm_db ~> 2026.11.4` y `zoi ~> 0.19.0`. Hex resuelve
+2026.11.6 y 0.19.0. El catálogo 2026.12.0 y Zoi 0.20.0 quedan pendientes de
+que upstream amplíe esos rangos. grpcbox 0.18.0 exige `gproc ~> 1.2.0` y
+excluye 1.3.0 en el grafo del exporter de test. Nx admite complex 1.1.0.
+El lock también incluye nimble_options 1.2.0, splode 0.3.3, toml 0.7.0,
+websockex 0.5.1 y tls_certificate_check 1.37.0.
 
 Con las dependencias de test ya compiladas, ejecuta desde la raíz
 `elixir test/support/without_ecto.exs`. En una VM nueva, la sonda compila
@@ -58,6 +63,11 @@ en consumidores del TAR.
 [EXLA 0.9.2](https://hex.pm/api/packages/exla/releases/0.9.2) ·
 [Bumblebee 0.7.1](https://hex.pm/api/packages/bumblebee/releases/0.7.1) ·
 [Bumblebee 0.8.0](https://hex.pm/api/packages/bumblebee/releases/0.8.0)
+
+Con el mismo build, `elixir test/support/without_crontab.exs` compila el
+núcleo sin `crontab`, sin avisos de compilación, y comprueba que
+`Coordination.Actors.Calendar.new/1` y `scheduler/1` lanzan `ArgumentError`
+nombrando la dependencia optativa.
 
 Aplicaciones del repositorio con su propio grafo:
 
@@ -138,7 +148,7 @@ versión/commit).
 | **W-02** | Elixir `#14576` · Toolchain | Elixir `1.20` / OTP `29` | 18 filtros `MapSet` en `.dialyzer_ignore.exs` + 1 en `dashboard/.dialyzer_ignore.exs` | Automático: `bin/check-dialyzer` falla si un filtro queda sin uso al subir Elixir/OTP. | Vigilada |
 | **W-03** | OTP 28 · Toolchain | Elixir `1.18.4` / OTP `28` | 6 filtros exclusivos de `System.otp_release() == "28"` en `.dialyzer_ignore.exs` | Borrar el bloque `if` entero en cuanto `1.18`/OTP `28` salga de la matriz soportada. | Abierta |
 | **W-04** | Propio · Toolchain | `3.1.0` | 9 filtros de ramas defensivas (`eval/scenario.ex`, `eval/simulator.ex`, `run/model_request.ex`, etc.) en `.dialyzer_ignore.exs` | Decidir una vez por filtro: eliminar rama inalcanzable o documentar como defensa deliberada. *(Los 3 `unknown_function` de `pubsub.ex` son diseño de dep opcional, no workaround.)* | Abierta |
-| **W-05** | `req_llm` · Modelos | `1.31.0` | `Retry-After` ausente en errores HTTP buffered (`run/buffered_request.ex:217`); backoff de reserva en `Fallback` | Cuando `handle_generation_response/2` conserve cabeceras HTTP, comparar 429/503 buffered vs stream en loopback y retirar la salvedad buffered. | Abierta |
+| **W-05** | `req_llm` · Modelos | `1.32.0` | El limitador conserva la captura de `Retry-After` para operaciones cuyo decoder pierde la cabecera, entre ellas Anthropic buffered. | `req_llm_timeout_test.exs` verifica la cabecera en Chat buffered (429 y 503) y streaming. Retirar la captura cuando la conserven también los decoders específicos. | Retirada la salvedad de OpenAI Chat |
 | **W-06** | `req_llm` + OTel `0.6` · Obs | `1.31.0` / `0.6.0` | `Observability.ReqLLM.Metrics` (adaptador de aridades y dimensiones acotadas) | Cuando el detector stock acepte el API OTel publicado, verificar `req_llm_metrics_test.exs` (con/sin SDK, cardinalidad, desconocidos) y retirar emisión duplicada con migración de candidata. | Abierta |
 | **W-07** | `req_llm` · Obs | `1.31.0` | `Observability.ReqLLM.Maintenance` (pruning TTL de tabla ETS de spans abandonados; **no promover a estable**) | Cuando stock limpie spans por vivacidad del proceso, verificar `req_llm_maintenance_test.exs` matando owner con otra petición activa y retirar el child opcional. | Abierta |
 | **W-08** | `req_llm` · Modelos | `1.31.0` | Cierre ordenado del `StreamServer` en `lib/exagent/models/req_llm_stream.ex:280` | Cuando matar/detener un stream stock no emita crash reports OTP, validar cancelación en streaming y simplificar el cierre. | Abierta |

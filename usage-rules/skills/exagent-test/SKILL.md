@@ -2,9 +2,10 @@
 name: exagent-test
 description: >
   Use this skill when testing an ExAgent app offline with scripted model
-  turns, stream terminals or tool receipts, or replaying a deterministic
-  Eval regression case in ExUnit or CI. Includes candidate verdict, tool
-  sequence, budget, request-prefix checks and reflective optimization.
+  turns, stream terminals or tool receipts, replaying a deterministic Eval
+  regression case in ExUnit or CI, or testing coordination actor callbacks and
+  Bus signals. Includes candidate verdict, tool sequence, budget,
+  request-prefix checks and reflective optimization.
 ---
 
 # Test an ExAgent integration
@@ -19,6 +20,7 @@ description: >
 | Replay deterministic provider fixtures | `ExAgent.Fixture` and `mix exagent.eval` |
 | Detect changes in repeated requests | `ExAgent.Case.assert_stable_prefix/3` (candidate) |
 | Search for bounded agent text edits and compare reports | `ExAgent.Optimize.reflect/3` (candidate) |
+| Test keyed actor callbacks without processes or assert Bus signals | `ExAgent.Coordination.Testing` (candidate) and `mix exagent.gen.actor` (candidate) |
 
 ## Exact APIs
 
@@ -59,6 +61,15 @@ description: >
 - With agent `strict_tools: true`, Test applies the same function schema
   admission checks. A Test callback receives `params.strict_tools` and the
   logical schemas. Use a loopback adapter test to check provider wire shape.
+- `ExAgent.Coordination.Testing.run_handler/3` (candidate) folds
+  `callback.handle_signal/3` over a list or keyword list of `{type, payload}`
+  signals in the calling process with no runtime, returning `{final_data, directives}`
+  and stopping after the first batch containing `{:stop, reason}`.
+  Its `assert_signal/3` macro expands to
+  `ExUnit.Assertions.assert_receive/3` for `{:signal, signal}` messages from
+  `ExAgent.Coordination.Bus` (candidate) (a string literal matches `signal.type`).
+  Scaffold an actor and passing unit test with `mix exagent.gen.actor MyApp.Orders.OrderActor` (candidate)
+  (never overwrites existing files).
 
 ## Canonical complete snippet
 

@@ -35,7 +35,11 @@ defmodule ExAgent.Telemetry do
 
   @moduledoc stability: :stable
   @moduledoc error_types: [@other_error_type | @error_types],
-             candidate_variants: [:genai_attempt_metadata, :tool_program_step_metadata],
+             candidate_variants: [
+               :genai_attempt_metadata,
+               :tool_program_step_metadata,
+               :standalone_metadata
+             ],
              candidate_errors: ~w(definition_unavailable definition_incompatible
                                   continuation_adoption_required continuation_adoption_blocked
                                   format_level_required unsupported_store_format)
@@ -62,6 +66,15 @@ defmodule ExAgent.Telemetry do
   runtime or continuation Store. Absent or overlong namespaces appear as
   `nil`. Namespace strings are limited to 512 UTF-8 bytes in metadata and
   are excluded from the built-in metric tags.
+
+  Candidate model-free tools add `standalone: true` to run, tool-stop, logical
+  model request and model attempt metadata. This covers `ExAgent.Tool.execute/3`,
+  each batch or chain entry and compensation, and `ExAgent.Coordination.ToolStep`
+  leaves. Dashboards counting language model calls can exclude events with
+  this flag. Local dispatch and finish requests report no token measurements.
+  The tool receipt carries only usage contributed by the callable.
+  The built-in model request and attempt counters exclude standalone calls.
+  The candidate `exagent.tool.standalone.count` counter groups them by tool status.
 
   Every `[:exagent, :run, *]` event carries the lineage `:run_id`,
   `:root_run_id` (equal to `:run_id` for a root run), `:parent_run_id` (`nil`
@@ -198,6 +211,87 @@ defmodule ExAgent.Telemetry do
     * `[:exagent, :job, :start]` and `[:exagent, :job, :stop]` — `ExAgent.Jobs`;
       measurements: `%{system_time}` / `%{duration}`, metadata: `%{job_id, name}` (and
       `status` on stop)
+    * `[:exagent, :job, :enqueue]` counts admissions to the volatile FIFO.
+      Measurements are `%{count: 1, depth: depth}` and metadata identifies
+      `:job_id` and `:name`. `[:exagent, :job, :dequeue]` reports the elapsed
+      queue time in native units and the remaining depth as `%{duration: duration,
+      depth: depth}`. Its metadata also gives the reason (`:running`, `:cancelled`,
+      `:timeout`, `:actor_stopped` or `:watcher_down`).
+      `[:exagent, :job, :queue_depth]` measures `%{depth: depth}` after each
+      change, including the return to zero. Metadata includes the store PID
+      and `:store_label`, the dimension of this candidate gauge.
+    * `[:exagent, :actor, :signal]` (candidate) records the disposition of a
+      direct or relayed signal. Measurements are `%{count: 1}` and metadata
+      contains `:actor_id`, `:partition`, and `:outcome`. A relay from a source
+      its owner stopped or replaced reports `:source_retired`. A `{:parent, signal}`
+      relay whose parent process was replaced reports `:parent_retired`.
+    * `[:exagent, :actor, :directive_failed]` (candidate) counts rejected
+      directives with `%{count: 1}` and `:actor_id`, `:partition`, and `:kind`.
+      `:batch` means a whole batch exceeded a runtime budget. `:publish` covers
+      the `{:publish, tag, bus, signals}` directive, including a publication
+      that fails after the handler returned.
+    * `[:exagent, :actor, :process_exit]` (candidate) counts observed exits of
+      owned processes, including explicit removal and replacement. Measurements
+      are `%{count: 1}`. Metadata contains `:actor_id`, `:partition`, and
+      `:reason_class` (`:atom`, `:tuple`, or `:other`).
+    * `[:exagent, :actor, :stop]` (candidate) counts accepted stop directives.
+      Metadata includes `:actor_id`, `:partition` and `:reason_class`
+      (`:atom`, `:tuple` or `:other`). The reason stays local.
+    * `[:exagent, :actor, :terminate]` (candidate) counts cleanup callbacks,
+      with `:actor_id`, `:partition` and `:outcome` (`:ok`, `:error`, `:exit`,
+      `:throw`, `:timeout` or `:interrupted`). Both events measure `%{count: 1}`.
+    * `[:exagent, :actor, :checkpoint]` (candidate) counts completed save attempts
+      with `%{count: 1}`, `:actor_id`, `:partition`, `:trigger` (`:explicit`,
+      `:idle` or `:shutdown`) and `:outcome` (`:saved` after confirmation,
+      `:conflict` when a revision or writer token has been superseded, `:failed`, or
+      `:capacity` when `:max_state_bytes` prevented the write).
+    * `[:exagent, :actor, :job_start | :job_stop]` (candidate)
+      count job admission and delivery with `%{count: 1}` and `:actor_id`,
+      `:partition`, and `:job_id`. The stop event also includes `:outcome`;
+      `:unconfirmed` means the job's watcher was lost and its result could not
+      be confirmed.
+      Choose opaque actor IDs for use in observability systems.
+    * `[:exagent, :coordination, :router, :predicate_error]` (candidate) counts a
+      route whose `:where` guard raised, threw or exited; the route is skipped.
+      Measurements are `%{count: 1}` and metadata contains `:route_id`,
+      `:pattern`, `:signal_type`, `:kind` and `:error_type` (the exception
+      module or the kind). Pattern and signal type are host strings, so treat
+      them as high-cardinality values; no signal data is included.
+    * `[:exagent, :webhook, :deliver]` (candidate) measures one delivery in
+      native `:duration` units. Metadata contains only `:host`, `:http_status`
+      (nil before a final response) and `:outcome` (`:delivered`, `:http_status`,
+      `:not_sent` or `:unconfirmed`). An invalid endpoint has a nil host.
+    * `[:exagent, :coordination, :bus, :publish]` (candidate) closes one
+      `Coordination.Bus.publish/3` call with measurements `%{duration, signals,
+      deliveries}` (native monotonic units). Metadata contains only
+      `:outcome`, `:published` or `:rejected` (a `before_publish` rejection,
+      with zero deliveries); the rejection reason is not included.
+    * `[:exagent, :coordination, :journal, :append]` (candidate) measures
+      retained `:entries` and encoded `:bytes`, and the number of sequence
+      positions newly `:expired` on this append. Metadata contains only
+      `:outcome`, either `:recorded` or `:oversized`.
+    * `[:exagent, :coordination, :bus, :delivery]` (candidate) counts one
+      routed delivery with `%{count: 1}` and metadata `:subscription_id` (an
+      opaque reference) and `:outcome` (`:accepted`, `:busy`, `:hibernating`,
+      `:unconfirmed`, `:not_running`, `:skipped` or `:error`).
+    * `[:exagent, :actor, :topology, :reconcile]` (candidate) closes one
+      `Actors.Topology.reconcile/4` or `ensure_node/5` call that passed option
+      validation. Measurements are the native `:duration` and the counts of
+      confirmed `:started` and `:stopped` steps and of `:pending`, `:uncertain`
+      and `:conflicts` nodes in the report (zero without a report). Metadata
+      contains `:root_id`, `:partition`, `:mode` (`:reconcile` or `:ensure`)
+      and `:outcome`: `:converged`, `:partial` (a report with pending,
+      uncertain or conflicting nodes), `:conflict` (revision precondition or
+      overlapping writer) or `:error`.
+    * `[:exagent, :continuation, :recovery]` counts one
+      `ExAgent.Continuation.Recovery` operation with `%{count: 1}` and
+      metadata `:operation` and `:status`.
+    * `[:exagent, :mcp, :validation_error]` counts tool arguments rejected by
+      `ExAgent.MCP.Server` with `%{count: 1}` and metadata `:rewritten`. No
+      argument value is included.
+    * `[:exagent, :usage_limits, :wrap_up]` (candidate) reports the selection
+      of a closing request by `ExAgent.UsageLimits.WrapUp` with `%{count: 1}`
+      and metadata `:run_id` and `:reason`.
     * `[:exagent, :store, :postgres, :maintenance_failed]` (candidate) counts a
       failed cleanup for one table with `%{count: 1}` and metadata
       `%{repo, table, error}`. The error is a diagnostic map with a string
@@ -262,6 +356,11 @@ defmodule ExAgent.Telemetry do
     Error counters tag known diagnostic types. Custom types share `"other"`.
     Candidate output check metrics count accepted runs with checks and sum
     failed and error verdicts, tagged by output mode.
+    Candidate coordination series cover the actor, topology, Bus, Journal,
+    Router and webhook events by outcome, kind, trigger, reason class or mode.
+    Actor, root, partition and subscription identities stay in the event
+    metadata. An actor outcome or directive kind outside the documented atoms
+    is tagged `:other`.
     """
     @spec metrics() :: [Metrics.t()]
     def metrics do
@@ -305,18 +404,46 @@ defmodule ExAgent.Telemetry do
         [
           Metrics.counter("exagent.model.request.start.count",
             measurement: :system_time,
+            drop: &standalone?/1,
             tags: [:stream]
           ),
           Metrics.counter("exagent.model.attempt.start.count",
             measurement: :system_time,
+            drop: &standalone?/1,
             tags: [:stream, :source]
           ),
           Metrics.counter("exagent.model.attempt.stop.count",
             measurement: :duration,
+            drop: &standalone?/1,
             tags: @attempt_tags
           ),
           Metrics.counter("exagent.model.retry.count", measurement: :attempt, tags: [:fallback]),
+          Metrics.counter("exagent.tool.standalone.count",
+            event_name: [:exagent, :tool, :stop],
+            measurement: :duration,
+            keep: &standalone?/1,
+            tags: [:status]
+          ),
           Metrics.counter("exagent.job.start.count", measurement: :system_time),
+          Metrics.counter("exagent.job.enqueue.count"),
+          Metrics.summary("exagent.job.dequeue.duration",
+            unit: {:native, :millisecond},
+            tags: [:reason]
+          ),
+          Metrics.last_value("exagent.job.queue_depth.depth", tags: [:store_label]),
+          Metrics.counter("exagent.actor.stop.count", tags: [:reason_class]),
+          Metrics.counter("exagent.actor.terminate.count", tags: [:outcome]),
+          Metrics.counter("exagent.webhook.deliver.count",
+            measurement: :duration,
+            tags: [:outcome]
+          ),
+          Metrics.summary("exagent.webhook.deliver.duration",
+            unit: {:native, :millisecond},
+            tags: [:outcome]
+          )
+        ] ++
+        coordination() ++
+        [
           Metrics.counter("exagent.judge.verdict.count", tags: [:kind, :verdict]),
           Metrics.counter("exagent.memory.command.count", tags: [:command, :status]),
           Metrics.counter("exagent.conversations.activation.count", tags: [:status]),
@@ -328,6 +455,52 @@ defmodule ExAgent.Telemetry do
           Metrics.sum("exagent.output.checks.error", tags: [:mode]),
           Metrics.sum("exagent.compaction.stop.estimated_tokens_saved", tags: [:status])
         ] ++ rate_limiter()
+    end
+
+    defp standalone?(metadata), do: metadata[:standalone] == true
+
+    # Candidate actor, topology, Bus, Journal and Router series. Actor IDs,
+    # partitions, roots, routes and subscriptions stay out of the tags.
+    defp coordination do
+      [
+        Metrics.counter("exagent.actor.signal.count", tags: [:outcome], tag_values: &bounded/1),
+        Metrics.counter("exagent.actor.directive_failed.count",
+          tags: [:kind],
+          tag_values: &bounded/1
+        ),
+        Metrics.counter("exagent.actor.process_exit.count", tags: [:reason_class]),
+        Metrics.counter("exagent.actor.checkpoint.count", tags: [:trigger, :outcome]),
+        Metrics.counter("exagent.actor.job_start.count"),
+        Metrics.counter("exagent.actor.job_stop.count", tags: [:outcome], tag_values: &bounded/1),
+        Metrics.summary("exagent.actor.topology.reconcile.duration",
+          unit: {:native, :millisecond},
+          tags: [:mode, :outcome]
+        ),
+        Metrics.sum("exagent.actor.topology.reconcile.started", tags: [:mode, :outcome]),
+        Metrics.sum("exagent.actor.topology.reconcile.stopped", tags: [:mode, :outcome]),
+        Metrics.counter("exagent.coordination.router.predicate_error.count", tags: [:kind]),
+        Metrics.summary("exagent.coordination.bus.publish.duration",
+          unit: {:native, :millisecond},
+          tags: [:outcome]
+        ),
+        Metrics.sum("exagent.coordination.bus.publish.deliveries", tags: [:outcome]),
+        Metrics.counter("exagent.coordination.bus.delivery.count", tags: [:outcome]),
+        Metrics.counter("exagent.coordination.journal.append.count",
+          measurement: :entries,
+          tags: [:outcome]
+        ),
+        Metrics.sum("exagent.coordination.journal.append.expired", tags: [:outcome])
+      ]
+    end
+
+    # Outcome and kind atoms come from a closed vocabulary. Anything else,
+    # such as a host reason, shares one series.
+    defp bounded(metadata) do
+      Map.new(metadata, fn
+        {key, value} when key in [:outcome, :kind] and is_atom(value) -> {key, value}
+        {key, _} when key in [:outcome, :kind] -> {key, :other}
+        pair -> pair
+      end)
     end
 
     # Quota keys are host-configured providers or provider/model pairs: bounded.

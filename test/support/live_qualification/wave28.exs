@@ -60,7 +60,7 @@ defmodule G3.Wave28 do
              :gt
 
     spec = if model == "openai/gpt-5.4-nano", do: "openrouter:" <> model, else: model
-    assert to_string(Application.spec(:req_llm, :vsn)) == "1.31.0"
+    assert to_string(Application.spec(:req_llm, :vsn)) == "1.32.0"
     assert {:ok, %{cost: %{input: input, output: output}} = target} = ReqLLM.model(spec)
     assert input > 0 and output > 0
 

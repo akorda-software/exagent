@@ -195,7 +195,7 @@ workarounds y simplificación · **≤ 20 %** superficie nueva.
 ### 5.3. Estrategia frente a `ReqLLM`
 
 - `ReqLLM` evoluciona rápido (~1 menor por semana durante `1.24 → 1.31`). El pin
-  `~> 1.31.0` protege frente a cambios silenciosos de wire, pero ata a los
+  `~> 1.32.0` protege frente a cambios silenciosos de wire, pero ata a los
   consumidores al ritmo de publicación de ExAgent.
 - **Compromiso operativo:** (1) ejecutar `bin/check-req-llm-main` semanalmente
   por CI; (2) publicar parche compatible en ≤ 14 días cuando una menor de

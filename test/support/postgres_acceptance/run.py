@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Opt-in qualification in a new, runner-owned native PostgreSQL cluster."""
 import argparse
+from contextlib import contextmanager
 import getpass
 import hashlib
 import json
@@ -21,6 +22,38 @@ PHASES = ("primitives", "lost-ack-network") + RESUMER_PHASES + FLOW_PHASES + ("p
 
 def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def configure_private_cluster(data):
+    with (data / "postgresql.conf").open("a") as config:
+        config.write("\nlisten_addresses = ''\nunix_socket_permissions = 0700\nstatement_timeout = '5s'\n")
+
+
+@contextmanager
+def private_pg18(pg_bin):
+    """Provide one disposable socket-only PG18 database to a checkout probe."""
+    pg_bin = Path(pg_bin).resolve(strict=True)
+    env = {k: os.environ[k] for k in ("PATH", "LANG", "LC_ALL") if k in os.environ}
+
+    def run(program, *args):
+        return subprocess.check_output([pg_bin / program, *args], env=env, text=True, timeout=60)
+
+    version = run("postgres", "--version").strip()
+    if not version.startswith("postgres (PostgreSQL) 18."):
+        raise ValueError("the coordination probe requires PostgreSQL 18")
+    with tempfile.TemporaryDirectory(prefix="exagent-coordload-", dir="/tmp") as work:
+        data, sock = Path(work) / "data", Path(work) / "socket"
+        sock.mkdir(mode=0o700)
+        env.update(PGHOST=str(sock), PGPORT="5432", PGUSER=getpass.getuser())
+        run("initdb", "-D", data, "--auth=trust", "--no-locale", "--encoding=UTF8")
+        configure_private_cluster(data)
+        try:
+            run("pg_ctl", "-D", data, "-l", Path(work) / "postgres.log", "-o", "-k " + str(sock), "-w", "start")
+            run("createdb", "qualification")
+            yield {"COORDLOAD_SOCKET": str(sock), "COORDLOAD_PG_USER": env["PGUSER"]}
+        finally:
+            if (data / "postmaster.pid").exists():
+                run("pg_ctl", "-D", data, "-m", "fast", "-w", "stop")
 
 
 def source_manifest(project):
@@ -284,8 +317,7 @@ def main():
         command("postgres-version", [pg_bin / "postgres", "--version"], pg_env)
         command("initdb", [pg_bin / "initdb", "-D", data, "--no-locale", "--encoding=UTF8", "--auth=trust"], pg_env)
         # These settings affect only this newly created private data directory.
-        with (data / "postgresql.conf").open("a") as config:
-            config.write("\nlisten_addresses = ''\nunix_socket_permissions = 0700\nstatement_timeout = '5s'\n")
+        configure_private_cluster(data)
         command("start", [pg_bin / "pg_ctl", "-D", data, "-l", work / "postgres.log", "-o", "-k " + str(socket_dir), "-w", "start"], pg_env)
         cluster_started = True
         command("createdb", [pg_bin / "createdb", "qualification"], pg_env)

@@ -425,6 +425,8 @@ defmodule ExAgent.Run.ModelRequest do
       telemetry_span_context: Run.new_id("span")
     }
 
+    metadata = ExAgent.Jobs.Durable.ToolModel.mark(metadata, state.model)
+
     ExAgent.Telemetry.execute(
       [:model, :request, :start],
       %{system_time: System.system_time()},
