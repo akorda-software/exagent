@@ -18,11 +18,11 @@ minutes — one small step at a time:
 
 ## Install ExAgent
 
-Add ExAgent 3.1 to your `mix.exs` dependencies:
+Add ExAgent 3.2 to your `mix.exs` dependencies:
 
 ```elixir
 def deps do
-  [{:exagent, "~> 3.1.0"}]
+  [{:exagent, "~> 3.2.0"}]
 end
 ```
 
@@ -399,7 +399,7 @@ API: `ExAgent.new/1`, `ExAgent.run/3`, `ExAgent.RunError`.
 
 ### Try local release candidates together
 
-Install ExAgent 3.1 from Hex and try the companion dashboard, Ash and Kino
+Install ExAgent 3.2 from Hex and try the companion dashboard, Ash and Kino
 packages locally while their separate releases are pending. From a test app,
 set `CANDIDATES` to the directory containing the three companion Hex TARs and
 extract each package into its own directory:
@@ -415,7 +415,7 @@ Add the core and whichever companion packages you want to `deps/0`:
 
 ```elixir
 [
-  {:exagent, "~> 3.1.0"},
+  {:exagent, "~> 3.2.0"},
   {:exagent_dashboard, path: "vendor/exagent_dashboard"},
   {:exagent_ash, path: "vendor/exagent_ash"},
   {:kino_exagent, path: "vendor/kino_exagent"}

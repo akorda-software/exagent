@@ -1,7 +1,7 @@
 # Build agents with Elixir
 
 <div class="exagent-intro">
-<p class="exagent-kicker">ExAgent 3.1 · Elixir / OTP</p>
+<p class="exagent-kicker">ExAgent 3.2 · Elixir / OTP</p>
 <p class="exagent-lead">Start with one function call.<br>Add OTP supervision, approvals and coordination only when you need them.</p>
 <p>Define tools as ordinary Elixir functions, validate structured output with Ecto changesets, stream live updates into Phoenix, and pause high-risk tool calls for human approval across deploys — all over one coherent agent loop powered by stock ReqLLM.</p>
 </div>
@@ -13,13 +13,13 @@
 
 > #### Package version {: .info}
 >
-> These pages document **ExAgent 3.1**. Upgrading from 1.x, 2.x or 3.0? Read
+> These pages document **ExAgent 3.2**. Upgrading from 1.x, 2.x, 3.0 or 3.1? Read
 > [Migration](guides/migration.md) and check
 > [Supported features and limits](guides/support.md).
 
 ## A small, working beginning
 
-Run this inside any Mix project with `{:exagent, "~> 3.1.0"}` — no API keys,
+Run this inside any Mix project with `{:exagent, "~> 3.2.0"}` — no API keys,
 database or network needed:
 
 ```elixir

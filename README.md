@@ -44,7 +44,7 @@ call — every OTP, persistence and coordination layer is opt-in.
 
 ```elixir
 def deps do
-  [{:exagent, "~> 3.1.0"}]
+  [{:exagent, "~> 3.2.0"}]
 end
 ```
 

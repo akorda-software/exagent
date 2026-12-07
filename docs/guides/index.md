@@ -1,6 +1,6 @@
 # Documentation index
 
-ExAgent 3.1 provides two complementary documentation tracks built from the same
+ExAgent 3.2 provides two complementary documentation tracks built from the same
 release: **human-first guides** that introduce one concept at a time with
 working Elixir examples, and **LLM-optimized references** packed with exact
 contracts, invariants and schemas for coding agents.

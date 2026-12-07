@@ -1,6 +1,6 @@
 # Supported features and limits
 
-This guide describes ExAgent 3.1.0.
+This guide describes ExAgent 3.2.0.
 Its runtime targets are Elixir 1.18 / OTP 28 and Elixir 1.20 / OTP 29.
 The general model backend uses official ReqLLM 1.32. Applications can implement
 `ExAgent.Model` for a different adapter.

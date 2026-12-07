@@ -1,10 +1,54 @@
 # Support and release status
 
-ExAgent 3.1.0 is a strictly additive minor release over 3.0.0, preserving all
-stable 3.0 APIs and `ExAgent.Store` format level `1`. See the
+ExAgent 3.2.0 is a strictly additive minor release over 3.1.0, preserving all
+stable 3.0 and 3.1 APIs and `ExAgent.Store` format level `1`. See the
 [changelog](changelog.md) and the
-[3.0 to 3.1 upgrade guide](guides/migration.md#upgrade-from-30-to-31) (or
-[2.x to 3.0](guides/migration.md#upgrade-from-2x-to-30) when upgrading from 2.x).
+[3.1 to 3.2 upgrade guide](guides/migration.md#upgrade-from-31-to-32) (or
+[3.0 to 3.1](guides/migration.md#upgrade-from-30-to-31) /
+[2.x to 3.0](guides/migration.md#upgrade-from-2x-to-30) when upgrading from
+earlier releases).
+
+## 3.2.0 verification
+
+- **Runtime, compatibility and test suites.** Compared directly against the
+  published `3.0.0` and `3.1.0` Hex packages: zero public removals across all
+  117 stable modules, byte-identical unified schema v1 DDL, and verified
+  3.1 → 3.2 PostgreSQL 18.7 snapshot/C7 resume and uncertain-effect
+  reconciliation on both schema v1 and v2. On Elixir 1.20.0 / OTP 29 and
+  Elixir 1.18.4 / OTP 28, four full offline seeds passed **4,968/4,968** cases
+  with zero intermittent failures; `bin/check --partitions 9` passed all
+  stages with 4 clean Dialyzer projects (zero unfiltered warnings, zero
+  obsolete filters), 53/53 executable documentation examples, zero ExDoc/link
+  errors across 245 HTML / 244 Markdown / 243 EPUB pages, and byte-identical
+  Hex TAR verification. Private PostgreSQL 18.7 passed all migration,
+  checkpoint-store, and coordination recipe suites (including 51×2 concurrent
+  coordination stress repetitions offline and on PostgreSQL).
+- **Live Anthropic qualification with stock ReqLLM 1.32.0 (2026-12-07).**
+  - `anthropic:claude-haiku-5-5`: `g3` qualification (**12/12**), `coord32`
+    (**7/7**), `coordload32` (**6/6** with private PostgreSQL 18.7, 64-actor
+    fan-out, 50-trial cancellation race, 12-step durable composition crash
+    recovery, process relay and 10-minute soak with `[-1, 0]` process delta,
+    `+5.96 MB` max memory drift and `0` new ETS tables), `erase30`, `media`
+    (`anthropic_files`), `citations` (**2/2**), `integration` (**12/12**) and
+    `evalk33` all passed. `stress32` passed **60/61** oracles (8/9 cases;
+    30-turn tool loop, ETS/JSON history roundtrip, adaptive reasoning replay,
+    prompt caching, 100 nested tool extractions + strict native, 20 stream
+    interrupts, error surface; `large_context` recovered 4/4 needles in order
+    with extra prose on its synthetic repetitive filler). A controlled 7-trial
+    long-context diagnostic on a realistic **598,653-token** archival corpus
+    passed **3/3 exact** (Haiku 5.5 2/2, Sonnet 5.5 1/1).
+  - `anthropic:claude-sonnet-5-5`: passed **9/9** live checks (text sync/stream,
+    tools + signed reasoning replay, Ecto `output_mode: :native` with
+    `output_strict: true` in 1 turn sync/stream, closed JSON Schema
+    `output_mode: :tool` in 1 turn sync/stream, and tools + strict Ecto).
+  - Other providers (OpenAI, Gemini, OpenRouter, Azure, Bedrock) rely on stock
+    ReqLLM 1.32.0 and offline/loopback contract suites without fresh live
+    re-qualification on 3.2.0.
+- **Companion releases.** `exagent_dashboard` (`0.1.0`, `exagent ~> 3.1`),
+  `kino_exagent` (`0.2.0`, `exagent ~> 3.1`), and `exagent_ash` (`0.1.0`,
+  `exagent ~> 3.0`) remain candidates pending independent publication; all
+  three pass strict compilation and offline suites against 3.2.0.
+  [Try the companion packages](guides/getting-started.md#try-local-release-candidates-together)
 
 ## 3.1.0 verification
 
@@ -74,6 +118,7 @@ stable 3.0 APIs and `ExAgent.Store` format level `1`. See the
 
 | Version | Date | Kind |
 |---|---|---|
+| [3.2.0](https://hex.pm/packages/exagent/3.2.0) | 2026-12-07 | Additive minor release: keyed actors, Topology, Signals/Bus/Journal/Webhooks, Jobs FIFO queue, standalone tools, ReqLLM 1.32 |
 | [3.1.0](https://hex.pm/packages/exagent/3.1.0) | 2026-12-04 | Additive minor release: strict/lenient/compact output, overrides, subagents, Optimize, strict_tools |
 | [3.0.0](https://hex.pm/packages/exagent/3.0.0) | 2026-11-28 | Major release with durable OTP execution and API stability tiers |
 | [2.3.0](https://hex.pm/packages/exagent/2.3.0) | 2026-11-17 | Features: memory, jobs, reviewers, tool controls, evals |

@@ -6,6 +6,22 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [3.2.0] - 2026-12-07
+
+ExAgent 3.2.0 is a strictly additive minor release over 3.1.0: all stable 3.0
+and 3.1 APIs and `ExAgent.Store` format level `1` remain compatible, with no
+database migration required for existing features. It adds opt-in `:max_queued`
+FIFO queuing on stable `ExAgent.Jobs` (default `0`), candidate keyed actors,
+fenced checkpoints (unified migration version `2`), DST-aware cron calendars
+and team topologies (`ExAgent.Coordination.Actors*`, `Coordination.Testing`,
+`mix exagent.gen.actor`), candidate domain signals, wildcard routing, local Bus,
+bounded Journal and CloudEvents 1.0 webhooks (`ExAgent.Coordination.Signal`,
+`Router`, `Bus`, `Journal`, `Webhook`), candidate model-free tool execution and
+durable `ToolStep` leaves (`Tool.execute/3`, `execute_many/2`, `chain/3`,
+`Coordination.ToolStep`), reasoning recipes, Claude 5.x automatic tool choice
+support (`ModelProfile.forced_tool_choice`), and stock ReqLLM `~> 1.32.0`.
+See [Upgrade from 3.1 to 3.2](guides/migration.md#upgrade-from-31-to-32).
+
 ### Fixed
 
 - Tool-based structured output on Claude Sonnet 5.5, Opus 5.5, Fable 5.1/5.2
