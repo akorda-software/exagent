@@ -113,7 +113,8 @@ body.dark {
   margin-bottom: 2rem;
 }
 .exagent-actions a { font-size: 0.95rem; font-weight: 600; }
-.exagent-actions a:first-child {
+.content-inner .exagent-actions a.exagent-primary,
+.content-inner .exagent-actions a:first-child {
   display: inline-flex;
   align-items: center;
   justify-content: space-between;
@@ -124,7 +125,20 @@ body.dark {
   color: var(--exagent-paper);
   text-decoration: none;
 }
-.exagent-actions a:first-child:hover { text-decoration: underline; }
+.content-inner .exagent-actions a.exagent-primary:visited,
+.content-inner .exagent-actions a.exagent-primary:hover,
+.content-inner .exagent-actions a.exagent-primary:focus,
+.content-inner .exagent-actions a.exagent-primary:active,
+.content-inner .exagent-actions a:first-child:visited,
+.content-inner .exagent-actions a:first-child:hover,
+.content-inner .exagent-actions a:first-child:focus,
+.content-inner .exagent-actions a:first-child:active {
+  color: var(--exagent-paper);
+}
+.content-inner .exagent-actions a.exagent-primary:hover,
+.content-inner .exagent-actions a:first-child:hover {
+  text-decoration: underline;
+}
 .exagent-layers {
   display: grid;
   grid-template-columns: 1fr 1fr;
@@ -160,7 +174,10 @@ body.dark {
     --exagent-accent: #096b60;
     --exagent-line: #ccc;
   }
-  .exagent-actions a:first-child {
+  .content-inner .exagent-actions a.exagent-primary,
+  .content-inner .exagent-actions a.exagent-primary:visited,
+  .content-inner .exagent-actions a:first-child,
+  .content-inner .exagent-actions a:first-child:visited {
     background: none;
     color: black;
     border: 1px solid black;
