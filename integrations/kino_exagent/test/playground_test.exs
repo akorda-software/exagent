@@ -233,7 +233,10 @@ defmodule KinoExAgent.PlaygroundTest do
         strict_output_modes: [:tool, :native]
       },
       script: [
-        fn _, params -> send(test, {:strict, params.output_strict}) && {:tool_calls, [call]} end
+        fn _, params ->
+          send(test, {:strict, params.output_strict})
+          {:tool_calls, [call]}
+        end
       ]
     }
 
@@ -347,7 +350,15 @@ defmodule KinoExAgent.PlaygroundTest do
     path =
       Path.join(System.tmp_dir!(), "kino-exagent-no-stream-#{System.os_time(:nanosecond)}.json")
 
-    model = %TestModel{script: [fn -> send(owner, :unexpected_model) && "value" end]}
+    model = %TestModel{
+      script: [
+        fn ->
+          send(owner, :unexpected_model)
+          "value"
+        end
+      ]
+    }
+
     agent = ExAgent.new(model: model)
 
     assert PlaygroundSession.fields(agent, cassette_path: path)[:action].attrs.options ==

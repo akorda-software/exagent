@@ -599,6 +599,10 @@ defmodule ExAgent.Observability.BoundedProcessorTest do
     # whether this test VM's Logger filters SASL reports before formatting.
     refute inspect(:sys.get_state(provider), limit: :infinity) =~ secret
     refute inspect(:sys.get_state(processor_sup), limit: :infinity) =~ secret
+    status = inspect(:sys.get_status(processor), limit: :infinity)
+    assert status =~ "in_flight"
+    refute status =~ "RuntimeCredentialExporter"
+    refute status =~ secret
 
     log =
       capture_log(fn ->

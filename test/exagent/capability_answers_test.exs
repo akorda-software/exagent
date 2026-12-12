@@ -114,7 +114,15 @@ defmodule ExAgent.CapabilityAnswersTest do
 
   defp never_called do
     owner = self()
-    %Test{script: [fn _, _ -> send(owner, :model_called) && "model" end]}
+
+    %Test{
+      script: [
+        fn _, _ ->
+          send(owner, :model_called)
+          "model"
+        end
+      ]
+    }
   end
 
   defp effect(owner) do
@@ -177,12 +185,20 @@ defmodule ExAgent.CapabilityAnswersTest do
 
     test "rejects an answer with tool calls or provider continuation before any IO" do
       bad = [
+        {answer(<<255>>), {:invalid_field, :parts}},
+        {Map.delete(answer("missing field"), :timestamp), :invalid_return},
+        {%{answer("x") | timestamp: Map.delete(DateTime.utc_now(), :hour)},
+         {:invalid_field, :timestamp}},
+        {Map.put(answer("unknown field"), :extra, true), :invalid_return},
+        {%{answer("x") | parts: [%Part.Text{content: "x"} | :bad]}, {:invalid_field, :parts}},
         {%Response{parts: [%Part.ToolCall{tool_name: "effect", tool_call_id: "c", args: %{}}]},
          {:invalid_field, :parts}},
         # Thinking without the provider's continuation is foreign history.
         {%Response{parts: [%Part.Thinking{content: "t"}, %Part.Text{content: "x"}]},
          {:invalid_field, :parts}},
         {%{answer("x") | continuation: %{"items" => []}}, {:invalid_field, :continuation}},
+        {%{answer("x") | payload_omitted: ExAgent.Retention.marker(:response, 5000, 1000)},
+         {:invalid_field, :payload_omitted}},
         {%{answer("x") | finish_reason: :length}, {:invalid_field, :finish_reason}},
         {%{answer("x") | finish_reason: :cancelled}, {:invalid_field, :finish_reason}},
         {%{answer("x") | finish_reason: nil}, {:invalid_field, :finish_reason}},
@@ -205,7 +221,7 @@ defmodule ExAgent.CapabilityAnswersTest do
       failing = %Test{script: [fn _, _ -> raise "provider down" end]}
 
       for supplier <- [%Cached{answer: answer("cached")}, %Fallback{owner: owner}],
-          part <- [nil, %Part.Thinking{content: "added thought"}] do
+          part <- [nil, %Part.Thinking{content: "added thought"}, %Part.Text{content: <<255>>}] do
         extend = if part, do: %Extend{part: part}, else: %Extend{}
 
         agent =
@@ -367,7 +383,10 @@ defmodule ExAgent.CapabilityAnswersTest do
                ExAgent.run(agent, "go",
                  deps: %{owner: owner},
                  permissions: Permissions.new!(rules: [{"effect", :ask}]),
-                 approve: fn _ -> send(owner, :approver_called) && :approve end
+                 approve: fn _ ->
+                   send(owner, :approver_called)
+                   :approve
+                 end
                )
 
       assert [%Part.ToolReturn{status: :denied, content: "Read-only session."}] =

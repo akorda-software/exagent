@@ -246,7 +246,10 @@ defmodule ExAgent.MemoryCapabilityTest do
         ExAgent.Tool.new(
           name: "ping",
           takes_ctx: false,
-          call: fn _ -> send(owner, :ping) && "pong" end
+          call: fn _ ->
+            send(owner, :ping)
+            "pong"
+          end
         )
 
       build = fn caps ->

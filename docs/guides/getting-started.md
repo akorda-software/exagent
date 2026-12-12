@@ -18,11 +18,11 @@ minutes — one small step at a time:
 
 ## Install ExAgent
 
-Add ExAgent 3.2 to your `mix.exs` dependencies:
+Add ExAgent 3.2.1 to your `mix.exs` dependencies.
 
 ```elixir
 def deps do
-  [{:exagent, "~> 3.2.0"}]
+  [{:exagent, "~> 3.2.1"}]
 end
 ```
 
@@ -415,7 +415,7 @@ Add the core and whichever companion packages you want to `deps/0`:
 
 ```elixir
 [
-  {:exagent, "~> 3.2.0"},
+  {:exagent, "~> 3.2.1"},
   {:exagent_dashboard, path: "vendor/exagent_dashboard"},
   {:exagent_ash, path: "vendor/exagent_ash"},
   {:kino_exagent, path: "vendor/kino_exagent"}

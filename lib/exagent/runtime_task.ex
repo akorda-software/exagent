@@ -12,6 +12,29 @@ defmodule ExAgent.RuntimeTask do
     )
   end
 
+  # A run can have an absolute deadline farther away than the largest
+  # BEAM timer. Always charge elapsed time against the caller's clock.
+  @max_timer_ms 4_294_967_295
+  def run_until(deadline, fun), do: await(start(fun), deadline)
+
+  defp await(task, deadline) do
+    remaining = ExAgent.CallTimeout.remaining(deadline)
+    timeout = if remaining == :infinity, do: :infinity, else: min(remaining, @max_timer_ms)
+
+    case Task.yield(task, timeout) do
+      nil when timeout != remaining ->
+        await(task, deadline)
+
+      nil ->
+        # A late reply collected during shutdown cannot grant an admission.
+        Task.shutdown(task, :brutal_kill)
+        :timeout
+
+      outcome ->
+        outcome
+    end
+  end
+
   def with_owner(owner, fun) do
     worker = self()
     ready = make_ref()

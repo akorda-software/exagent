@@ -90,9 +90,15 @@ defmodule ExAgent.Tool.Execution do
           {:error, error} -> receipt(error.partial, error.reason)
         end
 
-      usage = if previous, do: combine_usage(previous.usage, receipt.usage), else: receipt.usage
-      receipt = %{receipt | attempts: n, usage: usage}
-      if receipt.status in [:failed, :unknown], do: {:cont, receipt}, else: {:halt, receipt}
+      if previous && receipt.status == :not_executed do
+        # A refused retry cannot undo an earlier dispatch. No additional
+        # tool usage was incurred and this refusal ends the retry loop.
+        {:halt, %{previous | attempts: n}}
+      else
+        usage = if previous, do: combine_usage(previous.usage, receipt.usage), else: receipt.usage
+        receipt = %{receipt | attempts: n, usage: usage}
+        if receipt.status in [:failed, :unknown], do: {:cont, receipt}, else: {:halt, receipt}
+      end
     end)
   end
 
@@ -100,6 +106,9 @@ defmodule ExAgent.Tool.Execution do
   defp combine_usage(nil, usage), do: Usage.partial(usage)
   defp combine_usage(usage, nil), do: Usage.partial(usage)
   defp combine_usage(a, b), do: Usage.add(a, b)
+
+  defp receipt(%{output: "invalid_arguments"}, nil),
+    do: %Receipt{status: :validation_error, reason: :invalid_arguments}
 
   defp receipt(result, reason) do
     parts = Enum.flat_map(result.messages, & &1.parts)

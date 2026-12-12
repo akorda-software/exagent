@@ -109,6 +109,43 @@ defmodule ExAgent.SerializationTest do
       assert decoded.timestamp == ts
     end
 
+    test "timestamps preserve historical offsets in seconds and all measured microseconds" do
+      zone = "Europe/Madrid"
+      now = ~U[2026-01-15 12:30:00.123Z]
+      local = DateTime.shift_zone!(now, zone, Tz.TimeZoneDatabase)
+      historical = DateTime.shift_zone!(~U[1900-06-01 10:11:12Z], zone, Tz.TimeZoneDatabase)
+      assert rem(historical.utc_offset, 60) != 0
+
+      for time <- [historical, %{now | microsecond: {123_456, 2}}, now, local] do
+        request = M.new_request([%Part.User{content: "x", timestamp: time}], timestamp: time)
+        response = M.new_response([%Part.Text{content: "y"}], timestamp: time)
+        json = M.to_json([request, response])
+        assert {:ok, [req, resp]} = M.from_json(json)
+
+        for restored <- [req.timestamp, hd(req.parts).timestamp, resp.timestamp] do
+          assert DateTime.compare(restored, time) == :eq
+        end
+
+        if time in [now, local] do
+          assert Enum.all?(Jason.decode!(json), &(&1["timestamp"] == DateTime.to_iso8601(time)))
+        end
+      end
+    end
+
+    test "a timestamp outside the portable year or offset range cannot turn into a missing date" do
+      t = %{~U[9999-12-31 23:59:59Z] | time_zone: "Local", zone_abbr: "L"}
+
+      for time <- [
+            %{t | year: 10_000},
+            %{t | utc_offset: -1},
+            %{t | utc_offset: 86_400},
+            %{t | utc_offset: -86_399, std_offset: -1}
+          ] do
+        assert_raise ArgumentError, fn -> M.new_request([], timestamp: time) end
+        assert_raise ArgumentError, fn -> M.to_json([%M.Response{parts: [], timestamp: time}]) end
+      end
+    end
+
     test "opaque tool-return content degrades to an inspected string (no crash)" do
       msg =
         M.new_request(

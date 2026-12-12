@@ -270,7 +270,10 @@ defmodule ExAgent.ContinuationHandoffTest do
     owner = self()
 
     input =
-      Guardrail.input("entry-audio", fn view -> send(owner, {:checked_view, view}) && :ok end)
+      Guardrail.input("entry-audio", fn view ->
+        send(owner, {:checked_view, view})
+        :ok
+      end)
 
     target = specialist(owner, ["answer"])
     target = put_in(target.model.profile.supports_audio_input, true)
@@ -644,7 +647,13 @@ defmodule ExAgent.ContinuationHandoffTest do
   } do
     owner = self()
     tool = effect("reserve", owner, requires_approval: true)
-    input = Guardrail.input("entry", fn _ -> send(owner, :checked_input) && :ok end)
+
+    input =
+      Guardrail.input("entry", fn _ ->
+        send(owner, :checked_input)
+        :ok
+      end)
+
     output = Guardrail.output("delivery", fn _ -> :ok end)
     target = specialist(owner, [calls([call("reserve", "target-tool")]), "answer"], [tool])
     target = %{target | capabilities: [input, output]}
@@ -656,7 +665,8 @@ defmodule ExAgent.ContinuationHandoffTest do
 
     c =
       put_in(c.model_codec.load, fn model, data ->
-        send(owner, :codec_load) && load.(model, data)
+        send(owner, :codec_load)
+        load.(model, data)
       end)
 
     opts = [continuation: c, permissions: ExAgent.Permissions.new!(rules: [{@transfer, :ask}])]
@@ -850,7 +860,10 @@ defmodule ExAgent.ContinuationHandoffTest do
     policy = %{"id" => "audio-review", "version" => "1"}
 
     guard =
-      Guardrail.input("entry-audio", fn view -> send(owner, {:checked_view, view}) && :ok end)
+      Guardrail.input("entry-audio", fn view ->
+        send(owner, {:checked_view, view})
+        :ok
+      end)
 
     tool = effect("verify", owner, requires_approval: true)
 

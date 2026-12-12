@@ -532,7 +532,7 @@ defmodule ExAgent.Server.Lifecycle do
       status: state.status,
       history: {:redacted, length(state.history)},
       pending: :queue.len(state.pending),
-      metadata: Map.keys(state.metadata)
+      metadata: {:redacted, map_size(state.metadata)}
     })
   end
 end

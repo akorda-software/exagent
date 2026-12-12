@@ -280,6 +280,26 @@ defmodule ExAgent.Coordination.BusTest do
              Bus.publish(bus, first)
   end
 
+  test "an incomplete envelope or invalid trace rejects the entire batch", %{bus: bus} do
+    {:ok, _} = Bus.subscribe(bus, "**", pid: self())
+    signal = Signal.new!("review.done", %{}, source: "/reviews")
+
+    for bad <- [
+          Map.delete(signal, :subject),
+          Map.delete(signal, :data),
+          Map.put(signal, :debug_data, "private"),
+          %{signal | time: Map.delete(signal.time, :second)},
+          %{signal | time: %{signal.time | month: 18}},
+          %{signal | time: %{signal.time | std_offset: 60}},
+          %{signal | metadata: %{traceparent: 42}}
+        ] do
+      assert_raise ArgumentError, fn -> Bus.publish(bus, [signal, bad]) end
+      assert {:error, :invalid_attribute} = Signal.to_cloudevent(bad)
+    end
+
+    refute_received {:signal, _}
+  end
+
   test "admission, option errors and bus death leave explicit results" do
     bus = start_supervised!({Bus, name: __MODULE__.Limited, max_subscriptions: 1})
     assert {:error, {:invalid_pattern, _}} = Bus.subscribe(bus, "a..b", pid: self())

@@ -2317,8 +2317,14 @@ defmodule ExAgent.Models.ReqLLM do
     |> Citations.drop_metadata()
   end
 
-  defp message_metadata(%{profile: :anthropic_messages_v1}, message, _),
-    do: Citations.drop_metadata(message.metadata)
+  defp message_metadata(%{profile: :anthropic_messages_v1}, message, _) do
+    # Stock may keep a second copy for replaying an unedited native message.
+    # Its snapshot contains backend structs. This profile always rebuilds from
+    # typed reasoning, effective parts and envelope-checked tool calls.
+    message.metadata
+    |> Map.drop([:anthropic_content_blocks, :anthropic_content_snapshot])
+    |> Citations.drop_metadata()
+  end
 
   defp message_metadata(_model, message, _), do: message.metadata
 

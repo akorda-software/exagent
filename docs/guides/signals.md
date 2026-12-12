@@ -82,11 +82,15 @@ Signal.new("order.*")
   `metadata[:traceparent]` verbatim without creating or mutating OpenTelemetry
   spans. An explicit non-nil `:correlation_id` must be a nonempty UTF-8 string
   (passing `false` raises `ArgumentError`).
-- **UTC timestamps:** `:time` defaults to `DateTime.utc_now/0`; any supplied
-  `DateTime` in another time zone is converted to UTC.
+- **UTC timestamps:** `:time` defaults to `DateTime.utc_now/0`. Explicit values
+  must be complete, valid `DateTime` structs with consistent offsets strictly
+  under 24 hours and four-digit ISO years both before and after conversion to
+  UTC.
 - **Redaction:** call `Signal.strip_content/1` before logging or exporting a
   signal whose payload must stay private. It retains routing and correlation
-  fields and drops `data` and non-correlation metadata.
+  fields while dropping `data`, non-correlation metadata and any undeclared
+  fields. Place application extensions in `:metadata` — signals with extra
+  top-level fields cannot be published or used as a parent.
 
 ## Match signal types with a router
 
@@ -258,7 +262,10 @@ ExAgent.Coordination.Bus.await(bus, "order.done",
 
 Return `{:ok, signal}` from `:check` if the milestone is already reached, or
 `:pending` to wait for a live publication. Registration, check and wait share
-one `:timeout` (default `5_000` ms).
+one `:timeout` (default `5_000` ms). If `:check` or `:where` raises, throws or
+exits, `Bus.await/3` fails with `{:error, :check_failed}` without affecting
+other subscribers; a live signal that simply evaluates `:where` to `false` keeps
+the wait open.
 
 ## Retain history with Journal and outbox
 

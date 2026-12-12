@@ -459,6 +459,81 @@ defmodule ExAgent.EvalTest do
     assert [%{run_status: :succeeded}, %{run_status: nil}] = Eval.run(target, cases).results
   end
 
+  test "report rows release larger target and reviewer buffers without changing the grade" do
+    text = :binary.copy("a", 160)
+    padding = :binary.copy(" ", 140_000)
+    padded = padding <> text <> padding
+    slice = String.trim(padded)
+    assert :binary.referenced_byte_size(slice) > byte_size(text)
+
+    graders = [
+      Eval.judge(
+        model: %TestModel{script: ["PASS: " <> padded]},
+        criteria: "Check the answer",
+        reasoning: false
+      ),
+      Eval.judge(
+        model: %TestModel{script: [padded <> "\nVERDICT: FAIL"]},
+        name: "second",
+        criteria: "Check the answer"
+      ),
+      Eval.evaluator(slice, fn _ -> {:skip, slice} end, version: slice),
+      Eval.evaluator("error", fn _ -> {:error, slice} end)
+    ]
+
+    target = fn
+      :ok, _ -> {:ok, %{output: %{value: [slice]}}}
+      :error, _ -> {:error, {:target, slice}}
+    end
+
+    cases = [Case.new(slice, :ok), Case.new("error", :error)]
+
+    for {evaluators, grades} <- [{[], []}, {graders, [true, false, nil, false]}] do
+      report = Eval.run(target, cases, evaluators: evaluators)
+
+      assert [%{output: %{value: [value]}, scores: scores}, %{error: {:target, cause}}] =
+               report.results
+
+      assert Enum.map(scores, & &1.passed) == grades
+      assert [%{name: name}, _] = report.cases
+      assert :binary.referenced_byte_size(name) == byte_size(text)
+
+      for %{name: ^text, version: version} = evaluator <- report.evaluators do
+        assert :binary.referenced_byte_size(evaluator.name) == byte_size(text)
+        assert :binary.referenced_byte_size(version) == byte_size(text)
+      end
+
+      for retained <- [value, cause | Enum.map(scores, & &1.reason)] do
+        assert retained == text
+        assert :binary.referenced_byte_size(retained) == byte_size(text)
+      end
+    end
+  end
+
+  test "content previews do not keep an encoded report or its enclosing buffer alive" do
+    text = :binary.copy("b", 160)
+    evaluator = Eval.evaluator("grade", fn _ -> {true, text} end)
+    target = fn _, _ -> {:ok, %{output: text}} end
+    report = Eval.run(target, [Case.new("ok", "?")], evaluators: [evaluator])
+    assert {:ok, doc} = Report.to_map(report, include_content: true)
+    [row] = doc["results"]
+    [grade] = row["scores"]
+
+    json = Jason.encode!(doc)
+    buffer = json <> :binary.copy(" ", 140_000)
+    imported = Jason.decode!(binary_part(buffer, 0, byte_size(json)))
+
+    assert {:ok, %{results: [%{output: output, scores: [%{reason: reason}]}]} = restored} =
+             Report.from_map(imported)
+
+    assert {:ok, ^doc} = Report.to_map(restored, include_content: true)
+
+    for retained <- [row["output_preview"], grade["reason"], output, reason] do
+      assert retained == text
+      assert :binary.referenced_byte_size(retained) == byte_size(text)
+    end
+  end
+
   test "a failed grading batch preserves only the paused target's logical ID in the report" do
     id = :binary.copy("a", 512)
     slice = binary_part(id <> :binary.copy("x", 4096), 0, 512)

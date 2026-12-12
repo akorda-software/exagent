@@ -1,10 +1,10 @@
 # Diseño de ExAgent
 
-Contratos vigentes por subsistema tras la publicación de 3.1.0, en evolución
-aditiva hacia 3.2.0 (rama `3.2.0`). Es un documento vivo: describe lo que el
-código hace hoy, sus invariantes y las decisiones que siguen en pie. Cuando
-cambie un contrato, actualiza la sección del subsistema y añade una entrada
-breve al [registro de decisiones](#12-registro-de-decisiones).
+Contratos vigentes por subsistema tras la publicación de 3.2.0, con el
+parche de mantenimiento 3.2.1 preparado en `main`. Es un documento vivo:
+describe lo que el código hace hoy, sus invariantes y las decisiones que siguen
+en pie. Cuando cambie un contrato, actualiza la sección del subsistema y añade
+una entrada breve al [registro de decisiones](#12-registro-de-decisiones).
 
 El historial anterior (unas 300 decisiones fechadas de la etapa 1.x–2.x, con
 sus pruebas y alternativas) se conserva literal en
@@ -124,6 +124,14 @@ Criterios para congelar la 3.0.0:
   de Hex aunque el sistema de archivos enumere las rutas en otro orden.
   Las VMs de la suite comparten el presupuesto de CPUs del host y el recibo
   registra los schedulers efectivos del [gate particionado](../development/verification.md#rutina-local-bincheck).
+  El ensayo de tres nodos precarga los módulos de ExAgent y del consumidor
+  generado antes de exponer cada VM. Las pendientes se calculan por VM,
+  con el coste de esa carga incluido en la memoria total y sin reiniciar
+  el calentamiento cuando se sustituye un nodo.
+  Los cortes de este ensayo se ordenan con la creación del primer registro
+  de cada turno, incluido el job de Oban. Las pruebas de admisión interrumpen
+  por separado el intervalo anterior al registro. Una reserva de entrega
+  sin checkpoint exige intervención al vencer y todavía carece de revisión.
   G4 comprueba los metadatos de la versión y el inventario del TAR de Hex.
   Las candidatas `-rc.N` pasan por la misma verificación de paquete y tag.
 
@@ -353,6 +361,10 @@ liquida sus peticiones abiertas con la evidencia disponible y libera sus callbac
 El lote proyecta progreso
 solo si hay un consumidor. El coste de los recorridos del historial y del ledger
 se mide con la [sonda de carga](../guides/observability.md#offline-load-measurements).
+En ETS se separan los bytes de documentos y de cabeceras del número total de
+filas físicas. La sonda PostgreSQL de conversaciones mide el esquema v2 y
+compara la cantidad de recibos indexados con los turnos confirmados. La
+fila de control de caducidad se cuenta aparte de esos recibos.
 
 La suite opt-in `stress32` contrasta el núcleo con Anthropic Messages. Para
 cada solicitud conserva los contadores de uso recibidos y el tamaño enviado.
@@ -495,8 +507,10 @@ delegados; aplica límites de árbol, permisos, retención y contabilidad.
   por emisor. Sin callback de progreso del host, el guardián recibe el delta
   admitido y conserva el acumulado por fase en iodata. Puede reutilizar la
   base del checkpoint mientras coincida la contabilidad. Proyecta Plan y
-  evidencia del writer cuando están activos. Si el worker se pierde,
-  materializa el parcial del último checkpoint. El callback del host recibe
+  evidencia del writer cuando están activos. Si el worker se pierde antes de
+  entregar su terminal, materializa el parcial del último checkpoint. Si el
+  terminal ya está en cola, lo conserva aunque otro emisor espere demanda.
+  El callback del host recibe
   prefijos completos en binarios. No acota los buffers HTTP propios de un
   adaptador. Cada enumeración es
   un run nuevo; continuar/parar una continuación suspendida desde otro proceso →
@@ -530,6 +544,11 @@ delegados; aplica límites de árbol, permisos, retención y contabilidad.
   `:partial` acredita un subtotal. `:unknown` indica ausencia de medidas.
   El cero acreditado cuenta como medida. Un precio estimado se califica
   aparte y el coste total queda vacío si solo se conoce un subtotal.
+  Los informes acumulativos de una petición resuelven los nombres equivalentes
+  de caché y razonamiento antes de actualizar la medida. Se conservan los
+  metadatos anidados del proveedor. OpenTelemetry y `cache_hit_ratio/1` usan
+  la prioridad de claves de la contabilidad. En OpenTelemetry, si la entrada
+  excluye la caché, la suma exige conocer lectura y escritura.
 - Historia persistida: `Message.to_json/1` con `__type__`; `from_json/1` valida
   roles/partes; `ToolReturn` nil ↔ JSON null; status ausente (legado) → `:succeeded`.
 
@@ -553,6 +572,12 @@ delegados; aplica límites de árbol, permisos, retención y contabilidad.
   finish, uso y `payload_omitted`, como el `RequestError` de un adapter. En streaming,
   la cota del texto acumulado actúa antes del terminal: `{:retention_limit_exceeded,
   %{boundary: :stream}}` para cualquier modelo.
+- Tras comprobar el tamaño, se copian los fragmentos binarios que aún
+  referencian un búfer mayor en respuestas, argumentos, diagnósticos, uso
+  y datos emitidos por herramientas. Los índices negativos de una vista
+  previa de argumentos se descartan. El límite se aplica a los datos ya
+  decodificados que conserva ExAgent. El estado propio del modelo y los
+  búferes del transporte siguen a cargo del adaptador.
 - Autorización positiva: solo `:allow` o `:ask` aprobado (`:approve` exacto)
   ejecutan; políticas del árbol se intersectan (deny > ask > allow; cada ask exige
   su callback; sin callback → deny). Fallo del callback → `:not_executed`.
@@ -570,6 +595,12 @@ delegados; aplica límites de árbol, permisos, retención y contabilidad.
 - Lote de tools todo-o-nada frente a `tool_calls_limit`; reserva de bytes por
   llamada antes de admitir tools; la historia confirmada nunca se borra para
   hacer sitio; historia con `payload_omitted` no es ejecutable.
+  Tampoco se admite una respuesta marcada como omitida desde el adaptador,
+  una respuesta de sustitución de un hook o una grabación de modelo.
+- Fecha del mensaje. El historial conserva el instante incluso si un huso
+  histórico tiene un desfase en segundos o la precisión visible oculta
+  microsegundos. El calendario ISO exige un desfase total menor de un día
+  en valor absoluto y un año de hasta cuatro dígitos en origen y en UTC.
 - Guard de paso final derivado del número de paso (vale tras crash/resume).
 - Callbacks de evento/progreso nunca rompen el run (salvo cancelación de stream).
 
@@ -631,6 +662,14 @@ La macro candidata `deftool/3` declara `:effect` y `:requires_deferral`
 con los controles de `Tool.new/1`. Para salida de texto usa `output: :text`
 con el modo por defecto. Un `nil` explícito recibe el diagnóstico de salida.
 
+En `Tool.execute/3`, un reintento de lectura rechazado antes de ejecutar
+conserva el resultado y el consumo de la llamada anterior. `attempts`
+cuenta los runs abiertos. Los argumentos que no puede representar el
+decodificador JSON producen `:validation_error`. Las funciones puras de
+`Tool.chain/3` y de compensación se ejecutan en tareas vigiladas. El plazo
+compartido cubre el cálculo de argumentos y la compensación. Si vence
+durante el cálculo, el recibo indica `:not_executed` con `:deadline_exceeded`.
+
 `Tool.CodeMode` encadena llamadas con un programa JSON acotado. Cada
 paso selecciona una función JSON de la oferta directa de la petición y la
 lista explícita del host. La comprobación previa rechaza la sintaxis
@@ -657,10 +696,20 @@ durables. [Guía del programa](../guides/tools-and-output.md#chain-tools-in-a-pr
 admisión. El BEAM lo evalúa durante el GC e incluye binarios compartidos.
 El acuse marca un efecto confirmado aunque muera la tarea durante el
 procesamiento del resultado. El plazo mantiene su motivo `:timeout`.
-Una terminación sin evidencia de vencimiento conserva `:killed`.
+Con o sin límite de heap, una terminación abrupta sin evidencia de
+vencimiento conserva `:killed`. El dueño solo concede permiso de despacho
+a una tarea viva y dentro de plazo. La concesión y el vencimiento de
+admisión compiten por una transición atómica. Un timer de admisión tardío
+ya no puede interrumpir la fase de efecto. El temporizador de cada fase
+pertenece a un proceso que monitoriza la tarea y sale cuando esta muere,
+incluso si la tarea no pudo cancelar el plazo. Una tarea volátil interrumpida
+tras la concesión deja incompleto el uso salvo que ya se hubiera confirmado.
 Si el intent de una escritura sigue abierto al cerrar el dueño y sus
 workers han terminado, el Writer libera el claim como `:uncertain`.
 La transición exige el epoch vigente y conserva el intent para conciliar.
+Si se pierde también el dueño antes de escribir el acuse, la consulta
+devuelve `:executing` hasta que se recupere la reserva vencida. Invocar
+`recover/3` sobre una reserva ya liberada devuelve `:invalid_transition`.
 El umbral se toma de la definición activa, incluso al reanudar.
 
 `ExAgent.Sandbox` genera tools ordinarias de ejecución y consulta para un
@@ -779,6 +828,11 @@ piezas opt-in: recorte de resultados, aviso de repetición, catálogo diferido, 
     En modo `:bridge`, el runtime conserva las diferidas de la selección
     final para el despacho y las oculta al proyectar las declaraciones del
     proveedor. El reintento C7 usa la selección y el orden guardados.
+    La comparación de inventario y campos de lectura incluye los tipos
+    numéricos. Se exigen structs completos y listas propias, también en
+    instrucciones y respuestas suministradas por una extensión. Al cambiar
+    los mensajes se valida el papel de cada parte. La selección usa los
+    validadores preparados del inventario incluso entre dos hooks.
   - `after_model_request(cap, response, req, ctx) :: {:ok, response} | {:error, r}`: solo cambian `parts` (Text, Thinking o ToolCall con binarios); `usage`, `finish_reason` y el resto son de lectura. `req` es la petición enviada.
   - `on_model_request_error(cap, reason, req, ctx) :: {:error, reason} | {:recover, response}`: corre con la petición fallida ya cerrada (span y telemetría registran su propio fallo), solo ante `{:model_request_failed, _}`; devolver otra razón es un fallo del hook. Las razones de guard (plazo, límites, contabilidad, retención, cancelación, finish incompleto) no llegan.
   - `before_tool_call(cap, call, ctx) :: {:ok, call} | {:skip, {:deny, msg}} | {:error, r}`, en la tarea de la tool, con los argumentos originales aunque no cumplan el schema; solo cambia `args`. Un deny deja la call `:denied` con `msg` (`Approval.message?`: 1–4096 bytes UTF-8), sin consultar `Permissions`, el aprobador ni la continuación y sin ejecutar nada; los frames 10/11 lo registran como `call_reject` con razón `"capability_denied"` (fuente host sin preparar, el mensaje como `error` del payload y como contenido del return). En 10/11 los hooks corren una vez, al preparar: `call_prepared` persiste los argumentos efectivos, y una call `prepared` o `approval` reanudada se ejecuta con ellos sin repetir los hooks (una decisión del diario no se recalcula). Un run de agente (frame 3) no persiste los argumentos efectivos y repite los hooks al reanudar. Para detener una call ya preparada se rechaza su aprobación.
@@ -850,6 +904,8 @@ piezas opt-in: recorte de resultados, aviso de repetición, catálogo diferido, 
   cualquiera. La admisión y C7 aplican las reglas a los argumentos efectivos.
   Una edición tiene que conservar la regla ganadora en cada política y evitar
   denegaciones. C7 guarda el suelo y la huella de la regla que pidió revisión.
+  En nombres y argumentos los globs comparan todos los bytes, incluido LF.
+  Agotar el límite del motor de expresiones regulares deniega la llamada.
 - Las capabilities aportan reglas con `guardrails/1`. Cada etapa
   mantiene el orden de declaración. El guardrail de entrada precede al modelo,
   el de salida recibe el valor final y los de tool comprueban los argumentos
@@ -882,7 +938,10 @@ piezas opt-in: recorte de resultados, aviso de repetición, catálogo diferido, 
   o un Nx Serving del host. Nx es opcional y su ausencia se indica al
   construir el adaptador. El serving inline se ejecuta en la tarea del
   clasificador. Un proceso registrado puede terminar su lote después del
-  plazo del llamante. El adaptador Nx declara uso desconocido.
+  plazo del llamante. Si se recibe una decisión válida ya caducada,
+  `:deadline_exceeded` conserva su uso. Si la espera termina sin respuesta,
+  `:result_unconfirmed` conserva la incertidumbre. El adaptador Nx declara
+  uso desconocido.
   El guard y la tool de un run vivo ocupan una
   admisión por inferencia y su uso entra una vez en el árbol. El guard y la tool del clasificador
   reservan y liquidan el presupuesto monetario heredado por inferencia.
@@ -890,12 +949,8 @@ piezas opt-in: recorte de resultados, aviso de repetición, catálogo diferido, 
   Los guards de ventanas y de tools requieren un proyector al construirse.
   Eval lleva el uso al informe del
   evaluador. Flow consume una etiqueta confirmada por el host.
+  El chat generado permite clasificar una petición en el host antes de admitirla.
   En C7, `Classifier.tool/2` registra el intento y el resultado como efecto
-
-  de tool. La admisión rechaza guards clasificadores inline. Un efecto
-  incierto requiere conciliación. El chat generado permite clasificar una
-  petición en el host antes de admitirla.
-
   de tool. Conciliar una etiqueta no repone las métricas de una inferencia
   que no las informó. La admisión rechaza guards clasificadores inline. Un efecto
   incierto requiere conciliación.
@@ -905,6 +960,8 @@ piezas opt-in: recorte de resultados, aviso de repetición, catálogo diferido, 
   tripwire y Eval su score. Judge conserva las opciones de revisor de texto
   y admite `classifier:` con las etiquetas `"allow"`, `"deny"` y `"ask"`
   opcional. El validador clasificador ocupa una petición del árbol vivo.
+  Un fallo de admisión por cuota o presupuesto detiene la validación incluso
+  con `on_error: :accept`. Esa opción cubre fallos ordinarios del revisor.
   `Judge.Approval` decide sobre la bandeja C7 desde el host.
 
 - Una sola proyección del retorno guardado oculta el valor antes del veredicto
@@ -953,11 +1010,27 @@ piezas opt-in: recorte de resultados, aviso de repetición, catálogo diferido, 
   La espera consume el plazo del run y una plaza tardía no inicia admisión.
   El límite no altera el orden observable de retornos ni el CAS de intent.
   C7 retiene el override del run y permite actualizarlo al reanudar.
+- Los temporizadores de herramientas y actores solo se arman para plazos
+  alcanzables en el reloj monotónico de esta VM. Se aplica antes cualquier
+  plazo efectivo más corto del run. Se arman con el instante absoluto
+  comprobado. Para esperas superiores a 4.294.967.295 ms la propia tarea
+  instala el temporizador de respaldo al arrancar.
 - `deftool`/`tool_plain` derivan el esquema del typespec: todos los parámetros son requeridos, los rangos literales dan `minimum`/`maximum`, `byte()`=0..255, `nonempty_list` da `minItems: 1` y un mapa literal con átomos da propiedades requeridas y `additionalProperties` abiertas. Se conservan las guardas `when`, sin reflejarlas, y el `@doc` se captura al compilar.
 - OutputLimit, RepeatGuard y Search son capabilities opt-in: el núcleo no trunca ni bloquea.
 - `tools: {:except, names}` evita que una tool añadida después escape a un filtro por lista.
 - Search clasifica en local: nombre ×3 más descripción, después nombres de argumentos y después sus descripciones. Acepta nombres exactos separados por comas o espacios y sugiere hasta 200 si no encuentra nada. Si OutputLimit acorta su resultado, recalcula desde la consulta registrada. Sin embeddings.
 - Judge usa un veredicto de una línea en texto, válido con cualquier modelo. Un formato inválido recibe un recordatorio con el estado de modelo devuelto. El validador usa `run_child/4`; el aprobador ejecuta un run separado dentro del timeout de la tool.
+  La raya que separa la etiqueta de la explicación se reconoce como una
+  secuencia UTF-8 completa. Una flecha o un espacio de ancho cero pegados
+  a la etiqueta invalidan el veredicto.
+  La marca de cierre de Markdown debe respetar ese mismo límite. Para
+  conceder permiso, la etiqueta ALLOW y su explicación ocupan una sola línea.
+  Lo mismo se aplica a PASS en el formato que empieza con la etiqueta.
+  Se comprueba la respuesta completa antes de acortar la explicación.
+  Una segunda decisión incompatible consume el reintento de formato.
+  Se reconocen signos de puntuación y símbolos entre etiquetas, incluso
+  cuando contienen marcas de combinación. La regla se aplica al principio
+  de la explicación o tras una indicación explícita de veredicto.
 - Ordenación: `[search, compaction]`, RepeatGuard después de compaction y OutputLimit **antes** de las capabilities cuyo `after_tool_call` necesita el resultado completo (los after corren en orden inverso).
 - Opciones: un único helper interno, `ExAgent.Options`, sustituye a `Keyword.validate`, `Options.unique`+`struct!` y `struct!` sueltos; la precedencia se expresa con `Keyword.merge/2`.
 
@@ -1197,6 +1270,12 @@ umbral antes de emitir la alerta. La entrega puede perderse tras un corte.
 - El run adopta la misma clasificación para una respuesta incompleta y el
   `RequestError{reason: {:incomplete_response, f}}` de un adapter (§4).
   La respuesta entra en replay como un nuevo terminal.
+- Se comprueba la estructura del terminal antes de grabarlo o ejecutar sus
+  tools. La respuesta y sus partes son structs completos. El texto y los
+  nombres son UTF-8 y los metadatos de cada parte son mapas. Las validaciones
+  de argumentos, IDs y uso mantienen sus fronteras. Una respuesta parcial
+  mal formada en un error conserva la evidencia de respuesta y el uso
+  disponible, sin habilitar un reintento de Fallback.
 - `request_stream/4` es opcional y devuelve `Enumerable | {:error, _}`. Eventos: `{:text_delta, bin}`, `{:thinking_delta, bin}`, `{:usage, %Usage{}}` (snapshot acumulado que sustituye al anterior, no un delta) y `{:tool_call_delta, %{index, name | nil, fragment}}`, este último solo con `params.tool_call_deltas`. Siempre hay exactamente un terminal: `{:response, resp, model}` o `{:error, r}`.
 - El dispatch del stream normaliza los casos anómalos dentro de `RequestError`: un evento ajeno da `:invalid_stream_event`, un final sin terminal da `:incomplete_stream` y la falta de callback da `{:unsupported, :streaming}`. Un halt cierra la fuente.
 - `model_name/1` y `system/1` son obligatorias, locales y rápidas. Si fallan al abrir el ámbito, el run devuelve `{:model_request_failed, %RequestError{reason: :invalid_model_identity}}` sin contar ninguna petición.
@@ -1344,6 +1423,16 @@ umbral antes de emitir la alerta. La entrega puede perderse tras un corte.
 - ReqLLM marca `Usage.accounting` v1 con `source: "req_llm"` y `quality: "normalized"`. El coste en USD del proveedor se convierte una vez a céntimos estimados.
   - Stock rellena con cero los contadores omitidos: una dimensión es `available` solo con evidencia (el flag `usage_reported` de stock: input/output en todos los wires, cache en Anthropic; si no, un conteo de cache positivo). Reasoning exige el detalle del proveedor (Responses `output_tokens_details.reasoning_tokens`, o en Chat un conteo distinto de la completion entera, que stock infiere); en Anthropic nunca. Sin evidencia, `unavailable` y nil.
   - Semántica por perfil: input `inclusive` en Chat, OpenRouter, Responses y Gemini, `exclusive_cache` en Anthropic; el output incluye el reasoning (en Gemini, `candidates + thoughts`). `:text_v1` conserva la de stock (desconocida si falta).
+  - Un informe acumulado necesita al menos una medida de entrada o salida
+    con cobertura disponible o parcial para invocar de nuevo el estimador
+    del host. Un valor numérico sin cobertura conserva el subtotal previo
+    para comprobar el presupuesto. Un cero medido sí puede sustituirlo.
+  - Al sumar importes se mantiene el orden y la aritmética habituales.
+    Solo si la suma desborda la coma flotante se convierte a céntimos
+    enteros, redondeando hacia arriba la fracción que no se puede representar.
+    Si desborda el cálculo de la tarifa por millar, se conservan los
+    céntimos enteros de cada dirección como subtotal parcial hasta el
+    máximo representable. El presupuesto estimado sigue comprobándose.
   - Un coste calculado con una dimensión facturable `unavailable` es `partial` (`cents` nil, `subtotal_cents` conservado); sin ninguna dimensión facturable `available` es `unavailable` (stock tasaría a cero lo no informado). La cache no se factura si el input es inclusivo y el catálogo no tiene tarifa de cache. Un cargo informado por el proveedor (OpenRouter `cost`) sigue `available`.
 
 *Models.Fallback.*
@@ -1434,6 +1523,8 @@ umbral antes de emitir la alerta. La entrega puede perderse tras un corte.
 - Límites postdecode del stream: 4096 chunks, 64 KiB por chunk y 1 MiB en total (`external_size`), con una delta sin ACK. No hay cota predecode ni backpressure de extremo a extremo.
 - Unos `provider_options` por defecto no vacíos (en la config de la app o en `extra`) rechazan con `{:unsupported_options, :provider_defaults}`: eludirían la allowlist y el binding.
 - Anthropic reenvía `thinking` con su `signature` y `redacted_thinking` con su `data` byte a byte desde la continuación, con el mismo `tool_use.input`. `:text_v1` explícito sobre Anthropic conserva el guard 2.x (sin thinking ni historial con Response).
+  La continuación v5 excluye las copias nativas de bloques y de la estructura
+  de mensaje que ReqLLM puede adjuntar como metadatos de reproducción.
 - Los perfiles ReqLLM con `reasoning_binding: :prefix` verifican la proyección
   final de cada intento. La respuesta almacena huellas de instrucciones,
   tools, formato, mensajes y cadena de bloques en `message_metadata` v5. Un
@@ -1476,6 +1567,9 @@ umbral antes de emitir la alerta. La entrega puede perderse tras un corte.
 - Un terminal incompleto tiene prioridad sobre un fallo de proyección. Si el
   contenido queda fuera, se conserva el uso stock disponible. Un cierre SSE
   requiere evidencia de finish en un chunk público para aceptar éxito.
+- Una marca de tiempo explícita requiere un `DateTime` completo con campos
+  válidos. Una cita opcional mal formada se descarta sin perder otras
+  citas válidas que quepan en los límites.
 - El uso es normalizado con cobertura y el coste es una estimación en céntimos. El modo `estimated` es opt-in y exige un `request_limit` finito.
 - Fallback es un Model y cuenta una admisión por petición. Solo reintenta fallos sin salida; los de transporte son opt-in porque el proveedor puede haberlos cobrado.
 - Cambiar de modelo a mitad de conversación exige `foreign_history: :portable` explícito.
@@ -1917,6 +2011,12 @@ Los estados de Server, Session y Jobs derivan `Inspect` solo con ids y estado:
 los informes de caída de OTP 27+ imprimen los argumentos del stacktrace, que
 `format_status/1` no filtra. Una llamada desconocida responde
 `{:error, :unsupported_request}` (Session: `{:error, :invalid_command}`).
+El estado interno de ExecutionScope también limita `Inspect`. Los
+resúmenes de OTP omiten las claves de metadatos de Server y Session, y
+los workers que manejan contenido omiten estado privado, mensaje, log y
+motivo en su proyección. La inspección directa del proceso, las trazas
+de callbacks del host y los diagnósticos de dependencias requieren los
+controles de acceso del operador.
 Las páginas de eventos reutilizan el buffer acotado; Session lo activa bajo demanda
 en el arranque. Las claves nuevas de los mapas v1 son aditivas.
 
@@ -2017,7 +2117,10 @@ OpenTelemetry opt-in) va en paralelo a los eventos y no los sustituye.
     El host guarda la clave y la entrada. Conserva el `request_id` si lo aporta.
     Tras un acuse perdido correlaciona el turno con los IDs del recibo.
     C7 reclama el recibo en el Store del ámbito. Solo el ganador del alta
-    puede encolar o iniciar el run. Los eventos de cola y cancelación
+    puede encolar o iniciar el run. Si el dueño cae tras confirmar el
+    recibo y antes de crear el registro C7, el nuevo dueño conserva
+    el recibo y no inicia la petición al leerlo. Una lectura sin registro
+    C7 también es compatible con un alta en curso. Los eventos de cola y cancelación
     incluyen el ID reservado en `run_id` y `root_run_id`.
   - `Server.turns/2` proyecta el turno activo o pausado y la cola con sus
     IDs, clave de admisión si se conoce y estado. El dueño lee hasta
@@ -2483,6 +2586,11 @@ consumida y compara el saldo del Budget con el uso y el coste estimado.
   y confianza al contenido de la solicitud. Un acuse perdido se recupera
   con el mismo comando. La inferencia es externa al run pausado y una
   inferencia incierta queda en la bandeja para resolución explícita.
+  La espera del reloj del Store consume el tiempo de revisión restante.
+  Un plazo vencido durante esa espera impide revelar la solicitud.
+  El modelo de aprobación y su recordatorio comparten una tarea supervisada
+  y un plazo absoluto. Al vencer se conserva la solicitud pendiente. El
+  clasificador hereda el mismo límite absoluto antes de admitir la petición.
 - `Continuation.Record` (interno, `@moduledoc false`): envelope, validación, límites, JSON canónico v1 y digest.
 - `Continuation.Transition` (interno): valida el comando, comprueba los recibos
   antes del CAS y certifica el registro resultante. `Lifecycle`, `Checkpoints`,
@@ -2839,6 +2947,14 @@ Los registros sin clase se leen como `:write`. Los intentos históricos
 pueden carecer de clave. La conciliación por callback requiere que el
 despacho ya llevara esa clave y el binding coincida con la tool actual.
 
+La certeza de una escritura no se extiende a la petición de modelo que la
+sigue. Si cae el nodo después de confirmar la escritura y antes de recibir
+esa respuesta, el trabajo puede necesitar recuperación aunque el efecto
+externo ya conste en el diario. El ensayo de tres nodos comprueba juntos
+el estado C7 `:uncertain`, el estado del trabajo `:recovery_required` y la
+identidad de la escritura. La respuesta inicial solo acredita su propia
+petición.
+
 Los terminales de Composition y Flow ofrecen la referencia pública
 `:continuation` para leer el resultado con `resume/3`.
 
@@ -3080,6 +3196,10 @@ solo guardan snapshots de Session; el envelope atómico no admite la clase `:ses
   del checkpoint, el Writer lo omite antes de enviar el CAS.
 - Comando: `record_id`, `operation`, `operation_id`, `actor_id` y `payload`. El digest es
   SHA-256 del JSON canónico v1 (claves ordenadas; 1 ≠ 1.0) de `{key, expected, command}`.
+  Para comprobar el límite de 8 MiB se valida UTF-8, se normalizan las
+  claves y se miden directamente los bytes del JSON estricto con sus
+  escapes. Ordenar las claves conserva la longitud. El digest sigue
+  usando la representación canónica.
   El recibo guarda `digest`, `revision`, `operation`, `actor_id`, `attempt_id`,
   `continuation_id`, `run_id` y `state`.
 - Approval v1: `id`, `run_id`, `call_id`, `tool_name`, los args efectivos tras los hooks,
@@ -3564,6 +3684,13 @@ y `max_result_bytes` y `max_branch_result_bytes` en 1..65 536 (por defecto 64 Ki
 Una definición inválida lanza `ArgumentError`. Las opciones de `run`/`resume`
 son las de Composition.
 
+El Writer supervisa las tareas de `input/2`, `select/1` y `merge/1` y conserva
+la capacidad de renovar la reserva. Se aplica el plazo más corto de la raíz,
+del intento y, para `input/2`, del paso. El Writer descarta respuestas tardías
+y termina la tarea si vence un plazo o pierde la reserva. La función debe ser
+pura y recibir sus datos sin depender del proceso llamante. Un selector o
+merge admitido que se interrumpe requiere recuperación explícita.
+
 La variante `:map` recibe un `:template` sin mapper y un `:max_items`
 de 1..32 (por defecto 32). `run/3` toma una lista de elementos con ID único y
 valor JSON. El CAS de creación fija el manifiesto, el orden y la plantilla.
@@ -3698,7 +3825,10 @@ Store supervisado.
 El host supervisa un proceso por ámbito y fija sus tools de envío y consulta a ese proceso.
 Para un dueño activo de Conversations, el destino del aviso es `Conversations.via/2`.
 `start(jobs, name, fun/0, notify: fn job -> _ end, timeout:)` devuelve `{:ok, Job}` o
-`{:error, :busy | :unavailable | {:delivery_unconfirmed, id}}`. `status/2` y `wait/3` devuelven
+`{:error, :busy | :job_id_in_use | :unavailable | {:delivery_unconfirmed, id}}`.
+Un ID explícito permanece reservado mientras se retiene su trabajo o
+se ejecuta su notificación, incluso tras expulsar el resultado.
+`status/2` y `wait/3` devuelven
 `{:ok, Job}` o `{:error, :not_found | :unavailable}`. Ambos backends
 usan `status/2` para una lectura y `wait/3` para un presupuesto entero en
 `1..4_294_962_295` ms. `cancel/2` devuelve
@@ -3830,6 +3960,12 @@ intentos de cada caso), `simulation` (uso cualificado del usuario) y `grading`
 (la suma de los `grading`, o `nil`). Los avisos en `warnings` incluyen
 (`{:judge_same_model, evaluador}` si el modelo del evaluador tiene el `{system, name}` del
 modelo de un target `%ExAgent{}`, o de cualquier modelo de su `Fallback`).
+Los nombres y versiones se separan de los binarios que los contienen antes
+de lanzar los intentos. El worker entrega al informe la salida y el error
+sin retener porciones de un búfer mayor. Cada evaluador hace lo mismo con
+su explicación antes de esperar al resto. Los evaluadores siguen recibiendo
+el resultado completo. La proyección JSON y la lectura de v1 separan también
+las vistas previas del documento que las contenía.
 `Report.compare/2` conserva deltas descriptivos de suite y nombres comunes.
 Exige una huella verificada e igual en ambos lados para calcular cambios
 puntuales, el intervalo y las regresiones significativas de `beta_paired_v1`.
@@ -3944,6 +4080,9 @@ vuelta de la cola sin trabajo pendiente antes de verificar la plaza libre.
   ese terminal. Las tools y callbacks inciertos conservan el bloqueo.
 - El selector y el merge tienen un ACK de admisión previo al callback y otro de resultado. Una caída entre ambos deja el estado incierto y nunca vuelve a ejecutar el callback.
 - Al reanudar, la autoridad es la intersección de la original y la actual. Los plazos y presupuestos no se amplían, y un presupuesto finito abandonado sigue agotado.
+  En Frame10 y Frame11, cada nodo activo conserva el menor de su plazo
+  lógico actual y el UTC persistido. Las nuevas hojas heredan ese límite
+  aunque la conversión entre los dos relojes redondee hacia arriba.
 - La pausa solo se publica tras el ACK y el DOWN de todos los workers. Una aprobación abre un drenaje común: no arranca ramas en cola y termina las ya admitidas.
   `flow_approval_drain_test.exs` comprueba el drenaje con ambas ramas admitidas.
   Retiene una rama hasta observar la pausa o el fallo de la otra.
@@ -3987,8 +4126,10 @@ vuelta de la cola sin trabajo pendiente antes de verificar la plaza libre.
 - `mix exagent.eval` sale con 2 ante opciones inválidas, errores de replay o
   grabación y un baseline sin pares comprobados. Sale con 1 por un gate
   ejecutado con resultado negativo. `Report.from_map/1` lee v1 con tablas
-  explícitas, exige unicidad de `{case, attempt}`, recalcula los pases y
-  comprueba la fiabilidad guardada.
+  explícitas, exige unicidad de `{case, attempt}` y de evaluador por intento,
+  recalcula los pases y comprueba la fiabilidad guardada. Cada nota debe
+  concordar con algún umbral declarado para su evaluador. Los diagnósticos
+  v1 solo conservan el tipo, el proveedor y el estado HTTP cuando proceden.
 - `--output` escribe el informe en el formato elegido. JSON y JUnit
   dejan stdout para el informe y llevan los diagnósticos a stderr.
 - `Report.to_map/2` omite extractos y escribe razones nulas por defecto.
@@ -4005,11 +4146,23 @@ vuelta de la cola sin trabajo pendiente antes de verificar la plaza libre.
 - Flow tiene formato propio (`flow_definition_version`, Frame11) separado de la secuencia. Motivo: un lector de secuencias no debe aceptar semántica paralela por accidente.
 - No se redirige un Flow pasado a `Composition.run`. Motivo: una sola forma de iniciar cada flujo.
 - El selector, el merge y el mapper son funciones puras y versionadas, y los efectos van en tools. Motivo: los efectos de tools quedan registrados con su intención, su resultado y la aprobación (C7).
+- Las entregas de entrada y combinación y el resultado público del flujo
+  separan los fragmentos de sus búferes de origen. La misma regla rige al
+  proyectar un registro ya completado.
 - La entrada de cada rama es siempre el input raíz. Motivo: sin aristas de salida previa no hace falta mapear entradas de grafo.
 - `error_phase` se proyecta desde el `host_error` confirmado, con mensajes fijos. Motivo: diagnosticar sin persistir excepciones ni argumentos.
 - Delegar es una composición válida y la mensajería OTP entre Servers es su complemento. No hay cadena fija de investigador, trabajador y revisor.
 - La [coordinación de entidades por eventos](../guides/recipes/framework-integrations.md#coordinate-a-long-lived-entity-from-domain-events) es una integración del host. El Repo de la aplicación es dueño del estado, los recibos de entrada y los timers de negocio. `Jobs.Durable` participa en la transacción de admisión y C7 conserva la autoridad sobre sus tools. El host confirma al broker tras el commit y concilia los efectos externos que despacha.
 - `Coordination.Actors` ofrece supervisión lógica local optativa. El contrato de ChatApp con Jido 2.4.0 cubre señales, ciclo de vida de hijos, fuentes, aislamiento, calendario e hibernación. `Coordination.Actor` reserva una plaza por ejecución admitida en `Jobs` hasta el consumo del resultado o la salida del destino. Tras una caída, la entrega requiere una encarnación activa al terminar el job. Una parada explícita retira la identidad. La compuerta FIFO limita las señales admitidas y aplica un plazo común a admisión y espera. El estado del actor y el diario de un trabajo C7 tienen ciclos de vida distintos. La política candidata de reinicio de raíces, clientes e hibernación automática figura en §12, R1.
+- Las señales usan los campos declarados en `Signal`. Las extensiones pertenecen a los metadatos. La entrega comprueba la estructura y la hora UTC. `strip_content/1` conserva solo los campos del sobre y los metadatos de correlación.
+- `Bus.await/3` devuelve `:check_failed` si falla la comprobación o el
+  predicado de una señal publicada. El fallo local de esa espera conserva
+  la telemetría del Router y permite entregar a otros suscriptores.
+- El calendario del actor acepta hasta 128 etiquetas distintas. Una directiva de temporizador inválida conserva la entrada anterior y devuelve `:directive_failed`. El códec JSON del estado comprueba la unicidad de claves antes de escribir y antes de entregar los datos al lector del host.
+- Las esperas positivas de un actor toman como base el primer milisegundo
+  monotónico completo a partir de la lectura del reloj. El cero conserva
+  la entrega inmediata. Un retroceso del reloj civil puede volver a
+  seleccionar un instante de calendario.
 - Jobs es volátil y está separado del loop y del Server. Motivo: persistirlo exigiría un contrato de reanudación de efectos que no existe.
 - Un agente en segundo plano que pausa termina el job como `:failed` y remite a su continuación. Motivo: un estado `:paused` sugeriría que Jobs puede reanudarlo.
 - Las opciones de `agent_tool` usan la validación de `ExAgent.run/3`: las estáticas al construir y las dinámicas antes del alta.
@@ -4067,6 +4220,11 @@ permisos y continuación.
   `Catalogue` gestiona descubrimiento, caché y candados. `ToolCall`
   construye las tools y proyecta los resultados, las tareas y los
   formularios de entrada.
+- En las pruebas de cierre stdio se comprueba por separado la salida del
+  propietario, la señal `:DOWN` del puerto y su desaparición de `Port.info/1`.
+  En OTP 28 y 29 la última puede llegar después de las dos primeras. La
+  espera es acotada y la propia prueba nunca cierra el puerto para cumplir
+  esa condición.
 
 **Contrato público.**
 
@@ -4163,6 +4321,10 @@ permisos y continuación.
   `-32602` en julio. Un fallo de política devuelve `-32603` fijo. La
   saturación del pool devuelve `-32000`. El Plug sirve POST con
   `Cache-Control: no-store`. [Guía](../guides/mcp.md#authorize-the-catalogue-per-principal)
+- Ambos perfiles HTTP requieren que `Accept` ofrezca JSON y SSE con peso
+  positivo. El servidor separa los rangos solo en las comas exteriores
+  y entrega cada rango a `Plug.Conn.Utils.media_type/1` antes de leer
+  el cuerpo. Respeta las comillas escapadas y los campos repetidos.
 - `Client.start_link`:
   - stdio: `:command`, `:args`, `:env` y `:environment_policy` (`:isolated` por defecto, o `:inherit`), además de `:cd`. El cliente abre la ruta ejecutable directamente. El host resuelve un nombre con `System.find_executable/1` y comprueba la ruta y el directorio ante `{:stdio_spawn_failed, :enoent}`.
   - HTTP: `transport: :streamable_http`, `:url`, `:control_timeout` (1000) y límites `max_*`. El host elige `:finch` (HTTP/1, de la app) y `:headers` estáticas o `:headers_provider` con conexión directa Mint.
@@ -4445,6 +4607,151 @@ Reabrir uno exige una entrada en el registro de decisiones.
   [Roadmap](../development/roadmap.md)
 
 ## 12. Registro de decisiones
+
+### 2026-12-12 — Plazos de las hojas creadas después de una pausa
+
+Al adjuntar el quinto paso de una secuencia reanudada, el plazo del hijo
+excedió en un milisegundo el de la raíz guardada. El validador rechazó
+`step_input` correctamente. La conversión de UTC al reloj monotónico y
+de vuelta a UTC depende del instante de lectura de ambos relojes.
+`ExecutionScope` conserva el límite UTC original al restaurar la raíz,
+las ramas y los delegados activos, y mantiene cualquier plazo más corto
+del host. No se añade tolerancia al validador. El formato, el presupuesto
+de tiempo activo y la renovación de la reserva se mantienen.
+
+### 2026-12-12 — Revisión y evaluación
+
+- `ALLOW→DENY` despachó una herramienta porque el patrón aceptaba el
+  primer byte de la raya. Se compara el carácter completo. Contradicciones
+  como `ALLOW, DENY` o `PASS / FAIL` y veredictos de varias líneas activan
+  el reintento de formato. Se admite una explicación libre. Una segunda
+  respuesta inválida conserva la política de escalado o deja pendiente la
+  aprobación persistida. No se recalculan decisiones anteriores.
+- El revisor de herramientas ejecuta el modelo en una tarea vigilada. El
+  plazo cubre ambos intentos e incluye la espera del reloj del Store.
+  Tras liquidar una clasificación se vuelve a comprobar el vencimiento
+  para impedir que una respuesta tardía autorice una acción.
+- Un fallo de admisión por cuota o presupuesto no se beneficia de
+  `on_error: :accept`. Para exigir un veredicto se usa `on_error: :fail`.
+- Eval reconoce el punto dentro del énfasis en la última línea del modo
+  con razonamiento. Las nuevas reglas de puntuación exigen la revisión 2.
+  `Report.compare/2` separa las huellas verificadas de revisiones distintas
+  en `changed_cases`. Regenerar las referencias afectadas. Una respuesta
+  encontrada en la grabación no avanza el modelo en `--record-missing`.
+- Los informes v1 conservan los errores de migración, formato y definición
+  con los campos que admite el lector. Se rechazan notas repetidas,
+  estados incoherentes y contadores medidos sin valor.
+
+### 2026-12-12 — Autorización y despacho de herramientas
+
+- Los globs de permisos cubren el nombre completo, incluidos los saltos
+  de línea. Un fallo del motor de patrones deniega el acceso.
+- Una petición en el buzón del dueño podía conceder el despacho a una
+  tarea muerta. Un indicador atómico por llamada arbitra el despacho y
+  el vencimiento. Si una tarea muere antes se informa `:not_executed`.
+  Tras el despacho se conserva la incertidumbre, el consumo observado y
+  la evidencia para conciliar una escritura. Las muertes externas se
+  distinguen de los vencimientos incluso sin límite de heap.
+- Mil salidas abruptas dejaban mil temporizadores activos hasta una hora.
+  El temporizador ahora observa la tarea y se libera cuando termina.
+  El respaldo de los plazos que exceden el límite de espera de la VM se
+  arma al empezar la tarea para evitar que un arranque tardío desborde el reloj.
+- Una lectura de una herramienta sin modelo conserva el recibo anterior
+  si se rechaza el reintento. Los mapeos de argumentos y compensaciones
+  se someten al plazo común. Comprobar los recibos de compensación.
+
+### 2026-12-12 — Coordinación durable y trabajos
+
+- Calcular una entrada dentro del Writer impedía renovar la reserva.
+  Las entradas de pasos, los selectores y las combinaciones se ejecutan
+  en tareas vigiladas. Pasar los datos explícitamente y mantener puras
+  esas funciones. Se comprueba la reserva y el plazo antes de aceptar
+  el retorno. Una entrada sin confirmar puede recalcularse. El selector
+  o la combinación ya admitidos quedan pendientes de resolución.
+- C7 mide el tamaño del comando ya normalizado con el `iodata` de Jason.
+  Se evita una segunda codificación ordenada en cada turno. El límite
+  de 8 MiB y el cálculo canónico de las huellas se mantienen.
+- Jobs conserva el ID hasta que sale el notificador. Expulsar el resultado
+  antes permitía que una notificación tardía alterase otro trabajo.
+  Las consultas al registro de Jobs y del limitador respetan el plazo.
+- Una petición de modelo iniciada puede continuar al perder la reserva.
+  Tras una escritura confirmada se concilia la petición pendiente con
+  la respuesta original. Una respuesta posterior del trabajador anterior
+  no sustituye el estado confirmado. Se conservan los formatos de Jobs
+  y de las continuaciones.
+
+### 2026-12-12 — Respuestas de modelos y extensiones
+
+- Una parte inválida podía dejar pasar herramientas de la misma respuesta.
+  Se valida el conjunto antes del despacho. El error ordinario es
+  `:invalid_model_result`. Una ejecución persistida conserva
+  `:invalid_checkpoint_response`, la omisión y la intención pendiente.
+  Los finales incompletos conservan su motivo. Los mensajes con
+  `payload_omitted` siguen siendo legibles en el historial pero no se
+  ejecutan ni se reproducen como evidencia completa.
+- Los hooks preservan los roles y tipos de los campos de solo lectura.
+  La selección usa el inventario original para mantener sus validadores.
+  Cada error de forma se atribuye al hook que produjo el valor.
+- Las fechas ISO se comprueban antes de convertirlas, incluso en UTC.
+  El historial conserva el instante cuando la precisión de presentación
+  o los segundos del desfase harían perder información. Una cita inválida
+  no descarta las demás.
+- El perfil Anthropic conserva el razonamiento firmado y el oculto cuando
+  ReqLLM proporciona los metadatos de reproducción. Se mantiene la versión
+  oficial de la dependencia y el formato v5.
+
+### 2026-12-12 — Uso, presupuestos y entrega de resultados
+
+- Un cambio de alias de contador en una actualización acumulativa sustituye
+  la última medida. La omisión posterior conserva el subtotal como parcial.
+  Dos ceros sin cobertura permitían volver a tasar el consumo y reabrir el
+  presupuesto. Se exige una medida nueva de entrada o salida para tasarlo.
+  Se admite un cero medido. OpenTelemetry comparte las mismas reglas.
+- La suma de importes puede desbordar la coma flotante y detener el proceso
+  contable. En ese caso se usan céntimos enteros redondeados hacia arriba.
+  Si el cálculo de la tarifa plana desborda, se conserva un subtotal parcial
+  para la comprobación del presupuesto. Eval usa la misma suma.
+- La salida del trabajador podía ocultar un resultado ya recibido si quedaba
+  un evento de herramienta pendiente. El guardián entrega ambos en orden.
+  Los resultados retenidos después de la decodificación liberan los búferes
+  de origen. Se conserva el límite documentado de retención del host.
+- Las proyecciones de estado OTP excluyen el modelo, la petición y las claves
+  de metadatos del host. Para la consulta operativa se mantiene Runtime v1.
+
+### 2026-12-12 — Señales y actores
+
+- Un sobre incompleto podía detener el Journal y borrar su historial.
+  Se validan los campos de Signal, el instante y `:traceparent` antes de
+  encolar el lote. El fallo de un predicado en `Bus.await/3` produce
+  `:check_failed` y se conserva la entrega a las demás suscripciones.
+- Redondear el inicio hacia abajo permitía repetir una ejecución de cron.
+  La espera positiva cubre el intervalo entero. Un reemplazo inválido
+  conserva el temporizador anterior. La restauración comprueba las
+  etiquetas y el máximo de 128 temporizadores antes de reclamar la fila.
+  El códec v1 rechaza claves JSON repetidas antes de llamar al lector
+  del host. Corregir colisiones antes de importar estados externos.
+
+### 2026-12-12 — Negociación HTTP de MCP y mínimo de Plug
+
+Plug 1.20.5 perdía el parámetro `q=0` tras una comilla escapada. Se
+obtuvo 200 en vez de 406 incluso tras corregir la separación de rangos
+en ExAgent. Se exige Plug 1.20.6 cuando el host lo instala. El servidor
+mantiene la comprobación de los dos tipos de
+[Streamable HTTP](https://modelcontextprotocol.io/specification/2025-06-18/basic/transports#streamable-http).
+Una coma dentro de un parámetro no ofrece un segundo tipo. El peso
+`1.` equivale a `1` según [RFC 9110 §12.4.2](https://www.rfc-editor.org/rfc/rfc9110.html#section-12.4.2).
+La versión y el protocolo MCP no cambian.
+
+### 2026-12-12 — Dependencias de los consumidores
+
+El lock del proyecto no se aplica al instalar desde Hex. El manifiesto
+exige HPAX 1.1.1 y declara Decimal como dependencia directa de
+`Tool.JSON` y `UsageLimits.Money`. Sin Ecto, Zoi permitía Decimal 2.4.1.
+Se admite Decimal 3.1.2 y se excluye la regresión de 3.2.0. El núcleo y Ash
+excluyen Igniter 0.8.1 a 0.8.3 sin hacerlo obligatorio. Las pruebas del
+TAR comprueban también los rangos de las dependencias opcionales.
+Ver [dependencias](../development/dependencies.md) y
+[migración](../guides/migration.md#upgrade-from-320-to-321).
 
 ### 2026-12-07 — Resolución sin colisión de la tabla de checkpoints de actor en `ExAgent.Migration` v2 (R1/R2)
 

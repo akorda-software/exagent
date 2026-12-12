@@ -91,10 +91,11 @@ defmodule ExAgent.Coordination.Signal.CloudEvent do
   end
 
   defp attributes(%Signal{} = signal) do
-    strings = [signal.id, signal.subject, signal.correlation_id, signal.causation_id]
-
     if Signal.valid?(signal) and text?(signal.source) and match?({:ok, _}, URI.new(signal.source)) and
-         Enum.all?(strings, &(is_nil(&1) or text?(&1))),
+         Enum.all?(
+           [signal.id, signal.subject, signal.correlation_id, signal.causation_id],
+           &(is_nil(&1) or text?(&1))
+         ),
        do: :ok,
        else: {:error, :invalid_attribute}
   end

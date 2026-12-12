@@ -527,6 +527,31 @@ defmodule ExAgent.FlowRuntimeTest do
     for pid <- [a, b, cc, dd], do: refute(Process.alive?(pid))
   end
 
+  test "a merged result releases the original buffer on delivery and inspection", c do
+    flow =
+      Flow.new(
+        id: "sliced-merge",
+        version: "1",
+        kind: :parallel,
+        steps: [branch("A", agent(["A"]))],
+        merge_version: "1",
+        merge: fn _ ->
+          value = binary_part(:binary.copy("z", 2_200_000), 100, 110)
+          {:ok, %{"value" => value}}
+        end
+      )
+
+    assert {:ok, result} = Flow.run(flow, "root", continuation: c.config)
+    assert {:ok, inspected} = Flow.resume(flow, result.continuation, continuation: c.config)
+    assert inspected == result
+
+    for r <- [result, inspected] do
+      value = r.output["value"]
+      assert value == String.duplicate("z", 110)
+      assert :binary.referenced_byte_size(value) == byte_size(value)
+    end
+  end
+
   for delta <- [0, 1] do
     @tag delta: delta
     test "merged portable result bound exact/+1 #{delta} has data or marker, without replay", c do

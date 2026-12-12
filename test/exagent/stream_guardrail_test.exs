@@ -235,7 +235,12 @@ defmodule ExAgent.StreamGuardrailTest do
     parent = self()
 
     rule =
-      Guardrail.stream("phases", fn value -> send(parent, {:window, value}) && :ok end,
+      Guardrail.stream(
+        "phases",
+        fn value ->
+          send(parent, {:window, value})
+          :ok
+        end,
         max_bytes: 32,
         max_ms: 1_000
       )

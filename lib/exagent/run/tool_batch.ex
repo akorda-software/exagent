@@ -12,7 +12,7 @@ defmodule ExAgent.Run.ToolBatch do
   alias ExAgent.Continuation.{GuardrailEvidence, HandoffJournal, Writer}
   alias ExAgent.Observability.OpenTelemetry, as: Observability
   alias ExAgent.Run
-  alias ExAgent.Run.{CodeMode, Handoff, Loop, Output, Result, ToolExecution}
+  alias ExAgent.Run.{CodeMode, Handoff, Loop, Output, Result, ToolExecution, ToolTimer}
 
   @phase :exagent_tool_phase
 
@@ -364,7 +364,7 @@ defmodule ExAgent.Run.ToolBatch do
         if state.continuation do
           for {{:exit, :killed}, call} <- results,
               match?(
-                %Tool{effect: :write, max_heap_bytes: bytes} when is_integer(bytes),
+                %Tool{effect: :write},
                 ToolExecution.find_tool(state, call.tool_name)
               ) do
             Writer.interrupted_tool(state.continuation, state, call.tool_call_id)
@@ -542,7 +542,7 @@ defmodule ExAgent.Run.ToolBatch do
         {part, false, {:tool_execution_failed, call.tool_name, {:exit, reason}}}
 
       state.continuation_version in [10, 11] or MapSet.member?(dispatched, call.tool_call_id) ->
-        retain_capped_usage(state, call)
+        retain_interrupted_usage(state, call)
 
         {ToolExecution.interrupted_return(call), false,
          {:tool_execution_failed, call.tool_name, {:exit, reason}}}
@@ -557,20 +557,14 @@ defmodule ExAgent.Run.ToolBatch do
     end
   end
 
-  defp retain_capped_usage(%Run{continuation: nil} = state, call) do
-    case ToolExecution.find_tool(state, call.tool_name) do
-      %Tool{max_heap_bytes: bytes} when is_integer(bytes) ->
-        ExecutionScope.retain_uncertain_tool_usage(
-          state.execution_scope,
-          {state.model_request_id, call.tool_call_id}
-        )
-
-      _ ->
-        :ok
-    end
+  defp retain_interrupted_usage(%Run{continuation: nil} = state, call) do
+    ExecutionScope.retain_uncertain_tool_usage(
+      state.execution_scope,
+      {state.model_request_id, call.tool_call_id}
+    )
   end
 
-  defp retain_capped_usage(_state, _call), do: :ok
+  defp retain_interrupted_usage(_state, _call), do: :ok
 
   # Results stay in call order: groups preserve it, and run one after another.
   defp tool_batch_groups(calls, state) do
@@ -578,8 +572,9 @@ defmodule ExAgent.Run.ToolBatch do
     |> Enum.map(fn call ->
       tool = ToolExecution.find_tool(state, call.tool_name)
       heap = heap_options(tool)
-      timer_status = if heap, do: :atomics.new(1, [])
-      {{call, tool_timeout(tool, state.tool_timeout), heap, timer_status}, exclusive_tool?(tool)}
+
+      {{call, tool_timeout(tool, state.tool_timeout), heap, ToolTimer.new()},
+       exclusive_tool?(tool)}
     end)
     |> Enum.chunk_while(
       [],
@@ -608,20 +603,24 @@ defmodule ExAgent.Run.ToolBatch do
     max_timeout = entries |> Enum.map(&elem(&1, 1)) |> Enum.max()
     # Admission and effect each have the tool's timeout; each task arms its
     # own timers, and this bound only backs them up.
-    backstop = ExecutionScope.remaining_timeout(scope, 2 * max_timeout)
+    {stream_timeout, worker_backstop} =
+      ExecutionScope.remaining_timeout(scope, 2 * max_timeout)
+      |> ToolTimer.backstop()
+
     publish? = is_function(state.on_progress, 1) and is_nil(state.continuation)
 
     outcomes =
       entries
       |> Task.async_stream(
         fn {call, timeout, heap, timer_status} ->
+          ToolTimer.arm(timer_status, :batch, worker_backstop)
           outcome = execute_timed_tool(call, execute_call, scope, timeout, heap, timer_status)
           {call.tool_call_id, outcome}
         end,
         max_concurrency: concurrency,
         ordered: false,
         zip_input_on_exit: true,
-        timeout: backstop,
+        timeout: stream_timeout,
         on_timeout: :kill_task
       )
       |> Map.new(fn
@@ -636,13 +635,8 @@ defmodule ExAgent.Run.ToolBatch do
 
           {id, {:ok, result}}
 
-        # Without a heap override, the task's own timer sends the kill.
-        {:exit, {{call, _, nil, nil}, :killed}} ->
-          {call.tool_call_id, {:exit, :timeout}}
-
         {:exit, {{call, _, _heap, timer_status}, :killed}} ->
-          reason = if :atomics.get(timer_status, 1) == 1, do: :timeout, else: :killed
-          {call.tool_call_id, {:exit, reason}}
+          {call.tool_call_id, {:exit, ToolTimer.exit_reason(timer_status)}}
 
         {:exit, {{call, _, _, _}, reason}} ->
           {call.tool_call_id, {:exit, reason}}
@@ -670,7 +664,7 @@ defmodule ExAgent.Run.ToolBatch do
           execute_call.(call)
         after
           case Process.delete(@phase) do
-            {_, timer, _, _, _, _} -> :timer.cancel(timer)
+            {phase, timer, _, _, _, status} -> ToolTimer.finish(status, phase, timer)
             nil -> :ok
           end
         end
@@ -678,24 +672,9 @@ defmodule ExAgent.Run.ToolBatch do
   end
 
   defp arm_timer(phase, scope, timeout, remaining, timer_status) do
-    deadline = System.monotonic_time(:millisecond) + remaining
-    {:ok, timer} = kill_after(remaining, timer_status)
+    deadline = min(System.monotonic_time(:millisecond) + remaining, scope.deadline || :infinity)
+    timer = ToolTimer.arm(timer_status, phase, remaining)
     Process.put(@phase, {phase, timer, scope, timeout, deadline, timer_status})
-  end
-
-  defp kill_after(remaining, nil), do: :timer.kill_after(remaining)
-
-  defp kill_after(remaining, timer_status) do
-    task = self()
-
-    expire = fn ->
-      if Process.alive?(task) do
-        :atomics.put(timer_status, 1, 1)
-        Process.exit(task, :kill)
-      end
-    end
-
-    :timer.apply_after(remaining, :erlang, :apply, [expire, []])
   end
 
   @doc false
@@ -712,12 +691,15 @@ defmodule ExAgent.Run.ToolBatch do
   # (`:not_executed`), and one stopped later may have (`:unknown`).
   def dispatch(owner, batch_ref, call_id) do
     case Process.get(@phase) do
-      {:admission, timer, scope, timeout, _deadline, timer_status} ->
-        send(owner, {:exagent_tool_dispatched, batch_ref, self(), call_id})
+      {:admission, timer, scope, timeout, deadline, timer_status} ->
+        send(
+          owner,
+          {:exagent_tool_dispatched, batch_ref, self(), call_id, deadline, timer_status}
+        )
 
         receive do
           {^batch_ref, :dispatched, ^call_id} ->
-            :timer.cancel(timer)
+            ToolTimer.cancel(timer)
 
             case ExecutionScope.remaining_timeout(scope, timeout) do
               0 ->
@@ -761,16 +743,21 @@ defmodule ExAgent.Run.ToolBatch do
   @doc false
   def await_tool_batch(ref, monitor, calls, state, confirmed, dispatched, observe \\ nil) do
     receive do
-      {:exagent_tool_dispatched, ^ref, task, call_id} ->
+      {:exagent_tool_dispatched, ^ref, task, call_id, deadline, timer_status} ->
         # The owner's atomic read is the grant point, including requests that
         # were already waiting in its mailbox when another tool tripped.
         dispatched =
-          if state.tool_guardrail_stop && :atomics.get(state.tool_guardrail_stop, 1) == 1 do
-            send(task, {ref, :stopped, call_id})
-            dispatched
-          else
-            send(task, {ref, :dispatched, call_id})
-            MapSet.put(dispatched, call_id)
+          cond do
+            state.tool_guardrail_stop && :atomics.get(state.tool_guardrail_stop, 1) == 1 ->
+              send(task, {ref, :stopped, call_id})
+              dispatched
+
+            ToolTimer.grant?(task, timer_status, deadline) ->
+              send(task, {ref, :dispatched, call_id})
+              MapSet.put(dispatched, call_id)
+
+            true ->
+              dispatched
           end
 
         await_tool_batch(ref, monitor, calls, state, confirmed, dispatched, observe)
@@ -826,7 +813,7 @@ defmodule ExAgent.Run.ToolBatch do
   defp flush_tool_batch(ref) do
     receive do
       {:exagent_tool_confirmed, ^ref, _, _, _, _} -> flush_tool_batch(ref)
-      {:exagent_tool_dispatched, ^ref, _, _} -> flush_tool_batch(ref)
+      {:exagent_tool_dispatched, ^ref, _, _, _, _} -> flush_tool_batch(ref)
       {:exagent_tool_settled, ^ref, _} -> flush_tool_batch(ref)
       {:exagent_batch, ^ref, _} -> flush_tool_batch(ref)
     after

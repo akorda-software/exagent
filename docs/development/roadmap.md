@@ -1,7 +1,7 @@
 # Roadmap de ExAgent
 
-Tablero de ExAgent para el ciclo aditivo **`3.2.0`** sobre `3.1.0`. La rama
-`3.2.0` reúne los cambios para la próxima publicación.
+Tablero de ExAgent para el mantenimiento **`3.2.1`** sobre la versión
+`3.2.0`, publicada el 2026-12-07. El parche se prepara en `main`.
 Cada unidad es un objetivo funcional con un
 criterio de cierre comprobable, y se ejecuta según
 [el flujo de trabajo](execution-flow.md). Al cerrar una unidad, actualiza su
@@ -14,6 +14,25 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
 (`01`–`07`, sección «Candidatos 3.0»), e `I:<informe>` a su investigación.
 
 ## Estado
+
+- **3.2.1 preparada localmente en `main` (2026-12-12).** Mantenimiento sobre
+  `3.2.0` centrado en seguridad de aprobaciones, recuperación de flujos
+  interrumpidos, plazos/cancelaciones, streaming, presupuestos, memoria, MCP y
+  actualización de 15 dependencias. Conserva intactas las API estables, los 205
+  módulos públicos comparados contra el TAR de `3.2.0`, el formato de Store v1
+  y los esquemas PostgreSQL de las migraciones 1 y 2. Los cinco locks pasan
+  `mix hex.audit`; solo quedan bloqueadas `llm_db`, `zoi` (vía ReqLLM 1.32.0) y
+  `gproc` (vía grpcbox 0.18.0).
+- **Verificación offline de 3.2.1.** Tres pasadas consecutivas en verde de
+  `./bin/check --partitions 9 --integrations` (5.081 casos del núcleo por
+  pasada, más Dashboard, Ash y Kino, Dialyzer limpio en Elixir 1.18/1.19/1.20 y
+  PostgreSQL 17.4/18.7), usando modelos simulados y servicios locales sin
+  proveedores de pago. Los cuatro perfiles de consumidor del TAR pasan sus
+  contratos funcionales; el control estricto de dependencias mantiene los
+  [avisos upstream de TOML y gproc](known-limits.md#avisos-estrictos-de-dependencias).
+  Ver [cambios](../changelog.md), [estado](../status.md#321-verification) y
+  [verificación](verification.md). Los informes locales están en
+  `.exagent-local/maintenance-321/`.
 
 - **R1/R2 · Auditoría de compatibilidad y estabilidad 3.2.0 y correcciones (checkout 3.2.0).**
   La auditoría independiente R1 (`.exagent-local/coordination/w32-jido/R1-review.md`)
@@ -1357,6 +1376,14 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
 
 | Unidad | Estado |
 |---|---|
+| 3.2.1 · Dependencias y actualización | Se actualizaron los cinco locks y los mínimos de los paquetes que se instalan desde Hex. El [procedimiento](../guides/migration.md#upgrade-from-320-to-321) incluye el paso de descarga necesario al partir de un checkout vacío. |
+| 3.2.1 · Aprobaciones y evaluación | Judge rechazó las etiquetas contradictorias, respetó el plazo de revisión y dejó pendiente la decisión sin confirmar. Se cubren cuotas, permisos, reproducción de fixtures y comparaciones v1 con revisión de puntuación 2. Ver `verdict_test.exs`, `eval_judge_test.exs` y `continuation_guardrail_test.exs`. |
+| 3.2.1 · Reanudación y plazos | Un flujo real de seis pasos con modelo simulado falló tras aprobar el cuarto. La revisión 48 se acepta con el plazo guardado y se rechaza al ampliarlo 1 ms. Con el ajuste pasaron las 256 repeticiones en PostgreSQL 17 y 18 y Elixir 1.18 y 1.20. Ver `frame10_admission_test.exs` y `case24verified-r17.json`. |
+| 3.2.1 · Herramientas y trabajos | Se distingue la pérdida de un trabajador antes y después del despacho. Las pruebas de admisión, callbacks de secuencias y Jobs cubren efectos inciertos, reentregas y cambios de entrada. Los cortes de una base privada confirman que una respuesta tardía no sustituye un resultado conciliado. Ver `tool_admission_test.exs`, `durable_jobs_test.exs` y `late-db-r18.json`. |
+| 3.2.1 · Uso y presupuesto | Una actualización sin cobertura conservó el subtotal que impedía otro efecto. Los contadores, alias, precios y métricas se verifican en `qualified_accounting_test.exs` y `execution_scope_test.exs`. |
+| 3.2.1 · Adaptadores y streams | Se retienen los resultados terminales y se rechazan respuestas incompletas antes de ejecutar herramientas. Pruebas de memoria tras decodificar, metadatos de Anthropic, hooks y validación de roles en `retention_contract_test.exs`, `model_terminal_contract_test.exs` y `capability_v2_test.exs`. |
+| 3.2.1 · Coordinación | Un mensaje inválido ya no borra el historial del Journal. Los actores conservan el temporizador anterior ante cambios rechazados y esperan el intervalo completo. Ver `coordination_signal_test.exs` y `actors_calendar_actor_test.exs`. |
+| 3.2.1 · Integraciones | Comprobados el arranque en frío, los hosts generados, la negociación HTTP de MCP, stdio y la exportación local de telemetría. [Alcance y avisos](../status.md#321-verification). |
 | L4 · Razonamiento con Sonnet 5.5 | D2 permanece cerrado. ReAct obtuvo 50/60 frente a 47/60 del mejor de tres. En las 120 tareas nuevas la no inferioridad a menor coste quedó sin demostrar (nativo 72, ReAct 87, IC95 simultáneo −25 a 0 pp). D6 logró 10/10 por lado a 0,789× de coste ExAgent/Jido. El adaptador selecciona herramientas por capacidad tras reproducir el HTTP 400 de Sonnet. No se identificó una redacción concreta que explique los rechazos. Cota de gasto US$24,746040 sobre US$45. [Comparación por modelo](../guides/recipes/reasoning.md#compare-reasoning-recipes-by-model) |
 | L3 · Salida nativa del selector D6 | Haiku 5.5 eligió el primer código confirmado en 10/10 casos, con el enum exacto en el esquema nativo. Las veinte peticiones de ExAgent costaron US$0,0010590, frente a US$0,0011190 de los recibos Jido de L2 (0,946×). La prueba offline cubre compactación y la alternativa con herramienta. [Receta y desglose](../guides/recipes/reasoning.md#restrict-the-next-answer-to-observed-tool-values) |
 | L2 · Remedición de razonamiento y coste | En 120 tareas nuevas el nativo cumplió el margen de no inferioridad de 10 puntos a menor coste que ReAct (73/120 y 68/120, IC95 simultáneo de −6,67 a +15). En las 60 tareas W9, refine y plain acertaron 36 y best3 acertó 43. El coste relativo de D6 bajó a 1,47×. Jido 2.4.0 + parche local de uso obtuvo 0/60 en ToT y 15/40 en el soporte común de TRM. D2 mantiene §11. [Decisión y límites](../architecture/design.md#2026-12-06--no-inferioridad-a-igual-o-menor-coste-y-búsqueda-de-jido-l2) |

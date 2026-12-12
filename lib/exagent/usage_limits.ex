@@ -33,6 +33,9 @@ defmodule ExAgent.UsageLimits do
     precedence over a qualified public upstream estimate; unknown/error never
     silently falls back. Candidate shared `:spend_budget` admission uses the same
     cents and limit reason, with `{:retry_after_ms, wait}` as its evidence.
+    A cumulative stream update needs a fresh input or output measurement
+    to trigger the estimator. An unavailable placeholder preserves the last
+    priced subtotal. A reported zero is a measurement.
 
   `accounting: :strict` (default) requires sufficient Model-reported metrics for
   enabled thresholds. A declared normalized-only contract rejects before IO;
@@ -352,6 +355,7 @@ defmodule ExAgent.CostGuard do
   An explicit zero rate counts as priced. If either token count is missing
   or marked unavailable, or positive usage has no applicable rate, the
   result is `:unknown`. Two fully reported zero counts cost zero.
+  If the calculation overflows, only a partial whole-cent subtotal is available.
   This is a flat input/output approximation, without cache discounts or adding
   reasoning subsets twice. Supply a model-aware callback for differentiated prices.
   """
@@ -385,8 +389,7 @@ defmodule ExAgent.CostGuard do
           partial_price(input, in_per_1k)
 
         true ->
-          cents = (input * (in_per_1k || 0) + output * (out_per_1k || 0)) / 1000
-          if coverage == :partial, do: {:partial, cents}, else: cents
+          price(input, in_per_1k || 0, output, out_per_1k || 0, coverage)
       end
     end
   end
@@ -407,9 +410,26 @@ defmodule ExAgent.CostGuard do
   end
 
   defp partial_price(tokens, rate) when tokens > 0 and is_number(rate),
-    do: {:partial, tokens * rate / 1000}
+    do: price(tokens, rate, 0, 0, :partial)
 
   defp partial_price(_, _), do: :unknown
+
+  @max_float 1.7976931348623157e308
+
+  defp price(input, input_rate, output, output_rate, coverage) do
+    cents = (input * input_rate + output * output_rate) / 1_000
+    if coverage == :partial, do: {:partial, cents}, else: cents
+  rescue
+    # Keep a subtotal for budget checks even if a product overflows.
+    ArithmeticError ->
+      subtotal = whole_cents(input, input_rate) + whole_cents(output, output_rate)
+      {:partial, :erlang.float(min(subtotal, @max_float))}
+  end
+
+  defp whole_cents(tokens, rate) do
+    {n, d} = if is_float(rate), do: Float.ratio(rate), else: {rate, 1}
+    div(tokens * n, 1_000 * d)
+  end
 
   @doc """
   Evaluate homogeneous or model-aware pricing. A valid quote returns

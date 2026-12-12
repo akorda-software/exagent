@@ -6,8 +6,8 @@ Mix.install(
     {:exagent, path: root},
     {:ecto_sql, "~> 3.14"},
     {:postgrex, "~> 0.22"},
-    {:phoenix, "~> 1.8.0"},
-    {:phoenix_live_view, "~> 1.2.14"},
+    {:phoenix, "~> 1.8.18"},
+    {:phoenix_live_view, "~> 1.2.16"},
     {:bandit, "~> 1.12"},
     {:oban, "~> 2.24.0"}
   ],

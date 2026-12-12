@@ -444,7 +444,16 @@ defmodule ExAgent.OptimizeTest do
 
   test "oversized editable baseline text is rejected before any run" do
     owner = self()
-    model = %Test{script: [fn _, _ -> send(owner, :started) && "0.2" end]}
+
+    model = %Test{
+      script: [
+        fn _, _ ->
+          send(owner, :started)
+          "0.2"
+        end
+      ]
+    }
+
     text = String.duplicate("λ", 33)
     tool = Tool.new(name: "host_tool", description: text, call: fn _, _ -> "host" end)
     agent = ExAgent.new(model: model, instructions: text, tools: [tool])
@@ -483,7 +492,16 @@ defmodule ExAgent.OptimizeTest do
 
   test "overlapping training and validation case names are rejected before any run" do
     owner = self()
-    model = %Test{script: [fn _, _ -> send(owner, :started) && "0.2" end]}
+
+    model = %Test{
+      script: [
+        fn _, _ ->
+          send(owner, :started)
+          "0.2"
+        end
+      ]
+    }
+
     agent = ExAgent.new(model: model, instructions: "baseline")
 
     assert_raise ArgumentError, ~r/Optimize.reflect option :validation_cases.*distinct/, fn ->
@@ -499,7 +517,16 @@ defmodule ExAgent.OptimizeTest do
 
   test "all options and both splits are validated before any run" do
     owner = self()
-    model = %Test{script: [fn _, _ -> send(owner, :started) && "0.2" end]}
+
+    model = %Test{
+      script: [
+        fn _, _ ->
+          send(owner, :started)
+          "0.2"
+        end
+      ]
+    }
+
     agent = ExAgent.new(model: model, instructions: "baseline")
     cases = [Case.new("a", "a")]
     opts = [evaluators: [score_evaluator()], reflection_model: model]
@@ -545,7 +572,16 @@ defmodule ExAgent.OptimizeTest do
 
   test "tools contributed by a capability, skill, Toolset or MCP are refused before any run" do
     owner = self()
-    model = %Test{script: [fn _, _ -> send(owner, :started) && "0.2" end]}
+
+    model = %Test{
+      script: [
+        fn _, _ ->
+          send(owner, :started)
+          "0.2"
+        end
+      ]
+    }
+
     cases = [Case.new("a", "a")]
     tool = Tool.new(name: "host_tool", call: fn _, _ -> "host" end)
 

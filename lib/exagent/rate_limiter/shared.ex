@@ -223,18 +223,12 @@ defmodule ExAgent.RateLimiter.Shared do
 
   defp invoke(deadline, failure, callback) do
     if remaining(deadline) > 0 do
-      task = RuntimeTask.start(fn -> adapter_call(remaining(deadline), failure, callback) end)
+      call = fn -> adapter_call(remaining(deadline), failure, callback) end
 
-      case Task.yield(task, remaining(deadline)) do
-        {:ok, reply} ->
-          if remaining(deadline) > 0, do: reply, else: failure
-
-        nil ->
-          Task.shutdown(task, :brutal_kill)
-          failure
-
-        {:exit, _} ->
-          failure
+      case RuntimeTask.run_until(deadline, call) do
+        {:ok, reply} -> if remaining(deadline) > 0, do: reply, else: failure
+        {:exit, _} -> failure
+        :timeout -> failure
       end
     else
       failure

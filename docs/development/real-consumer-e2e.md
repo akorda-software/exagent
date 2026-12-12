@@ -88,5 +88,15 @@ pasó 22/22, 4/4, 3/3 y complex 4/4 tras corregir la entrada de los pasos mapead
 del arnés. Los intentos rojos, sus causas (tres defectos de la biblioteca y dos
 del arnés) y la reserva de los ledgers constan en el
 [roadmap](roadmap.md) y en `.exagent-local/checks/g3-chatapp-20261124T194853Z/`.
-El `invalid_record` del caso 24 de 2.4 no se reprodujo; ver
-[límites conocidos](known-limits.md).
+En esa ola no se reprodujo el `invalid_record` del caso 24 de 2.4.
+
+**Reproducción offline para 3.2.1 (2026-12-12).** En una copia aislada de
+los escenarios del commit `edc0de4`, `run_complex_e2e.py --offline --cases 24`
+falló tras 22 pases en bases nuevas. En otra copia se capturó la propuesta
+de la revisión 48. La [regresión de plazos](known-limits.md#invalid_record-del-caso-24-de-chatapp)
+se comprueba también sin depender del instante de cambio de milisegundo.
+Los escenarios 26 y 27 de ese commit aún usan respuestas anteriores a
+3.2.0. En el arnés de prueba se leyeron `lease_until`, `page.items` y
+`receipt.request_id` y se desempaquetaron las consultas de Server y Session.
+Con esas lecturas pasaron los cuatro casos en PostgreSQL 18.7. El checkout
+del consumidor quedó intacto. Los modelos fueron simulados.

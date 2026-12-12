@@ -588,9 +588,11 @@ defmodule ExAgent.Continuation do
 
   A claimed record with an admitted intent or callback whose outcome is
   unconfirmed reports `:executing` until the claim releases or recovery takes
-  over. After an observed kill of a heap-capped write, the writer can release
-  a drained claim as `:uncertain`. A closed run can still show a model intent as `:uncertain`
-  in `:effects`. The run itself reports `:cancelled` or `:expired`.
+  over. If a write task is killed before confirming its outcome, the writer
+  can release the claim as `:uncertain` once the other workers finish.
+  Reconcile that effect directly. If the owner also dies, wait for the lease
+  to expire before recovering the claim. A closed run can still show a model
+  intent as `:uncertain` in `:effects` while reporting `:cancelled` or `:expired`.
   """
   @spec get(Store.scoped(), String.t(), keyword()) :: {:ok, run_details()} | {:error, term()}
   def get(store, id, opts \\ []) do

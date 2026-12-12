@@ -23,7 +23,7 @@ defmodule ExAgent.Coordination.Callback do
     error = wrap.(reason)
 
     case Retention.check(error, Retention.usage_bytes(), :error) do
-      :ok -> {:error, error}
+      :ok -> {:error, Retention.detach_slices(error)}
       {:error, marker} -> {:error, wrap.(marker)}
     end
   end

@@ -54,7 +54,14 @@ defmodule ExAgent.OutputOverrideTest do
             output: @old_schema,
             output_repair: :lenient,
             output_stream: [stream_text_fields: [:memo]],
-            output_checks: [old: {:pure, fn _ -> send(owner, :old_check) && :ok end}]
+            output_checks: [
+              old:
+                {:pure,
+                 fn _ ->
+                   send(owner, :old_check)
+                   :ok
+                 end}
+            ]
           ] ++ policy
         )
 
@@ -120,7 +127,18 @@ defmodule ExAgent.OutputOverrideTest do
 
   test "each root boundary rejects an override with continuation or an invalid definition before dispatch" do
     owner = self()
-    agent = ExAgent.new(model: %TestModel{script: [fn -> send(owner, :dispatched) && "yes" end]})
+
+    agent =
+      ExAgent.new(
+        model: %TestModel{
+          script: [
+            fn ->
+              send(owner, :dispatched)
+              "yes"
+            end
+          ]
+        }
+      )
 
     for surface <- [:run, :run!, :run_stream] do
       for continuation <- [nil, %{}] do
@@ -184,7 +202,19 @@ defmodule ExAgent.OutputOverrideTest do
     start_supervised!({Store.ETS, name: __MODULE__})
     store = Store.scoped({Store.ETS, __MODULE__}, "durable")
     owner = self()
-    agent = ExAgent.new(model: %TestModel{script: [fn -> send(owner, :dispatched) && "yes" end]})
+
+    agent =
+      ExAgent.new(
+        model: %TestModel{
+          script: [
+            fn ->
+              send(owner, :dispatched)
+              "yes"
+            end
+          ]
+        }
+      )
+
     ref = %{"id" => "override", "version" => "1"}
     binding = model_binding(ref)
     config = Map.merge(binding, %{durability: :ephemeral, expires_at: nil, lease_ms: 60_000})
@@ -318,7 +348,18 @@ defmodule ExAgent.OutputOverrideTest do
     start_supervised!({Store.ETS, name: __MODULE__})
     store = Store.scoped({Store.ETS, __MODULE__}, "regen")
     owner = self()
-    agent = ExAgent.new(model: %TestModel{script: [fn -> send(owner, :model_call) && "base" end]})
+
+    agent =
+      ExAgent.new(
+        model: %TestModel{
+          script: [
+            fn ->
+              send(owner, :model_call)
+              "base"
+            end
+          ]
+        }
+      )
 
     source =
       start_supervised!(
@@ -365,7 +406,14 @@ defmodule ExAgent.OutputOverrideTest do
         {Server, agent: agent, store: store, namespace: store.namespace, agent_id: "source"}
       )
 
-    destination_agent = guarded_text([fn -> send(owner, :destination_model_call) && "base" end])
+    destination_agent =
+      guarded_text([
+        fn ->
+          send(owner, :destination_model_call)
+          "base"
+        end
+      ])
+
     manager = start_manager(store, destination_agent)
     assert {:ok, %{output: "base"}} = Server.chat(source, "extract")
 
@@ -389,7 +437,18 @@ defmodule ExAgent.OutputOverrideTest do
     start_supervised!({Store.ETS, name: __MODULE__})
     store = Store.scoped({Store.ETS, __MODULE__}, "regen")
     owner = self()
-    agent = ExAgent.new(model: %TestModel{script: [fn -> send(owner, :model_call) && "base" end]})
+
+    agent =
+      ExAgent.new(
+        model: %TestModel{
+          script: [
+            fn ->
+              send(owner, :model_call)
+              "base"
+            end
+          ]
+        }
+      )
 
     source =
       start_supervised!(

@@ -63,23 +63,28 @@ common = [
   {"lib/mix/tasks/exagent.eval.capture.ex", :pattern_match_cov, 40}
 ]
 
-if System.otp_release() == "28" do
-  common ++
-    [
-      # The encoder's default pending tools are an empty MapSet built by MapSet.new/0.
-      {"lib/exagent/chat/agui.ex", :contract_with_opaque, 102},
-      # RuntimeTask.start/1 forwards the task from Task.Supervisor.async_nolink/3.
-      # In Elixir 1.18 the inferred ref loses Task.ref() before classifier yield.
-      {"lib/exagent/classifier.ex", :call_without_opaque, 425},
-      # The entry to path_valid?/3 passes an empty MapSet built by MapSet.new/0.
-      {"lib/exagent/continuation/retry.ex", :call_without_opaque, 424},
-      # Quota settlement yields the unmodified Task from its supervisor.
-      {"lib/exagent/rate_limiter/shared.ex", :call_without_opaque, 228},
-      # Registry lookup yields the unmodified Task from its supervisor.
-      {"lib/exagent/server_call.ex", :call_without_opaque, 153},
-      # Budget settlement yields the unmodified Task from its supervisor.
-      {"lib/exagent/usage_limits/budget.ex", :call_without_opaque, 515}
-    ]
-else
-  common
+# On OTP 28 the Elixir version determines which opaque types are preserved.
+mapsets = [
+  # The encoder's default pending tools are an empty MapSet built by MapSet.new/0.
+  {"lib/exagent/chat/agui.ex", :contract_with_opaque, 102},
+  # Required keys come from MapSet.new/1 or an empty MapSet.new/0.
+  {"lib/exagent/output_schema/compact.ex", :call_without_opaque, 128}
+]
+
+elixir_118 = [
+  # The entry to path_valid?/3 passes an empty MapSet built by MapSet.new/0.
+  {"lib/exagent/continuation/retry.ex", :call_without_opaque, 424},
+  # OTP 28 infers reference() in place of Task.ref() for async_nolink.
+  # The reconciler and Bus pass the supervised task directly to Task.yield.
+  {"lib/exagent/coordination/actors/topology/reconciler.ex", :call_without_opaque, 448},
+  {"lib/exagent/coordination/bus.ex", :call_without_opaque, 546},
+  # RuntimeTask forwards the same unmodified task through await/2 to Task.yield.
+  {"lib/exagent/runtime_task.ex", :call_without_opaque, 18},
+  {"lib/exagent/runtime_task.ex", :call_without_opaque, 24}
+]
+
+case {System.otp_release(), Version.parse!(System.version())} do
+  {"28", %Version{major: 1, minor: 18}} -> common ++ mapsets ++ elixir_118
+  {"28", %Version{major: 1, minor: 19}} -> common ++ mapsets
+  _ -> common
 end

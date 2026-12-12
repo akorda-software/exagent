@@ -6,6 +6,10 @@ First version, for Elixir `~> 1.18`, `exagent ~> 3.1`, LiveDashboard
 `~> 0.8.7 or ~> 0.9` and Phoenix LiveView 1.x. The LiveDashboard range
 resolves in a fresh Phoenix 1.8 app with its generated dependency.
 
+- Minimum dependency floors raised for upstream security fixes: Phoenix
+  `>= 1.6.19` / `>= 1.7.26` / `>= 1.8.18`, LiveView `>= 1.0.21` / `>= 1.1.35` /
+  `>= 1.2.16`, Phoenix HTML `>= 3.3.5` (3.x) or `>= 4.4.0` (4.x), and test
+  dependency LazyHTML `>= 0.1.13` (0.x).
 - `ExAgent.Dashboard`, a LiveDashboard page with tabs for live conversations,
   Sessions, Jobs and Usage (including pull-only per-conversation prompt-cache
   hit ratios via `ExAgent.Message.Usage.cache_hit_ratio/1`, showing `"unknown"`

@@ -319,7 +319,10 @@ defmodule ExAgent.Observability.BoundedProcessor do
   def terminate(_reason, _state), do: :ok
 
   def format_status(%{state: state} = status) do
-    Map.put(status, :state, %{operation: state.operation, stats: snapshot(state.handle)})
+    ExAgent.Runtime.format_status(status, %{
+      operation: state.operation,
+      stats: snapshot(state.handle)
+    })
   end
 
   if @span_fields == [] do

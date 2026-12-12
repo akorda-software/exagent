@@ -277,7 +277,8 @@ defmodule ExAgent.Eval.Online do
   end
 
   @impl true
-  def format_status(status), do: Map.put(status, :state, %{online_evaluation_queue: true})
+  def format_status(status),
+    do: ExAgent.Runtime.format_status(status, %{online_evaluation_queue: true})
 
   @impl true
   def handle_call(:handle, _from, state), do: {:reply, state.handle, state}

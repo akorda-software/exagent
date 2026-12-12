@@ -57,7 +57,7 @@ defmodule ExAgent.Judge do
   (`kind` is `:output` or `:approval`).
   """
 
-  alias ExAgent.{CallTimeout, Classifier, ExecutionScope, Fixture, Options, Verdict}
+  alias ExAgent.{CallTimeout, Classifier, ExecutionScope, Fixture, Options, RuntimeTask, Verdict}
   alias ExAgent.Message.{Transcript, Usage}
   alias ExAgent.Tool.OutputLimit
 
@@ -87,12 +87,14 @@ defmodule ExAgent.Judge do
   `:model` whether the final answer meets `:criteria`.
 
   Criteria must be valid UTF-8 and contain a non-whitespace character.
+  A PASS must fit on one line and cannot list FAIL as a second verdict.
+  Conflicting verdicts get the same format reminder as an unknown label.
 
   Options: `:model` and `:criteria` (required); `:model_settings`;
   `:max_transcript_bytes` (default `24_000`); `:on_error`, `:accept` (default)
   or `:fail`, when the reviewer fails or twice replies in another format. The
   run fails if its deadline, usage or concurrency limits, strict accounting,
-  or cancellation stop the reviewer. For a durable run with model limits,
+  quota or budget admission, or cancellation stop the reviewer. For a durable run with model limits,
   validation detects the conflict after the executor's request and returns
   `{:error, {:judge_failed, :continuation_child_descriptor_required}}` even
   with `on_error: :accept`. Under an `ExAgent.Fixture` the review replays from the
@@ -179,13 +181,19 @@ defmodule ExAgent.Judge do
   Options: `:model` and `:policy` (required); `:model_settings`; `:escalate`, a
   `fn tool_call -> :approve | :deny end` used for ASK verdicts and reviewer
   failures (default: deny); `:timeout`, the reviewer's deadline in milliseconds
-  (default `20_000`), after which the call is escalated.
+  (default `20_000`), after which the call is escalated. The model review and
+  any format reminder share one deadline. Stopping the local reviewer cannot
+  retract a request already sent to a provider.
   With `:classifier`, omit `:model`, `:model_settings` and `:policy`. The
   classifier receives a JSON object with `"tool_name"` and `"args"`.
   Classifier approval cannot run inside a chat cassette.
   Unknown or duplicate options raise `ArgumentError` when the callback is built.
 
   The reviewer receives the complete JSON object, up to 8,192 encoded bytes.
+  An ALLOW verdict must fit on one line, including its optional explanation.
+  Do not list other choices, start the explanation with DENY or ASK, or add
+  a conflicting verdict such as `Decision: DENY`.
+  A malformed reply gets one format reminder before escalation.
   If the arguments exceed that limit or cannot be represented as a JSON
   object, the original call goes directly to `:escalate` (default: deny).
   The `:approval` verdict event reports `:error` when review is unavailable.
@@ -276,9 +284,9 @@ defmodule ExAgent.Judge do
         {:error, :deadline_exceeded}
 
       true ->
-        classifier = Classifier.limit_timeout(classifier, CallTimeout.remaining(deadline))
+        input = %{"tool_name" => name, "args" => args}
 
-        case Classifier.classify(classifier, %{"tool_name" => name, "args" => args}) do
+        case Classifier.classify_until(classifier, input, deadline) do
           {:ok, result} ->
             {:ok,
              %{
@@ -300,7 +308,35 @@ defmodule ExAgent.Judge do
       "Policy:\n#{policy}\n\nTool call:\nname: #{name}\narguments:\n" <>
         "<arguments>\n#{json}\n</arguments>"
 
-    {verdict, runs} = review(nil, reviewer, prompt, ~w(ALLOW DENY ASK), deadline: deadline)
+    if CallTimeout.remaining(deadline) == 0 do
+      {:error, :deadline_exceeded}
+    else
+      # A custom model can block even when the run has a deadline. Keep
+      # the caller's fixture and pass only the decision back to the host.
+      opts = Fixture.inherit(deadline: deadline)
+
+      review = fn ->
+        Fixture.with_ambient(opts[:fixture], fn -> model_decision(reviewer, prompt, opts) end)
+      end
+
+      case RuntimeTask.run_until(deadline, review) do
+        {:ok, {:ok, _} = decision} ->
+          if CallTimeout.remaining(deadline) > 0, do: decision, else: {:error, :deadline_exceeded}
+
+        {:ok, {:error, _} = error} ->
+          error
+
+        {:exit, _} ->
+          {:error, :result_unconfirmed}
+
+        :timeout ->
+          {:error, :deadline_exceeded}
+      end
+    end
+  end
+
+  defp model_decision(reviewer, prompt, opts) do
+    {verdict, runs} = review(nil, reviewer, prompt, ~w(ALLOW DENY ASK), opts)
 
     with {:ok, word, _reason} <- verdict do
       action = Verdict.from_review_label(word)
@@ -384,7 +420,7 @@ defmodule ExAgent.Judge do
     {line, reason} = output |> String.trim() |> String.split("\n") |> List.pop_at(-1)
 
     with [_, word] <-
-           Regex.run(~r/\A[\s*_`#>]*verdict\s*[:\-]\s*[*_`]*([A-Za-z]+)[*_`]*[\s.!]*\z/i, line),
+           Regex.run(~r/\A[\s*_`#>]*verdict\s*[:\-]\s*[*_`]*([A-Za-z]+)[\s.!*_`]*\z/i, line),
          label = String.upcase(word),
          true <- label in labels do
       {:ok, label, reason |> Enum.join("\n") |> String.trim() |> shorten(2048)}
@@ -419,28 +455,65 @@ defmodule ExAgent.Judge do
 
   @doc false
   # The reply must start with a label (optionally after markdown or a
-  # "Verdict:"-style prefix) that ends at a space, end of text or `: . , — *`.
+  # "Verdict:"-style prefix) that ends at a space, end of text or `: . , —`.
   # "Pass-fail", "pass/fail", "Allow?" and "FAILED" are not verdicts.
   # Output verdicts also allow a closing Markdown backtick or underscores.
   def parse(output, labels) do
+    # Keep ASCII label and whitespace rules. In byte mode the UTF-8 em dash
+    # must match as a whole, since a character class would accept any of its bytes.
     pattern =
-      ~r/\A[\s*_`#>]*(?:(?:verdict|result|decision|answer)\s*[:\-]\s*[*_`]*)?([A-Za-z]+)(`|__?)?(?=\z|[\s:.,—*])[\s*_`:.,—\-]*(.*)\z/is
+      ~r/\A[\s*_`#>]*(?:(?:verdict|result|decision|answer)\s*[:\-]\s*[*_`]*)?([A-Za-z]+)(\*+|`|__?)?(?=\z|[\s:.,]|—)(?:[\s*_`:.,\-]|—)*(.*)\z/is
 
-    with [_, word, closing, reason] <- Regex.run(pattern, String.trim(output)),
+    output = String.trim(output)
+
+    with true <- String.valid?(output),
+         [_, word, closing, reason] <- Regex.run(pattern, output),
          word = String.upcase(word),
          true <- word in labels,
-         true <- closing == "" or word in ~w(PASS FAIL) do
-      {:ok, word, reason |> String.trim() |> shorten(2_048)}
+         true <- closing == "" or String.starts_with?(closing, "*") or word in ~w(PASS FAIL),
+         reason = String.trim(reason),
+         true <- clear_verdict?(word, output, reason) do
+      {:ok, word, shorten(reason, 2_048)}
     else
       _ -> {:error, :invalid_verdict}
     end
   end
+
+  # A reviewer may echo a list of choices or give a second explicit verdict.
+  # Skip punctuation, symbols (including arrows), combining and formatting
+  # marks only at those positions. Stop at ordinary prose without backtracking
+  # over the list, even when a reviewer repeats the positive label.
+  defp clear_verdict?(word, output, reason) when word in ["ALLOW", "PASS"] do
+    alternatives = if word == "ALLOW", do: "deny|ask", else: "fail"
+
+    conflict = ~r"""
+    (?:
+        \A
+      | (?<![[:alnum:]]) (?:verdict|result|decision|answer)
+        [\s*_`"'\p{Pf}\p{Pe}\p{Cf}]*+ [:=：\p{Pd}\p{S}]
+    )
+    (?:
+        [\s\p{P}\p{S}\p{Z}\p{M}\p{Cf}]++
+      | (?:and|or|#{word}) (?![[:alnum:]])
+    )*+
+    (?:#{alternatives}) (?![[:alnum:]])
+    """iux
+
+    # Only a completed scan with no conflict can grant permission.
+    not Regex.match?(~r/\R/u, output) and
+      :re.run(reason, Regex.re_pattern(conflict), [:report_errors, {:capture, :none}]) == :nomatch
+  end
+
+  defp clear_verdict?(_, _, _), do: true
 
   # Include the admission and accounting errors from ExecutionScope and UsageLimits.
   defp run_limit?(reason)
        when reason in [
               :deadline_exceeded,
               :rate_limiter_unavailable,
+              :token_estimate_required,
+              :quota_admission_unconfirmed,
+              :spend_budget_policy_mismatch,
               :execution_scope_closed,
               :cancelled,
               :continuation_child_descriptor_required,

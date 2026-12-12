@@ -83,7 +83,7 @@ defmodule ExAgent.Eval do
   }
 
   alias ExAgent.Eval.ToolArguments
-  alias ExAgent.{Fixture, Message, Options}
+  alias ExAgent.{Fixture, Message, Options, Retention}
   alias ExAgent.Message.{Part, Response}
   alias ExAgent.Tool.OutputLimit
 
@@ -292,6 +292,14 @@ defmodule ExAgent.Eval do
   defp run_suite(target, cases, opts, trace) do
     {evaluators, concurrency, timeout, evaluator_timeout, repeat, run_opts} =
       validate_run!(target, cases, opts)
+
+    # Names are reused in scores, summaries and provenance across all attempts.
+    cases = Enum.map(cases, &%{&1 | name: Retention.detach_binary(&1.name)})
+
+    evaluators =
+      Enum.map(evaluators, fn e ->
+        %{e | name: Retention.detach_binary(e.name), version: Retention.detach_binary(e.version)}
+      end)
 
     runs = for c <- cases, attempt <- 1..repeat, do: {c, attempt}
 
@@ -676,11 +684,13 @@ defmodule ExAgent.Eval do
       case: c,
       attempt: attempt,
       fixture: fixture,
-      output: output,
+      # Only these projections survive into the report. An extracted value
+      # must not keep the target's discarded history or transport buffer alive.
+      output: Retention.detach_slices(output),
       # A failed run keeps its partial result for usage, not for evaluators.
       result: result,
       continuation_id: paused_continuation_id(result, error),
-      error: error,
+      error: Retention.detach_slices(error),
       duration_ms: System.monotonic_time(:millisecond) - started
     }
     |> Map.merge(extra)
@@ -699,7 +709,7 @@ defmodule ExAgent.Eval do
       output: nil,
       result: nil,
       continuation_id: nil,
-      error: error,
+      error: Retention.detach_slices(error),
       duration_ms: duration
     }
 
@@ -871,7 +881,8 @@ defmodule ExAgent.Eval do
           %{name: e.name, score: value, passed: value >= e.threshold, reason: reason}
       end
 
-    {score, grading || unreported(e, score)}
+    # Drop the full reviewer reply before waiting for earlier graders.
+    {%{score | reason: Retention.detach_binary(score.reason)}, grading || unreported(e, score)}
   end
 
   defp split_usage({value, reason, usage}, outcome) do
@@ -1689,7 +1700,10 @@ defmodule ExAgent.Eval do
   The reviewer reasons before a final `VERDICT: PASS` or `VERDICT: FAIL` line.
   That last non-empty line may use Markdown emphasis, any letter case and a
   closing period (`**Verdict: pass.**`); other text on it is not a verdict.
-  Set `reasoning: false` for the label-first format.
+  Set `reasoning: false` for the label-first format. In this mode a PASS
+  must fit on one line and cannot list FAIL as a second verdict.
+  Starting with ExAgent 3.2.1 the judge uses scoring revision 2. Compare
+  results against a baseline generated with the same revision.
 
   Options: `:model` and `:criteria` (required), `:model_settings`,
   `:max_transcript_bytes` (default `16_000`, at least `1_024`), `:step`, `:name`
@@ -1806,7 +1820,7 @@ defmodule ExAgent.Eval do
     builtin_evaluator(
       name,
       score,
-      {:judge, 1},
+      {:judge, 2},
       [criteria, reviewer.model_settings, max_bytes, step, reasoning, model_config],
       model: reviewer.model,
       version: version,

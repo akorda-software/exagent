@@ -2,13 +2,22 @@ defmodule Soak.Effect do
   @moduledoc false
 
   def write(key, reference) do
-    case ledger(:write, [reference, key, self()]) do
+    release(ledger(:write, [reference, key, self()]), reference)
+    {:ok, reference}
+  end
+
+  def response(reference, key, evidence) do
+    release(ledger(:response, [reference, key, evidence, self()]), reference)
+  end
+
+  defp release(result, reference) do
+    case result do
       :written ->
-        {:ok, reference}
+        :ok
 
       :parked ->
         receive do
-          {:release_after_write, ^reference} -> {:ok, reference}
+          {:release_after_write, ^reference} -> :ok
         after
           45_000 -> exit(:soak_effect_gate_timed_out)
         end
@@ -20,6 +29,57 @@ defmodule Soak.Effect do
   defp ledger(operation, args) do
     controller = Application.fetch_env!(:chat_host, :soak_controller)
     :erpc.call(controller, Soak.Ledger, operation, args, 5_000)
+  end
+end
+
+defmodule Soak.Model do
+  @moduledoc false
+  alias ExAgent.Models.Test
+  alias ExAgent.Message.Part.User
+
+  # Test scripts run in the dispatch process. Correlate with the public
+  # attempt event without passing the run's private scope to the adapter.
+  def attach do
+    {:ok, _} = Application.ensure_all_started(:telemetry)
+
+    :telemetry.attach(
+      __MODULE__,
+      [:exagent, :model, :attempt, :start],
+      &__MODULE__.track_attempt/4,
+      nil
+    )
+  end
+
+  def track_attempt(_, _, %{source: :test, run_id: run_id, model_request_id: call_id}, _) do
+    Process.put(__MODULE__, {run_id, call_id})
+    :ok
+  end
+
+  def track_attempt(_, _, _, _), do: :ok
+
+  def track(%ExAgent{model: model} = agent), do: %{agent | model: track(model)}
+
+  def track(%Test{} = model) do
+    script =
+      Enum.with_index(model.script, fn _, index ->
+        fn messages, params ->
+          {run_id, call_id} = Process.delete(__MODULE__)
+          {:ok, response, next} = Test.request(%{model | index: index}, messages, nil, params)
+
+          reference =
+            Enum.find_value(List.last(messages).parts, fn
+              %User{content: "review " <> reference} -> reference
+              %User{content: content} -> content
+              _ -> nil
+            end)
+
+          evidence = %{response: response, model_data: %{"index" => next.index}}
+          :ok = Soak.Effect.response(reference, {run_id, call_id}, evidence)
+          response
+        end
+      end)
+
+    %{model | script: script}
   end
 end
 
@@ -78,7 +138,7 @@ defmodule Soak.Chat do
   end
 
   defp child, do: ExAgent.new(model: model(&child_response/2), tools: [tool()])
-  defp model(first), do: %Test{script: [first, "Turn finished."]}
+  defp model(first), do: Soak.Model.track(%Test{script: [first, "Turn finished."]})
 
   defp root_response(messages, _opts) do
     case prompt(messages) do
@@ -160,7 +220,16 @@ defmodule Soak.Host do
       )
 
     Application.put_env(:chat_host, Oban, oban, persistent: true)
+    :ok = Soak.Model.attach()
     {:ok, _apps} = Application.ensure_all_started(:chat_host)
+
+    # A replacement VM may be sampled before its first turn. Load the
+    # framework and generated consumer before exposing the peer so that
+    # the memory trend measures work against the same code baseline.
+    for app <- [:exagent, :chat_host] do
+      :ok = :code.ensure_modules_loaded(Application.spec(app, :modules))
+    end
+
     :ok
   end
 
@@ -203,6 +272,40 @@ defmodule Soak.Host do
 
   def owner(id), do: Conversations.whereis(@manager, key(id))
 
+  def reconcile_model(kind, id, run, effect, evidence) do
+    catalog =
+      if kind == :job do
+        {_definition, catalog} = Worker.catalog_lock()
+        catalog
+      else
+        Soak.Chat.catalog(@namespace, Soak.Chat.agent(@namespace))
+      end
+
+    opts = [
+      record_id: run.record_id,
+      revision: run.revision,
+      operation_id: "soak-model/" <> effect.effect_id,
+      actor: {id, run.record_id, effect.run_id, effect.call_id},
+      authorize: &authorize_model/3,
+      catalog: catalog
+    ]
+
+    with {:ok, reply} <-
+           Continuation.reconcile_model(store(kind), id, effect.effect_id, evidence, opts) do
+      wake(kind, id, run, reply)
+    end
+  end
+
+  defp authorize_model({id, record_id, run_id, call_id}, :reconcile_model, %{
+         id: id,
+         record_id: record_id,
+         run_id: run_id,
+         call_id: call_id
+       }),
+       do: {:ok, "soak-model-ledger"}
+
+  defp authorize_model(_, _, _), do: {:error, :unauthorized}
+
   def reconcile(kind, id, run, effect) do
     opts = [
       record_id: run.record_id,
@@ -214,13 +317,21 @@ defmodule Soak.Host do
     ]
 
     with {:ok, reply} <- Continuation.reconcile_tool(store(kind), id, effect.effect_id, opts) do
-      ResumeWorker.wake_recovered(%{
-        namespace: @namespace,
-        kind: :agent,
-        continuation: reply.continuation,
-        definition: run.definition
-      })
+      wake(kind, id, run, reply)
     end
+  end
+
+  defp wake(:job, id, _, _) do
+    with {:ok, ^id} <- Durable.wake(jobs(), id), do: :ok
+  end
+
+  defp wake(_, _, run, reply) do
+    ResumeWorker.wake_recovered(%{
+      namespace: @namespace,
+      kind: :agent,
+      continuation: reply.continuation,
+      definition: run.definition
+    })
   end
 
   def erase(kind, id) do

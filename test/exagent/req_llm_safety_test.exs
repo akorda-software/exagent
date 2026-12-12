@@ -257,6 +257,11 @@ defmodule ExAgent.ReqLLMSafetyTest do
     assert [%{"kind" => "anthropic_redacted", "data" => "opaque-redacted-block"}] =
              response.continuation["reasoning"]
 
+    metadata = response.continuation["message_metadata"]
+    refute Map.has_key?(metadata, "anthropic_content_blocks")
+    refute Map.has_key?(metadata, "anthropic_content_snapshot")
+    assert [_] = :binary.matches(Message.to_json([response]), "opaque-redacted-block")
+
     assert [%Part.Text{content: "done"}] = response.parts
     assert_receive {:request, 2}
     refute_receive {:request, _}, 0

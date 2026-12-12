@@ -4,6 +4,22 @@ defmodule ExAgent.UsageLimits.Money do
   @max_amount 9_223_372_036_854_775_807
   @scale 1_000_000
 
+  # Keep ordinary float arithmetic and its order. A valid estimate can
+  # outgrow a double when converted or accumulated. At that magnitude the
+  # overflowing operand is integral. If the other operand is fractional,
+  # round up to a whole cent instead of understating the budget charge.
+  def add_cents(a, b) when is_number(a) and is_number(b) do
+    a + b
+  rescue
+    ArithmeticError -> ceil(a) + ceil(b)
+  end
+
+  def usd_to_cents(total) when is_number(total) do
+    total * 100
+  rescue
+    ArithmeticError -> trunc(total) * 100
+  end
+
   def adapter_amount?(amount), do: amount in 0..@max_amount
 
   def to_microcents(cents, rounding \\ :ceiling)

@@ -356,12 +356,14 @@ defmodule ExAgent.LoadProbe do
 
   defp store do
     table = __MODULE__.Table
-    {:ok, owner} = Store.ETS.start_link(table: table)
+    {:ok, owner} = Store.ETS.start_link(name: table)
     store = Store.scoped({Store.ETS, table}, "load")
+    snapshots = 1_000
+    executions = 32
 
-    cost("ets_save_load", 1000, fn ->
+    cost("ets_save_load", snapshots, fn ->
       parallel(
-        1..1000,
+        1..snapshots,
         fn i ->
           id = "snap#{i}"
           snapshot = Server.Snapshot.new(agent_id: id)
@@ -375,9 +377,9 @@ defmodule ExAgent.LoadProbe do
 
     agent = ExAgent.new(model: %Test{script: [call(), "done"]}, tools: [tool()])
 
-    cost("frame3_pause_decide_resume", 32, fn ->
+    cost("frame3_pause_decide_resume", executions, fn ->
       parallel(
-        1..32,
+        1..executions,
         fn i ->
           id = "run#{i}"
 
@@ -417,10 +419,30 @@ defmodule ExAgent.LoadProbe do
       )
     end)
 
+    # The named table also contains format and retention control rows.
+    # Count the actual snapshots and executions, with run headers separate.
+    {^snapshots, ^executions, json_bytes, header_bytes} =
+      :ets.foldl(
+        fn
+          {{:agent, _}, payload, :snapshot}, {s, e, bytes, headers} ->
+            {s + 1, e, bytes + byte_size(payload), headers}
+
+          {{:agent, _}, payload, header}, {s, e, bytes, headers} ->
+            {s, e + 1, bytes + byte_size(payload), headers + byte_size(header)}
+
+          _control, acc ->
+            acc
+        end,
+        {0, 0, 0, 0},
+        table
+      )
+
     row("ets_retained", %{
-      records: :ets.info(table, :size),
+      records: snapshots + executions,
+      table_entries: :ets.info(table, :size),
       table_bytes: :ets.info(table, :memory) * :erlang.system_info(:wordsize),
-      json_bytes: :ets.foldl(fn {_, bytes}, acc -> byte_size(bytes) + acc end, 0, table),
+      json_bytes: json_bytes,
+      header_bytes: header_bytes,
       owner: process(owner)
     })
 

@@ -461,8 +461,8 @@ defmodule ExAgent.Coordination.Actors do
       {:error, _} = error -> error
       _ -> {:error, :invalid_calendar_delay}
     end
-  rescue
-    _ -> {:error, :invalid_calendar_schedule}
+  catch
+    _, _ -> {:error, :invalid_calendar_schedule}
   end
 
   @doc false
@@ -506,15 +506,9 @@ defmodule ExAgent.Coordination.Actors do
   end
 
   @doc false
-  def validate_checkpoint(%{version: 1, data: _, calendar: calendar}) when is_list(calendar) do
-    if Enum.all?(calendar, &calendar_entry?/1), do: :ok, else: {:error, :invalid_checkpoint}
+  def validate_checkpoint(%{version: 1, data: _, calendar: calendar}) do
+    if Lifecycle.valid_calendar?(calendar), do: :ok, else: {:error, :invalid_checkpoint}
   end
 
   def validate_checkpoint(_), do: {:error, :invalid_checkpoint}
-
-  defp calendar_entry?({:cron, _, expression, timezone, {type, _}})
-       when is_binary(expression) and is_binary(timezone) and is_atom(type),
-       do: true
-
-  defp calendar_entry?(_), do: false
 end

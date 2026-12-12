@@ -27,7 +27,9 @@ defmodule ExAgent.Coordination.Flow do
   A failed branch returns its own live reason, as a sequence step does.
   A terminal resume reads the phase and portable error from the record.
 
-  Selection and merge are pure trusted host callbacks. Put external effects in
+  Selection and merge are pure trusted host callbacks. They run in separate
+  tasks under the root and attempt deadlines. Pass data explicitly. A timeout
+  after admission leaves the host phase unresolved. Put external effects in
   agent tools, where intent/outcome and approval are journaled. Their explicit
   versions identify the host code; change a version when its behavior changes.
 
@@ -491,8 +493,8 @@ defmodule ExAgent.Coordination.Flow do
     frame = Writer.confirmed_record(writer)["execution"]["progress"]["runtime"]
 
     if frame["flow"]["phase"] == "idle" do
-      with :ok <- Writer.flow_checkpoint(writer, "flow_select_begin", %{}) do
-        case invoke_select(d, frame["input"]) do
+      with {:ok, result} <- select_result(d, writer, frame["input"]) do
+        case result do
           {:ok, selected} ->
             Writer.flow_checkpoint(writer, "flow_select", %{"selected" => selected})
 
@@ -512,14 +514,21 @@ defmodule ExAgent.Coordination.Flow do
     end
   end
 
-  defp invoke_select(%{kind: :parallel, steps: steps}, _), do: {:ok, Enum.map(steps, & &1.id)}
+  defp select_result(%{kind: :parallel, steps: steps}, writer, _) do
+    with :ok <- Writer.flow_checkpoint(writer, "flow_select_begin", %{}),
+         do: {:ok, {:ok, Enum.map(steps, & &1.id)}}
+  end
 
-  defp invoke_select(%{select: select, steps: steps}, input) do
-    with {:ok, id} <- ExAgent.Coordination.Callback.invoke(:select, select, [input]) do
-      if Enum.any?(steps, &(&1.id === id)),
-        do: {:ok, [id]},
-        else: ExAgent.Coordination.Callback.failure(:select, id, :unknown_step)
-    end
+  defp select_result(%{select: select, steps: steps}, writer, input) do
+    ids = Enum.map(steps, & &1.id)
+
+    Writer.flow_callback(writer, "flow_select_begin", fn ->
+      with {:ok, id} <- ExAgent.Coordination.Callback.invoke(:select, select, [input]) do
+        if id in ids,
+          do: {:ok, [id]},
+          else: ExAgent.Coordination.Callback.failure(:select, id, :unknown_step)
+      end
+    end)
   end
 
   defp branches(d, root, writer, opts, restored, operation) do
@@ -663,8 +672,8 @@ defmodule ExAgent.Coordination.Flow do
     else
       outcomes = portable_outcomes(record)
 
-      with :ok <- Writer.flow_checkpoint(writer, "flow_merge_begin", %{}) do
-        case invoke_merge(d, outcomes) do
+      with {:ok, result} <- merge_result(d, writer, outcomes) do
+        case result do
           {:ok, output} ->
             with :ok <- Writer.flow_checkpoint(writer, "flow_merge", %{"result" => output}),
                  do: terminal(d, Writer.confirmed_record(writer), config)
@@ -691,20 +700,24 @@ defmodule ExAgent.Coordination.Flow do
     end
   end
 
-  defp invoke_merge(d, outcomes) do
-    reply =
-      if d.merge,
-        do: ExAgent.Coordination.Callback.invoke(:merge, d.merge, [outcomes]),
-        else: {:ok, outcomes}
+  defp merge_result(%{merge: nil, max_result_bytes: limit}, writer, outcomes) do
+    with :ok <- Writer.flow_checkpoint(writer, "flow_merge_begin", %{}),
+         do: {:ok, retained_merge({:ok, outcomes}, limit)}
+  end
 
+  defp merge_result(%{merge: merge, max_result_bytes: limit}, writer, outcomes) do
+    Writer.flow_callback(writer, "flow_merge_begin", fn ->
+      retained_merge(ExAgent.Coordination.Callback.invoke(:merge, merge, [outcomes]), limit)
+    end)
+  end
+
+  defp retained_merge(reply, limit) do
     with {:callback, {:ok, result}} <- {:callback, reply},
          {:ok, value} <- JSON.normalize(result),
          {:ok, json} <- Record.canonical(value) do
-      if byte_size(json) <= d.max_result_bytes,
-        do: {:ok, value},
-        else:
-          {:error, :flow_result_limit,
-           Retention.marker(:output, byte_size(json), d.max_result_bytes)}
+      if byte_size(json) <= limit,
+        do: {:ok, Retention.detach_slices(value)},
+        else: {:error, :flow_result_limit, Retention.marker(:output, byte_size(json), limit)}
     else
       {:callback, {:error, reason}} -> {:error, reason, nil}
       _ -> {:error, {:callback_failed, :merge, :invalid_json}, nil}

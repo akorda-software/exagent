@@ -324,6 +324,29 @@ defmodule ExAgent.OutputValidatorsTest do
                ExAgent.run(agent.(broken, on_error: :fail), "go")
     end
 
+    test "a second negative verdict after PASS cannot satisfy a strict output review" do
+      for reply <- [
+            "PASS\nFAIL: missing total",
+            "PASS, or FAIL followed by the reason.",
+            "**PASS** — Verdict: FAIL",
+            ~s(PASS. Verdict: "FAIL"),
+            "PASS / (FAIL)",
+            "PASS ; FAIL",
+            "PASS — check. Verdict → FAIL",
+            "PASS. Result: `FAIL`"
+          ] do
+        reviewer = %Test{script: [reply, reply]}
+        check = Judge.output_validator(model: reviewer, criteria: "Total", on_error: :fail)
+        agent = ExAgent.new(model: %Test{script: ["draft"]}, output_validators: [check])
+
+        assert {:error,
+                %ExAgent.RunError{
+                  reason: {:output_validation_failed, {:judge_failed, :invalid_verdict}},
+                  partial: %{request_count: 3}
+                }} = ExAgent.run(agent, "go")
+      end
+    end
+
     test "the output reviewer sees a bounded answer; approver options are checked" do
       owner = self()
 
@@ -543,12 +566,56 @@ defmodule ExAgent.OutputValidatorsTest do
       refute_received :reviewed
     end
 
+    test "an ambiguous Unicode approval is retried before dispatching a tool" do
+      owner = self()
+
+      reviewer = %Test{
+        script: [
+          "ALLOW→DENY",
+          fn _, _ ->
+            send(owner, :asked_again)
+            "DENY"
+          end
+        ]
+      }
+
+      tool =
+        Tool.new(
+          name: "write",
+          parameters_json_schema: %{type: "object"},
+          call: fn _, _ ->
+            send(owner, :wrote)
+            "done"
+          end
+        )
+
+      model = %Test{script: [{:tool_calls, [call("write", "w1", %{})]}, "done"]}
+      agent = ExAgent.new(model: model, tools: [tool])
+      approve = Judge.approver(model: reviewer, policy: "Review writes.")
+      permissions = ExAgent.Permissions.new!(rules: [{"write", :ask}])
+
+      assert {:ok, result} = ExAgent.run(agent, "go", permissions: permissions, approve: approve)
+      refute_received :wrote
+      assert_received :asked_again
+
+      assert Enum.any?(result.messages, fn message ->
+               Enum.any?(message.parts, &match?(%Part.ToolReturn{status: :denied}, &1))
+             end)
+    end
+
     test "verdicts are parsed leniently but only known labels count" do
       labels = ~w(PASS FAIL)
       assert {:ok, "PASS", ""} = Judge.parse("**PASS**", labels)
       assert {:ok, "FAIL", "add sources"} = Judge.parse("Fail - add sources", labels)
       assert {:ok, "PASS", ""} = Judge.parse("pass.", labels)
       assert {:ok, "FAIL", "missing total"} = Judge.parse("Verdict: FAIL — missing total", labels)
+      assert {:ok, "FAIL", "✅ válido"} = Judge.parse("FAIL — ✅ válido", labels)
+      assert {:ok, "PASS", "bien"} = Judge.parse("PASS—bien", labels)
+      assert {:ok, "ALLOW", "ok"} = Judge.parse("  **ALLOW**: ok\r\n", ~w(ALLOW DENY ASK))
+
+      assert {:ok, "DENY", "not permitted"} =
+               Judge.parse("DENY\nnot permitted", ~w(ALLOW DENY ASK))
+
       assert {:ok, "FAIL", ""} = Judge.parse("Result: **FAIL**", labels)
 
       for {reply, word, reason} <- [
@@ -565,6 +632,8 @@ defmodule ExAgent.OutputValidatorsTest do
             "Maybe",
             "",
             "Pass-fail check: FAIL",
+            "PASS… FAIL",
+            "**PASS**?",
             "pass/fail: FAIL",
             "PASS?\nFAIL: no",
             "FAILED",
@@ -577,6 +646,11 @@ defmodule ExAgent.OutputValidatorsTest do
 
       for reply <- [
             "Allow? No: DENY",
+            "ALLOW→DENY",
+            "ALLOW\u200BDENY",
+            "ALLOW*DENY",
+            "**ALLOW**→DENY",
+            "ALLOW\u2028ASK",
             "Allow-list does not cover this. DENY",
             "Allowed",
             "`ALLOW`",

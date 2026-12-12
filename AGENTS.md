@@ -12,21 +12,23 @@ one independent review per objective, no re-review chains or routine parent reru
 Give the owner causal edit scope, not per-file permission loops. Dispatched workers
 do not delegate or expand their task merely from reading another document.
 
-Current phase: post-3.1.0 additive evolution targeting **3.2.0** on branch
-`3.2.0` (with `3.1.0` published on Hex from `main` / tag `v3.1.0`).
+Current phase: maintenance release **3.2.1** prepared on `main` over `3.2.0`
+(published on Hex from `main` / tag `v3.2.0`), with future additive features
+reserved for `3.3.0`.
 
 Branching model (2026-11-29):
 
-- Keep `main` on the latest published stable release line (`3.1.0` → `3.1.x`
-  hotfixes and HexDocs-only updates via `documentation.yml`).
-- Develop all `3.2.0` changes on branch `3.2.0`; merge `3.2.0` into `main` only
-  when releasing `3.2.0` (so `bin/release-check` preserves `origin/main`
-  ancestry). If a `3.1.x` hotfix lands on `main`, merge `main` back into `3.2.0`.
-- Keep `@version "3.1.0"` in `mix.exs` until the release-prep commit for
-  `3.2.0` so package/doc installation checks stay aligned with Hex.
-- Stability policy: published stable APIs follow SemVer (additive changes only in
-  `3.2.0`; no breaking changes to stable contracts). Candidate APIs may evolve
-  when justified under design §2.2 with a documented migration.
+- Keep `main` on the latest published stable release line (`3.2.0` → `3.2.x`
+  maintenance patches and HexDocs-only updates via `documentation.yml`).
+- Develop the next minor release (`3.3.0`) on a dedicated branch; merge it into
+  `main` only when releasing `3.3.0` (so `bin/release-check` preserves
+  `origin/main` ancestry). If a `3.2.x` patch lands on `main`, merge `main`
+  back into the minor branch.
+- Keep `@version` in `mix.exs` on the latest published release until the
+  release-prep commit so package/doc installation checks stay aligned with Hex.
+- Stability policy: published stable APIs follow SemVer (no breaking changes
+  to stable contracts in `3.x`). Candidate APIs may evolve across minor
+  releases when justified under design §2.2 with a documented migration.
 
 Standing decisions that are not reopened without new evidence:
 

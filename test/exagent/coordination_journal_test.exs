@@ -15,6 +15,19 @@ defmodule ExAgent.Coordination.JournalTest do
     assert Enum.all?(deliveries, &(&1.status == :accepted))
   end
 
+  test "malformed messages leave the journal alive and its cursor unchanged", %{bus: bus} do
+    j = journal(bus, [])
+    signal = Signal.new!("review.done", %{}, metadata: %{traceparent: nil})
+    {:ok, [], cursor} = Journal.events_since(j, :origin, "**", 1)
+
+    send(j, {:signal, Map.delete(signal, :id)})
+    send(j, {:signal, %{signal | metadata: %{traceparent: <<255>>}}})
+    assert {:ok, [], ^cursor} = Journal.events_since(j, cursor, "**", 1)
+
+    publish(bus, signal)
+    assert {:ok, [{_, ^signal}], _} = Journal.events_since(j, cursor, "**", 1)
+  end
+
   test "an expired cursor differs from the earliest retained page after 1000 sends", %{bus: bus} do
     j = journal(bus, max_entries: 100)
     {:ok, [], cursor} = Journal.events_since(j, :origin, "**", 1)

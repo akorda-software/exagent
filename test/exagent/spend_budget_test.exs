@@ -710,6 +710,38 @@ defmodule ExAgent.SpendBudgetTest do
     refute_received {:provider, :review}
   end
 
+  test "a spend policy mismatch cannot be accepted as a reviewer outage" do
+    attempts = :atomics.new(1, [])
+
+    reserve = fn ->
+      if :atomics.add_get(attempts, 1, 1) == 1,
+        do: :ok,
+        else: {:error, :spend_budget_policy_mismatch}
+    end
+
+    review =
+      ExAgent.Judge.output_validator(
+        model: model(self(), :review, "PASS"),
+        criteria: "Verify the answer.",
+        on_error: :accept
+      )
+
+    agent =
+      ExAgent.new(
+        model: "test",
+        spend_budget: budget(reserve: reserve),
+        output_validators: [review]
+      )
+
+    assert {:error,
+            %RunError{
+              reason: {:output_validation_failed, {:judge_failed, :spend_budget_policy_mismatch}},
+              partial: %{output: nil, request_count: 1}
+            }} = ExAgent.run(agent, "go")
+
+    refute_received {:provider, :review}
+  end
+
   test "a C7 advisor consultation uses the parent's budget" do
     {_store, config} = continuation()
     attempts = :atomics.new(1, [])

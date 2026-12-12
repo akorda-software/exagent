@@ -48,15 +48,25 @@ defmodule ExAgent.ClusterChaosTest do
     end
   end
 
-  test "recovers a delegated pause after worker and owner loss without repeating effects",
+  test "a delegated write stays uncertain after its worker dies under a live owner",
        %{socket: socket} do
+    delegated_pause(socket, :worker)
+  end
+
+  test "a delegated write is recovered after its owner VM dies without acknowledging it",
+       %{socket: socket} do
+    delegated_pause(socket, :node)
+  end
+
+  defp delegated_pause(socket, loss) do
     Cluster.reset_clock!()
-    namespace = "chaos-nested"
+    namespace = "chaos-nested-#{loss}"
     id = "nested"
     key = {namespace, id}
     store = Cluster.store(namespace, true)
     old = peer("nested_owner", socket)
     replacement = peer("nested_replacement", socket)
+    survivor = if loss == :node, do: peer("nested_survivor", socket), else: replacement
 
     try do
       assert :ok = call(old, Cluster, :hold_nested_pause, [namespace])
@@ -86,26 +96,12 @@ defmodule ExAgent.ClusterChaosTest do
       assert {:ok, %{status: :approved, continuation: ready}} =
                call(old, Cluster, :supply_nested, [namespace, call])
 
-      monitor = Process.monitor(old.control)
-      assert :ok = :peer.cast(old.control, :erlang, :halt, [137])
-      assert_receive {:DOWN, ^monitor, :process, _, _}, @timeout
+      halt_peer(old)
 
       assert {:ok, _} = call(replacement, Cluster, :activate, [key])
-      resuming = Task.async(fn -> call(replacement, Cluster, :resume, [key, ready]) end)
+      interrupt_publish(loss, replacement, key, ready, store)
 
-      await("the admitted child publish", fn ->
-        Enum.any?(Cluster.observations(namespace), &match?(["publish", _, _], &1))
-      end)
-
-      assert :ok = call(replacement, Cluster, :kill_nested_worker, [namespace, "publish"])
-      assert {:error, _} = Task.await(resuming, @timeout)
-      interrupted = record(store, id)
-      assert :ok = Cluster.clock_jump()
-
-      assert {:ok, %{status: :uncertain, continuation: nil}} =
-               Continuation.recover(store, id, nested_admin(interrupted, "recover-publish"))
-
-      assert {:ok, %{status: :uncertain, effects: effects, record: uncertain}} =
+      assert {:ok, %{status: :uncertain, continuation: nil, effects: effects, record: uncertain}} =
                Continuation.get(store, id, diagnostics: true)
 
       assert [%{effect_id: effect_id, run_id: ^child, tool_name: "publish", state: :uncertain}] =
@@ -120,17 +116,71 @@ defmodule ExAgent.ClusterChaosTest do
                  nested_admin(uncertain, "reconcile-publish")
                )
 
+      if loss == :node do
+        assert {:ok, _} = call(survivor, Cluster, :activate, [key])
+      end
+
       assert {:ok, %{status: :succeeded, run_id: ^root, output: "root done"}} =
-               call(replacement, Cluster, :resume, [key, reconciled])
+               call(survivor, Cluster, :resume, [key, reconciled])
 
       assert Enum.map(Cluster.observations(namespace), &hd/1) ==
                ["root_write", "child_write", "defer", "child_pause", "publish"]
 
       assert {:ok, %{status: :completed, pending: 0}} = Continuation.get(store, id)
     after
-      Enum.each([old, replacement], &stop/1)
+      [old, replacement, survivor] |> Enum.uniq() |> Enum.each(&stop/1)
       Cluster.reset_clock!()
     end
+  end
+
+  defp interrupt_publish(:worker, peer, {namespace, id} = key, ready, store) do
+    resuming = Task.async(fn -> call(peer, Cluster, :resume, [key, ready]) end)
+    await_publish(namespace)
+    assert :ok = call(peer, Cluster, :kill_nested_worker, [namespace, "publish"])
+    assert {:error, _} = Task.await(resuming, @timeout)
+
+    # The live Writer observes the kill and can release the drained claim.
+    interrupted = record(store, id)
+    assert %{"state" => "uncertain", "lease_until" => nil} = interrupted["execution"]
+
+    assert Enum.any?(interrupted["receipts"], fn {_, r} ->
+             r["operation"] == "tool_interrupted"
+           end)
+
+    assert {:error, :invalid_transition} =
+             Continuation.recover(store, id, nested_admin(interrupted, "recover-released"))
+
+    assert ^interrupted = record(store, id)
+  end
+
+  defp interrupt_publish(:node, peer, {namespace, id} = key, ready, store) do
+    # No caller can receive a reply when we halt the VM inside the effect.
+    assert :ok = :peer.cast(peer.control, Cluster, :resume, [key, ready])
+    await_publish(namespace)
+    halt_peer(peer)
+    interrupted = record(store, id)
+    assert interrupted["execution"]["state"] == "claimed"
+    assert {:ok, %{status: :executing, continuation: nil}} = Continuation.get(store, id)
+
+    assert {:error, :invalid_transition} =
+             Continuation.recover(store, id, nested_admin(interrupted, "recover-too-early"))
+
+    assert :ok = Cluster.clock_jump()
+
+    assert {:ok, %{status: :uncertain, continuation: nil}} =
+             Continuation.recover(store, id, nested_admin(interrupted, "recover-publish"))
+  end
+
+  defp await_publish(namespace) do
+    await("the admitted child publish", fn ->
+      Enum.any?(Cluster.observations(namespace), &match?(["publish", _, _], &1))
+    end)
+  end
+
+  defp halt_peer(peer) do
+    ref = Process.monitor(peer.control)
+    assert :ok = :peer.cast(peer.control, :erlang, :halt, [137])
+    assert_receive {:DOWN, ^ref, :process, _, _}, @timeout
   end
 
   defp nested_admin(record, operation) do
@@ -290,9 +340,7 @@ defmodule ExAgent.ClusterChaosTest do
   end
 
   defp fault(:kill, state) do
-    ref = Process.monitor(state.job.control)
-    assert :ok = :peer.cast(state.job.control, :erlang, :halt, [137])
-    assert_receive {:DOWN, ^ref, :process, _, _}, @timeout
+    halt_peer(state.job)
     assert [[state.delivery, "executing", 1]] == Cluster.deliveries(state.job_id)
     state
   end

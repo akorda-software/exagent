@@ -6,6 +6,7 @@ defmodule ExAgent.Eval.Accounting do
 
   alias ExAgent.Message.Usage
   alias ExAgent.UsageCoverage
+  alias ExAgent.UsageLimits.Money
 
   @doc false
   # The target fields of an `ExAgent.Eval.Result` from a run result (or its
@@ -136,16 +137,28 @@ defmodule ExAgent.Eval.Accounting do
       },
       requests: Enum.sum(Enum.map(gradings, & &1.requests)),
       request_coverage: coverage(Enum.map(gradings, & &1.request_coverage)),
-      cost_cents:
-        if(Enum.all?(gradings, &is_number(&1.cost_cents)),
-          do: Enum.sum(Enum.map(gradings, & &1.cost_cents))
-        ),
-      known_cost_cents:
-        Enum.reduce(gradings, nil, fn
-          %{known_cost_cents: cost}, sum when is_number(cost) -> (sum || 0) + cost
-          _, sum -> sum
-        end)
+      cost_cents: total_cost(gradings),
+      known_cost_cents: known_cost(gradings)
     }
+  end
+
+  def total_cost([]), do: nil
+
+  def total_cost(rows) do
+    Enum.reduce_while(rows, 0, fn
+      %{cost_cents: cost}, sum when is_number(cost) -> {:cont, Money.add_cents(sum, cost)}
+      _, _ -> {:halt, nil}
+    end)
+  end
+
+  def known_cost(rows) do
+    Enum.reduce(rows, nil, fn
+      %{known_cost_cents: cost}, sum when is_number(cost) and cost >= 0 ->
+        Money.add_cents(sum || 0, cost)
+
+      _, sum ->
+        sum
+    end)
   end
 
   defp from_counts(counts) do

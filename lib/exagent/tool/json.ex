@@ -151,7 +151,7 @@ defmodule ExAgent.Tool.JSON do
     do: {:ok, value}
 
   defp normalize(value, path) when is_binary(value) do
-    if String.valid?(value),
+    if String.valid?(value, :fast_ascii),
       do: {:ok, value},
       else: normalization_error(path, "json", "Expected valid UTF-8")
   end

@@ -338,8 +338,9 @@ defmodule ExAgent.Jobs do
 
   A caller may supply an opaque `:id` of 1 to 128 visible ASCII bytes to
   correlate submission and execution. A retained ID returns
-  `{:error, :job_id_in_use}` without starting work. An absent ID after eviction
-  or restart is not evidence for resubmission.
+  `{:error, :job_id_in_use}` without starting work. A running notification
+  keeps its ID reserved even if the result is evicted. An absent ID after
+  eviction or restart is not evidence for resubmission.
 
   The name must be valid UTF-8. An invalid byte sequence raises `ArgumentError`
   before submission. When the name is a slice of a larger binary, the admitted
@@ -446,7 +447,7 @@ defmodule ExAgent.Jobs do
   Wait through queueing and execution for a job to finish. If the wait
   expires first, return the current snapshot. Supply a positive
   `timeout` in milliseconds. Use `status/2` for a single read.
-  For a local store, time spent waiting in its mailbox counts toward that timeout.
+  For a local store, lookup and time spent in its mailbox count toward that timeout.
   The maximum is `4_294_962_295` ms, leaving five seconds for call overhead.
   Waiting on a finished job reads its retained result even if its notification
   has already been sent. Waiting never affects completion delivery.
@@ -461,16 +462,9 @@ defmodule ExAgent.Jobs do
     validate_wait!(timeout)
 
     call_timeout = timeout + @wait_call_slack
-
-    case GenServer.whereis(jobs) do
-      pid when is_pid(pid) and node(pid) == node() ->
-        deadline = System.monotonic_time(:millisecond) + call_timeout
-        ServerCall.call(pid, {:wait, id, timeout, deadline}, call_timeout, :unavailable)
-
-      server ->
-        # Another VM has its own monotonic clock, so a remote wait has no deadline.
-        ServerCall.call(server || jobs, {:wait, id, timeout, nil}, call_timeout, :unavailable)
-    end
+    deadline = CallTimeout.deadline(call_timeout)
+    # The store only compares this clock for a caller on its own VM.
+    ServerCall.call(jobs, {:wait, id, timeout, deadline}, call_timeout, :unavailable, deadline)
   end
 
   @doc false
@@ -1130,21 +1124,11 @@ defmodule ExAgent.Jobs do
   end
 
   def handle_call(
-        {:start_watched, :start_with_id, id, _, _, _, watcher, token, _bind},
-        _from,
-        state
-      )
-      when is_map_key(state.jobs, id) do
-    send(watcher, {:exagent_job_rejected, token, :job_id_in_use})
-    {:reply, {:error, :job_id_in_use}, state}
-  end
-
-  def handle_call(
-        {:start_watched, _command, id, name, fun, timeout, watcher, token, bind},
+        {:start_watched, command, id, name, fun, timeout, watcher, token, bind},
         _from,
         state
       ) do
-    case admit_job(state, id, name, fun, nil, timeout, bind) do
+    case admit_job(state, {command, id}, name, fun, nil, timeout, bind) do
       {:reply, {:ok, job}, state} ->
         monitor = Process.monitor(watcher, tag: {:job_exec_watcher_down, id})
         {:reply, {:ok, job}, put_in(state.exec_watchers[id], {watcher, monitor, token})}
@@ -1155,14 +1139,9 @@ defmodule ExAgent.Jobs do
     end
   end
 
-  def handle_call({:start_with_id, id, _, _, _, _}, _from, state) when is_map_key(state.jobs, id),
-    do: {:reply, {:error, :job_id_in_use}, state}
-
-  def handle_call({:start_with_id, id, name, fun, notify, timeout}, from, state),
-    do: handle_call({:start, id, name, fun, notify, timeout}, from, state)
-
-  def handle_call({:start, id, name, fun, notify, timeout}, _from, state),
-    do: admit_job(state, id, name, fun, notify, timeout, nil)
+  def handle_call({command, id, name, fun, notify, timeout}, _from, state)
+      when command in [:start, :start_with_id],
+      do: admit_job(state, {command, id}, name, fun, notify, timeout, nil)
 
   def handle_call({:status, id}, _from, state), do: {:reply, fetch(state, id), state}
 
@@ -1171,7 +1150,7 @@ defmodule ExAgent.Jobs do
       match?(%Job{status: s} when s in [:queued, :running], state.jobs[id]) ->
         {:reply, {:retained, :active_job}, state}
 
-      Enum.any?(state.notices, fn {_, job_id} -> job_id == id end) ->
+      Map.has_key?(state.notices, id) ->
         {:reply, {:retained, :job_delivery_unconfirmed}, state}
 
       true ->
@@ -1255,9 +1234,9 @@ defmodule ExAgent.Jobs do
     {:noreply, dispatch_next(finish_exit(state, ref, entry, reason))}
   end
 
-  def handle_info({:job_notice_down, ref, :process, _pid, _reason}, %{notices: notices} = state)
-      when is_map_key(notices, ref),
-      do: {:noreply, %{state | notices: Map.delete(notices, ref)}}
+  def handle_info({{:job_notice_down, id}, ref, :process, _pid, _reason}, state)
+      when :erlang.map_get(id, state.notices) == ref,
+      do: {:noreply, %{state | notices: Map.delete(state.notices, id)}}
 
   def handle_info(
         {{:job_exec_watcher_down, id}, monitor, :process, _pid, reason},
@@ -1321,11 +1300,19 @@ defmodule ExAgent.Jobs do
 
   def handle_info(_message, state), do: {:noreply, state}
 
-  defp admit_job(state, id, name, fun, notify, timeout, bind) do
+  # A notifier can outlive the finished snapshot. Until its own DOWN is
+  # observed, a lookup from that notifier must not see an unrelated new job.
+  defp admit_job(state, {command, id}, _, _, _, _, _)
+       when is_map_key(state.jobs, id) or is_map_key(state.notices, id) do
+    reason = if command == :start_with_id, do: :job_id_in_use, else: :busy
+    {:reply, {:error, reason}, state}
+  end
+
+  defp admit_job(state, {_, id}, name, fun, notify, timeout, bind) do
     full = map_size(state.running) >= state.opts.max_running
     notices_full = state.reserved_notices + map_size(state.notices) >= state.opts.max_running
 
-    if Map.has_key?(state.jobs, id) or (notify != nil and notices_full) or
+    if (notify != nil and notices_full) or
          (full and map_size(state.queued) >= state.opts.max_queued) do
       {:reply, {:error, :busy}, state}
     else
@@ -1677,8 +1664,8 @@ defmodule ExAgent.Jobs do
   defp start_notice(state, notify, job) do
     case Task.Supervisor.start_child(state.sup, fn -> notify.(job) end) do
       {:ok, pid} ->
-        ref = Process.monitor(pid, tag: :job_notice_down)
-        put_in(state.notices[ref], job.id)
+        ref = Process.monitor(pid, tag: {:job_notice_down, job.id})
+        put_in(state.notices[job.id], ref)
 
       {:error, _reason} ->
         state

@@ -346,6 +346,72 @@ defmodule ExAgent.FlowAdmissionTest do
     assert Record.unresolved?(record["execution"])
   end
 
+  for {phase, admitted} <- [select: "selecting", merge: "merging"] do
+    @tag :wall_clock
+    @tag phase: phase, admitted: admitted
+    test "a blocked #{phase} stops at the deadline without confirming or repeating a host phase",
+         c do
+      owner = self()
+
+      flow =
+        Map.put(definition(owner), c.phase, fn _ ->
+          send(owner, {:blocked, self()})
+          receive do: (:proceed -> {:ok, "A"})
+        end)
+
+      deadline = System.monotonic_time(:millisecond) + 800
+
+      task =
+        Task.async(fn ->
+          Flow.run(flow, "root", continuation: c.config, root_options: [deadline: deadline])
+        end)
+
+      assert_receive {:blocked, worker}, 1_000
+      ref = Process.monitor(worker)
+
+      try do
+        assert_receive {:DOWN, ^ref, :process, ^worker, _}, 2_000
+
+        assert {:error, %ExAgent.RunError{reason: :deadline_exceeded, partial: partial}} =
+                 Task.await(task)
+
+        assert {:ok, record} = Store.load_record(c.store, :agent, "flow")
+        assert record["execution"]["progress"]["runtime"]["flow"]["phase"] == c.admitted
+        assert Record.unresolved?(record["execution"])
+        assert is_nil(partial.continuation_checkpoint)
+
+        if c.phase == :merge do
+          assert_received :selected
+          assert_received :model
+          assert [%{status: :succeeded, output: "A"}] = partial.steps
+        end
+
+        assert {:error, %ExAgent.RunError{}} =
+                 Flow.resume(flow, reference(record), continuation: c.config)
+
+        assert {:ok, ^record} = Store.load_record(c.store, :agent, "flow")
+        refute_received {:blocked, _}
+        refute_received :selected
+        refute_received :model
+        refute_received :merged
+      after
+        send(worker, :proceed)
+      end
+    end
+  end
+
+  test "losing the selector worker keeps admission unresolved and the owner alive", c do
+    flow = %{definition(self()) | select: fn _ -> Process.exit(self(), :kill) end}
+
+    assert {:error, %ExAgent.RunError{reason: :continuation_uncertain}} =
+             Flow.run(flow, "root", continuation: c.config)
+
+    assert {:ok, record} = Store.load_record(c.store, :agent, "flow")
+    assert record["execution"]["progress"]["runtime"]["flow"]["phase"] == "selecting"
+    assert Record.unresolved?(record["execution"])
+    refute_received :model
+  end
+
   test "shared authority admits one Model request exactly and preserves partial after a rejected sibling",
        c do
     owner = self()

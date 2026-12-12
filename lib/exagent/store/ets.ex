@@ -73,6 +73,9 @@ defmodule ExAgent.Store.ETS do
     %{id: {__MODULE__, name}, start: {__MODULE__, :start_link, [opts]}, type: :worker}
   end
 
+  @impl GenServer
+  def format_status(status), do: ExAgent.Runtime.format_status(status, :redacted)
+
   @impl true
   def init({:isolated, __MODULE__}),
     do: init_table(:ets.new(@isolated_table, [:ordered_set, :public]))

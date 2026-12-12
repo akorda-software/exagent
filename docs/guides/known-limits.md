@@ -124,7 +124,7 @@ admission. Each guide gives the configuration, results and failure handling.
 | Direct OTLP HTTP | Native exporter timeout/shutdown can retain profiles, atoms or sockets. Use an application-owned isolated VM/Collector when bounded cleanup is required. |
 | GenAI metrics | Native and ReqLLM bridge histograms require a host-owned experimental 0.6 metric SDK and reader. The histograms leave out unknown token totals. |
 | GenAI trace content | The Erlang span API accepts scalars and homogeneous arrays. Opt-in content uses bounded redacted JSON under `exagent.content.*`. |
-| Dependency warnings | Stock TOML/WebSockex/gproc can emit diagnostics. Review your graph; a functional integration does not imply warning-free dependencies. |
+| Dependency warnings | TOML 0.7.0 and gproc 1.2.0 can emit compiler diagnostics. The WebSockex bitstring warnings are resolved in 0.5.2. |
 
 For the corresponding application handling, see
 [Models](models-and-limits.md), [Runtime](runtime-and-events.md),

@@ -1,12 +1,80 @@
 defmodule ExAgent.Frame10AdmissionTest do
   use ExUnit.Case, async: false
-  alias ExAgent.Store
+  alias ExAgent.{ExecutionScope, Store}
   alias ExAgent.Frame10OperationsFixture, as: F
   alias ExAgent.Continuation.{Frame, Record, RequestData, ToolEvidence}
 
   setup do
     start_supervised!({Store.ETS, name: __MODULE__})
     %{store: Store.scoped({Store.ETS, __MODULE__}, "admission10")}
+  end
+
+  test "a restored step inherits the saved UTC ceiling even if the clock conversion rounded up",
+       %{store: store} do
+    deadline = System.monotonic_time(:millisecond) + 60_000
+    assert {:ok, scope} = ExecutionScope.start_structural("root", deadline: deadline)
+    on_exit(fn -> ExecutionScope.stop(scope) end)
+    assert {:ok, %{"deadline_at" => converted}} = ExecutionScope.authority(scope)
+
+    # Reproduce the one-millisecond difference without racing the system clock.
+    saved = converted - 1
+
+    create =
+      put_in(F.create(), ~w(payload execution progress runtime authority root deadline_at), saved)
+
+    initial = F.commit(store, nil, create)
+    claimed = F.commit(store, initial, F.claim())
+    frame = F.root(claimed)
+    assert :ok = ExecutionScope.restore_composition_tree(scope, frame)
+    assert {:ok, leaf} = ExecutionScope.join(scope, "B", %ExAgent.Models.Test{}, [])
+    assert {:ok, authority} = ExecutionScope.authority(leaf)
+
+    node =
+      F.node(frame, "B", "root", %{
+        "kind" => "step",
+        "step_id" => "B",
+        "index" => 0,
+        "input" => "root input"
+      })
+
+    payload = %{"node_id" => "B", "node" => node, "authority" => Map.delete(authority, "usage")}
+    late = put_in(payload, ["authority", "deadline_at"], converted)
+    command = F.worker(claimed, "step_input", late)
+
+    assert {:error, :invalid_record} =
+             Store.transition(store, :agent, "conversation", claimed["revision"], command)
+
+    committed = F.op(store, claimed, "step_input", payload)
+    assert F.root(committed)["authority"]["B"]["deadline_at"] == saved
+  end
+
+  test "restoring an active delegate preserves both local and stored deadlines", %{store: store} do
+    frame = store |> F.awaiting_pause() |> F.root()
+    deadline = System.monotonic_time(:millisecond) + 60_000
+    assert {:ok, scope} = ExecutionScope.start_structural("root", deadline: deadline)
+    on_exit(fn -> ExecutionScope.stop(scope) end)
+    assert {:ok, %{"deadline_at" => host}} = ExecutionScope.authority(scope)
+    model = %ExAgent.Models.Test{}
+    assert {:ok, step} = ExecutionScope.join(scope, "B", model, [])
+    assert {:ok, delegate} = ExecutionScope.join(step, "D", model, [])
+
+    frame =
+      frame
+      |> put_in(~w(authority root deadline_at), host + 1)
+      |> put_in(~w(authority B deadline_at), host - 1)
+      |> put_in(~w(authority D deadline_at), host - 2)
+
+    assert :ok = ExecutionScope.restore_composition_tree(scope, frame)
+    assert {:ok, child} = ExecutionScope.join(delegate, "child", model, [])
+
+    for {node, limit} <- [
+          {scope, host},
+          {step, host - 1},
+          {delegate, host - 2},
+          {child, host - 2}
+        ] do
+      assert {:ok, %{"deadline_at" => ^limit}} = ExecutionScope.authority(node)
+    end
   end
 
   test "RequestData2 binds the result schema and reads the legacy preimage", %{

@@ -60,7 +60,10 @@ defmodule ExAgent.GuardrailTest do
           "type" => "object",
           "properties" => %{"amount" => %{"type" => "integer"}}
         },
-        call: fn args -> send(owner, {:paid, args}) && "raw" end
+        call: fn args ->
+          send(owner, {:paid, args})
+          "raw"
+        end
       )
 
   defp returns(messages),
@@ -155,7 +158,10 @@ defmodule ExAgent.GuardrailTest do
     owner = self()
 
     guard =
-      Guardrail.tool_input("amount", fn %{args: args} -> send(owner, {:checked, args}) && :ok end)
+      Guardrail.tool_input("amount", fn %{args: args} ->
+        send(owner, {:checked, args})
+        :ok
+      end)
 
     agent =
       ExAgent.new(model: model([call(), "done"]), tools: [pay(owner)], capabilities: [guard])
@@ -193,7 +199,12 @@ defmodule ExAgent.GuardrailTest do
 
     producer =
       Task.async(fn ->
-        send(owner, {:exagent_tool_dispatched, ref, owner, "pending"})
+        send(
+          owner,
+          {:exagent_tool_dispatched, ref, owner, "pending", :infinity,
+           ExAgent.Run.ToolTimer.new()}
+        )
+
         :atomics.put(gate, 1, 1)
         send(owner, {:exagent_batch, ref, []})
       end)
@@ -218,12 +229,28 @@ defmodule ExAgent.GuardrailTest do
 
   test "input checks receive only the user input, in order, before any model IO" do
     parent = self()
-    first = Guardrail.input("first", fn value -> send(parent, {:first, value}) && :ok end)
-    last = Guardrail.input("last", fn _ -> send(parent, :unreachable) && :ok end)
+
+    first =
+      Guardrail.input("first", fn value ->
+        send(parent, {:first, value})
+        :ok
+      end)
+
+    last =
+      Guardrail.input("last", fn _ ->
+        send(parent, :unreachable)
+        :ok
+      end)
 
     agent =
       ExAgent.new(
-        model: model([fn _, _ -> send(parent, :requested) && "done" end]),
+        model:
+          model([
+            fn _, _ ->
+              send(parent, :requested)
+              "done"
+            end
+          ]),
         instructions: "private",
         capabilities: [first, %Hooks{rules: [Guardrail.input("limit", &trip/1), last]}]
       )
@@ -325,7 +352,10 @@ defmodule ExAgent.GuardrailTest do
             %RunError{reason: {:guardrail_tripped, "amount", :tool_input, "large"}, partial: p}} =
              ExAgent.run(agent, "pay",
                permissions: Permissions.new!(default: :ask),
-               approve: fn _ -> send(parent, :approve) && :approve end
+               approve: fn _ ->
+                 send(parent, :approve)
+                 :approve
+               end
              )
 
     assert [%{status: :not_executed}] = returns(p.messages)
@@ -359,7 +389,10 @@ defmodule ExAgent.GuardrailTest do
 
     tool = %{
       pay(parent)
-      | call: fn args -> send(parent, {:paid, args}) && {:ok, "raw-private", usage} end
+      | call: fn args ->
+          send(parent, {:paid, args})
+          {:ok, "raw-private", usage}
+        end
     }
 
     rule =
@@ -652,7 +685,12 @@ defmodule ExAgent.GuardrailTest do
 
   test "Frame3 resumes an approved call without rechecking an earlier user input", %{store: store} do
     owner = self()
-    rule = Guardrail.input("prompt", fn input -> send(owner, {:input, input}) && :ok end)
+
+    rule =
+      Guardrail.input("prompt", fn input ->
+        send(owner, {:input, input})
+        :ok
+      end)
 
     agent =
       ExAgent.new(model: model([call(), "done"]), tools: [pay(self())], capabilities: [rule])

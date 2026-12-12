@@ -90,7 +90,8 @@ defmodule ExAgent.Permissions do
 
   Argument globs match the entire string. `*` matches zero or more bytes
   and `?` matches one byte, including line breaks. Use literal text to match
-  a specific multibyte character. Tool-name globs also support `*` and `?`.
+  a specific multibyte character. Tool-name globs follow the same whole-string
+  and byte rules. A failed match operation denies the call.
 
   Structured argument comparators are candidate variants.
 
@@ -208,9 +209,11 @@ defmodule ExAgent.Permissions do
   def possible?(%__MODULE__{rules: rules} = permissions, name, action) do
     decide(permissions, name) == action or
       Enum.any?(rules, fn
-        {regex, ^action, _, _} -> Regex.match?(regex, name)
+        {regex, ^action, _, _} -> matches_name?(regex, name)
         _ -> false
       end)
+  catch
+    :permission_match_failed -> false
   end
 
   defp select(%__MODULE__{rules: rules}, name, args) do
@@ -226,10 +229,10 @@ defmodule ExAgent.Permissions do
   defp checked_action(action) when action in @actions, do: action
   defp checked_action(_), do: :deny
 
-  defp matches?({regex, _}, name, _args), do: Regex.match?(regex, name)
+  defp matches?({regex, _}, name, _args), do: matches_name?(regex, name)
 
   defp matches?({regex, action, _, predicates}, name, args) do
-    Regex.match?(regex, name) and
+    matches_name?(regex, name) and
       Enum.reduce(predicates, true, fn
         {path, glob, pattern}, matched? when is_binary(glob) ->
           matched? and matches_text?(argument(args, path), pattern)
@@ -254,8 +257,20 @@ defmodule ExAgent.Permissions do
 
   defp matches_comparator?(:error, _, _), do: false
 
-  defp text_matches?(pattern, text) do
-    case :re.run(text, Regex.re_pattern(pattern), [:report_errors, {:capture, :none}]) do
+  # C7 and rule references store the original ^...$ expression. Only a name
+  # containing LF needs different compile options for . and the final $.
+  defp matches_name?(regex, name) do
+    if :binary.match(name, "\n") != :nomatch and Regex.opts(regex) in [[], ""] do
+      run_match(Regex.source(regex), name, [:dotall, :dollar_endonly])
+    else
+      text_matches?(regex, name)
+    end
+  end
+
+  defp text_matches?(pattern, text), do: run_match(Regex.re_pattern(pattern), text, [])
+
+  defp run_match(pattern, text, opts) do
+    case :re.run(text, pattern, [:report_errors, {:capture, :none} | opts]) do
       :match -> true
       :nomatch -> false
       {:error, _} -> throw(:permission_match_failed)

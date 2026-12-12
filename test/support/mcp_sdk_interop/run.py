@@ -173,7 +173,8 @@ def manifest() -> dict[str, str]:
     files = list((ROOT / "lib").rglob("*.ex"))
     files += [ROOT / "mix.exs", ROOT / "mix.lock", ROOT / "README.md",
               ROOT / "config" / "test.exs", ROOT / "test" / "test_helper.exs"]
-    files += [HERE / "probe.exs", HERE / "peer.py", HERE / "run.py"]
+    files += [ROOT / "test" / "support" / "synchronization.ex",
+              HERE / "probe.exs", HERE / "peer.py", HERE / "run.py"]
     return {str(path.relative_to(ROOT)): sha(path) for path in sorted(files)}
 
 

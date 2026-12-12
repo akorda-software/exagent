@@ -61,6 +61,9 @@ defmodule ExAgent.Runtime.Index do
     end
   end
 
+  @impl GenServer
+  def format_status(status), do: ExAgent.Runtime.format_status(status, :redacted)
+
   @impl true
   def init(_) do
     :ets.new(__MODULE__, [:named_table, :protected, read_concurrency: true])

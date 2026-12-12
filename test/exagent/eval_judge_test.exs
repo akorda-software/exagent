@@ -51,6 +51,53 @@ defmodule ExAgent.EvalJudgeTest do
       usage: %Usage{input_tokens: nil, output_tokens: nil}
     }
 
+  test "a label-first grade retries a contradictory PASS and accounts for both reviews" do
+    for reply <- [
+          "PASS / FAIL",
+          "PASS → FAIL",
+          "PASS. Result：FAIL",
+          ~s(PASS or "FAIL"),
+          "PASS. Result: [FAIL]"
+        ] do
+      model = %Test{script: [reply, "FAIL: missing total"]}
+      grader = Eval.judge(model: model, criteria: "Total", reasoning: false)
+      report = Eval.run(target(), [Case.new("a", "go")], evaluators: [grader])
+
+      assert [
+               %{
+                 passed: false,
+                 grading: %{requests: 2},
+                 scores: [%{passed: false, reason: "missing total"}]
+               }
+             ] = report.results
+    end
+  end
+
+  test "a change of judge grammar is not attributed to the target" do
+    for {reasoning, reply} <- [{true, "VERDICT: PASS"}, {false, "PASS"}] do
+      model = %Test{label: reply}
+      grader = Eval.judge(model: model, criteria: "Total", reasoning: reasoning)
+      settings = ExAgent.new(model: model).model_settings
+
+      previous =
+        Eval.Provenance.evaluator_version(
+          {:judge, 1},
+          ["Total", settings, 16_000, nil, reasoning, model],
+          nil,
+          false
+        )
+
+      cases = [Case.new("a", "go")]
+      before = Eval.run(target(), cases, evaluators: [%{grader | version: previous}])
+      current = Eval.run(target(), cases, evaluators: [grader])
+
+      assert %{changed_cases: ["a"], comparable_case_count: 0} =
+               Report.compare(before, current)
+
+      assert %{changed_cases: [], comparable_case_count: 1} = Report.compare(current, current)
+    end
+  end
+
   test "the judge's usage is the attempt's grading, apart from the target's" do
     # The second review answers the format reminder.
     reviewer = %Test{

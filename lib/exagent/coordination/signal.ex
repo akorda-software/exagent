@@ -216,19 +216,7 @@ defmodule ExAgent.Coordination.Signal do
   def child(parent, type, data \\ %{}, opts \\ [])
 
   def child(%__MODULE__{} = parent, type, data, opts) do
-    Options.check!(
-      nonempty_text?(parent.id),
-      "Coordination.Signal.child",
-      :parent,
-      "a signal with a nonempty UTF-8 string :id"
-    )
-
-    Options.check!(
-      is_nil(parent.correlation_id) or nonempty_text?(parent.correlation_id),
-      "Coordination.Signal.child",
-      :parent,
-      "a signal with nil or a nonempty UTF-8 string :correlation_id"
-    )
+    Options.check!(valid?(parent), "Coordination.Signal.child", :parent, "a valid signal")
 
     opts = Options.validate!(opts, "Coordination.Signal.child", @child_options)
     metadata = opts[:metadata]
@@ -289,11 +277,11 @@ defmodule ExAgent.Coordination.Signal do
   `ArgumentError` if `signal` is not a `%ExAgent.Coordination.Signal{}`.
   """
   @spec strip_content(t()) :: t()
-  def strip_content(%__MODULE__{} = signal) do
+  def strip_content(%{metadata: metadata} = signal) when is_struct(signal, __MODULE__) do
     stripped_metadata =
-      if non_struct_map?(signal.metadata) do
+      if non_struct_map?(metadata) do
         for key <- @correlation_metadata_keys,
-            {:ok, value} <- [Map.fetch(signal.metadata, key)],
+            {:ok, value} <- [Map.fetch(metadata, key)],
             nonempty_text?(value),
             into: %{} do
           {key, value}
@@ -302,7 +290,9 @@ defmodule ExAgent.Coordination.Signal do
         %{}
       end
 
-    %{signal | data: %{}, metadata: stripped_metadata}
+    signal
+    |> Map.take([:__struct__ | @fields])
+    |> Map.merge(%{data: %{}, metadata: stripped_metadata})
   end
 
   def strip_content(_) do
@@ -313,12 +303,13 @@ defmodule ExAgent.Coordination.Signal do
   @doc false
   # The envelope that new/3 builds: Bus.publish rejects hand-made structs outside it.
   def valid?(%__MODULE__{} = signal) do
-    nonempty_text?(signal.id) and valid_type?(signal.type) and
-      match?(%DateTime{time_zone: "Etc/UTC"}, signal.time) and
+    map_size(signal) == length(@fields) + 1 and Enum.all?(@fields, &Map.has_key?(signal, &1)) and
+      nonempty_text?(signal.id) and valid_type?(signal.type) and
+      ExAgent.Timestamp.valid?(signal.time) and signal.time.time_zone == "Etc/UTC" and
       Enum.all?(
         [signal.source, signal.subject, signal.correlation_id, signal.causation_id],
         &(is_nil(&1) or nonempty_text?(&1))
-      ) and non_struct_map?(signal.metadata)
+      ) and non_struct_map?(signal.metadata) and valid_traceparent?(signal.metadata)
   end
 
   def valid?(_), do: false
@@ -342,26 +333,25 @@ defmodule ExAgent.Coordination.Signal do
     end
 
     if Keyword.has_key?(opts, :time) do
-      Options.check!(match?(%DateTime{}, opts[:time]), label, :time, "a DateTime")
+      Options.check!(ExAgent.Timestamp.valid?(opts[:time]), label, :time, "a valid DateTime")
     end
 
     metadata = Keyword.fetch!(opts, :metadata)
     Options.check!(non_struct_map?(metadata), label, :metadata, "a map")
 
-    case Map.fetch(metadata, :traceparent) do
-      {:ok, traceparent} ->
-        Options.check!(
-          is_nil(traceparent) or nonempty_text?(traceparent),
-          label,
-          :metadata,
-          "a map with nil or a nonempty UTF-8 string :traceparent"
-        )
-
-      :error ->
-        :ok
-    end
+    Options.check!(
+      valid_traceparent?(metadata),
+      label,
+      :metadata,
+      "a map with nil or a nonempty UTF-8 string :traceparent"
+    )
 
     opts
+  end
+
+  defp valid_traceparent?(metadata) do
+    traceparent = Map.get(metadata, :traceparent)
+    is_nil(traceparent) or nonempty_text?(traceparent)
   end
 
   defp build_signal(type, data, opts) do

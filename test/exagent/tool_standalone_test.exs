@@ -7,6 +7,18 @@ defmodule ExAgent.ToolStandaloneTest do
     Tool.new(Keyword.merge([name: "action", takes_ctx: false, call: call], opts))
   end
 
+  test "a newline in a tool name cannot escape a deny rule or extend an allow rule" do
+    owner = self()
+    permissions = ExAgent.Permissions.new!(rules: [{"*", :deny}, {"read", :allow}])
+
+    for name <- ["re\nad", "read\n"] do
+      action = tool(fn _ -> send(owner, :effect) end, name: name)
+      assert {:ok, %{status: :not_executed}} = Tool.execute(action, %{}, permissions: permissions)
+    end
+
+    refute_received :effect
+  end
+
   test "a timed-out write records exactly one effect and its unknown outcome" do
     count = :atomics.new(1, [])
 
@@ -80,6 +92,140 @@ defmodule ExAgent.ToolStandaloneTest do
       for {pid, ref} <- workers do
         assert_receive {:DOWN, ^ref, :process, ^pid, _}, 1_000
         refute pid in Process.list()
+      end
+    end
+  end
+
+  test "an argument outside the supported JSON number domain is a validation failure" do
+    test = self()
+    action = tool(fn _ -> send(test, :effect) end)
+
+    assert {:ok, %{status: :validation_error, reason: :invalid_arguments}} =
+             Tool.execute(action, %{nested: [1.0e30]})
+
+    refute_received :effect
+  end
+
+  for previous <- [:unknown, :failed] do
+    @tag previous: previous
+    test "a denied read retry preserves the earlier #{previous} result", %{previous: status} do
+      test = self()
+      approvals = :atomics.new(1, [])
+      usage = %ExAgent.Message.Usage{input_tokens: 3, output_tokens: 2}
+
+      read =
+        tool(
+          fn _ ->
+            send(test, :read)
+            if status == :unknown, do: {:unknown, :lost, usage}, else: {:error, :lost}
+          end,
+          effect: :read
+        )
+
+      approve = fn _ -> if :atomics.add_get(approvals, 1, 1) == 1, do: :approve, else: :deny end
+
+      assert {:error, %{receipts: [receipt], not_started: []} = report} =
+               Tool.execute_many([{read, %{}}],
+                 attempts: 3,
+                 permissions: ExAgent.Permissions.new!(default: :ask),
+                 approve: approve
+               )
+
+      assert receipt.status == status
+      assert receipt.reason == {:tool_execution_failed, "action", :lost}
+      assert receipt.attempts == 2
+      assert report[status] == [0]
+      if status == :unknown, do: assert(receipt.usage == usage)
+      assert_received :read
+      refute_received :read
+    end
+  end
+
+  test "a failed or killed mapper leaves the tool undispatched" do
+    owner = self()
+    action = tool(fn _ -> send(owner, :effect) end)
+
+    for mapper <- [
+          fn _, _ -> raise "invalid input" end,
+          fn _, _ -> Process.exit(self(), :kill) end
+        ] do
+      assert {:error, %{receipts: [receipt], not_started: [0], unknown: []}} =
+               Tool.chain([{action, mapper}], nil)
+
+      assert %{status: :not_executed, reason: :argument_mapping_failed, attempts: 0} = receipt
+    end
+
+    refute_received :effect
+  end
+
+  test "a deadline that has passed prevents even the first argument mapper" do
+    test = self()
+    action = tool(fn _ -> send(test, :effect) end)
+
+    map = fn _, _ ->
+      send(test, :map)
+      %{}
+    end
+
+    assert {:error, %{receipts: [%{reason: :deadline_exceeded, attempts: 0}], not_started: [0]}} =
+             Tool.chain([{action, map}], nil, deadline: System.monotonic_time(:millisecond) - 1)
+
+    refute_received :effect
+    refute_received :map
+  end
+
+  for mode <- [:chain, :compensation] do
+    @tag :wall_clock
+    @tag mode: mode
+    test "the shared deadline stops a blocked #{mode} mapper and no effect is dispatched", %{
+      mode: mode
+    } do
+      test = self()
+      action = tool(fn _ -> send(test, :late_effect) end)
+
+      hold = fn ->
+        send(test, {:hold, self()})
+        receive do: (:proceed -> %{})
+      end
+
+      opts = [deadline: System.monotonic_time(:millisecond) + 600]
+
+      task =
+        Task.async(fn ->
+          case mode do
+            :chain ->
+              Tool.chain([{action, fn _, _ -> hold.() end}], nil, opts)
+
+            :compensation ->
+              undo = [compensate: {action, fn _ -> hold.() end}]
+              done = tool(fn _ -> "confirmed" end)
+              fail = tool(fn _ -> {:error, :failed} end)
+              Tool.execute_many([{done, %{}, undo}, {fail, %{}}], opts)
+          end
+        end)
+
+      assert_receive {:hold, mapper}, 1_000
+      ref = Process.monitor(mapper)
+
+      try do
+        assert_receive {:DOWN, ^ref, :process, ^mapper, _}, 2_000
+        assert {:error, report} = Task.await(task)
+
+        receipt =
+          case mode do
+            :chain ->
+              hd(report.receipts)
+
+            :compensation ->
+              assert report.confirmed == [0] and report.failed == [1]
+              [{0, undo}] = report.compensations
+              undo
+          end
+
+        assert %{status: :not_executed, attempts: 0, reason: :deadline_exceeded} = receipt
+        refute_received :late_effect
+      after
+        send(mapper, :proceed)
       end
     end
   end

@@ -90,9 +90,11 @@ defmodule ExAgent.Continuation.Transition do
              Record.text?(command["record_id"]),
          true <- is_map(command["payload"]),
          true <- command["operation"] != "renew_lease" or Lease.request?(command["payload"]),
-         {:ok, bytes} <- Record.canonical(command) do
+         # The command is already plain JSON with unique binary keys.
+         # Keep canonical order for the digest. Key order cannot affect length.
+         {:ok, encoded} <- Jason.encode_to_iodata(command, maps: :strict) do
       cond do
-        byte_size(bytes) <= Record.max_bytes() -> {:ok, command}
+        IO.iodata_length(encoded) <= Record.max_bytes() -> {:ok, command}
         command["operation"] == "supply_result" -> {:error, :record_limit}
         true -> {:error, :invalid_command}
       end

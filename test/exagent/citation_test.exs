@@ -178,10 +178,11 @@ defmodule ExAgent.CitationTest do
     test "discarding an invalid citation preserves an incomplete terminal and its usage (streamed: #{@streamed?})" do
       valid = citation()
       invalid = %{valid | answer_range: %{@range | end: 100}}
+      incomplete = valid |> Map.delete(:quote) |> Map.put(:extra, "unrelated")
 
       response = %Response{
         parts: [%Part.Text{content: "truncated"}],
-        citations: [invalid, valid],
+        citations: [invalid, incomplete, valid],
         finish_reason: :length,
         usage: %Usage{input_tokens: 21, output_tokens: 9}
       }

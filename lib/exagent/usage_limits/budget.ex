@@ -504,24 +504,17 @@ defmodule ExAgent.UsageLimits.Budget do
 
   defp invoke(deadline, failure, callback, write_backend \\ nil) do
     if CallTimeout.remaining(deadline) > 0 and not in_caller_transaction?(write_backend) do
-      task =
-        RuntimeTask.start(fn ->
-          case CallTimeout.remaining(deadline) do
-            0 -> failure
-            timeout -> safe_call(callback, timeout, failure)
-          end
-        end)
+      call = fn ->
+        case CallTimeout.remaining(deadline) do
+          0 -> failure
+          timeout -> safe_call(callback, timeout, failure)
+        end
+      end
 
-      case Task.yield(task, CallTimeout.remaining(deadline)) do
-        {:ok, reply} ->
-          if expired?(deadline), do: failure, else: reply
-
-        {:exit, _} ->
-          failure
-
-        nil ->
-          Task.shutdown(task, :brutal_kill)
-          failure
+      case RuntimeTask.run_until(deadline, call) do
+        {:ok, reply} -> if expired?(deadline), do: failure, else: reply
+        {:exit, _} -> failure
+        :timeout -> failure
       end
     else
       failure

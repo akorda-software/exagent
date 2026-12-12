@@ -1,12 +1,51 @@
 # Support and release status
 
-ExAgent 3.2.0 is a strictly additive minor release over 3.1.0, preserving all
-stable 3.0 and 3.1 APIs and `ExAgent.Store` format level `1`. See the
-[changelog](changelog.md) and the
-[3.1 to 3.2 upgrade guide](guides/migration.md#upgrade-from-31-to-32) (or
-[3.0 to 3.1](guides/migration.md#upgrade-from-30-to-31) /
-[2.x to 3.0](guides/migration.md#upgrade-from-2x-to-30) when upgrading from
-earlier releases).
+ExAgent 3.2.1 is a maintenance release for 3.2.0. All stable APIs and
+`ExAgent.Store` format level `1` remain compatible, so existing databases need
+no migration. See the [changelog](changelog.md) and
+[upgrade guide](guides/migration.md#upgrade-from-320-to-321).
+
+## 3.2.1 verification
+
+The live provider qualifications below belong to their dated releases; this
+patch was verified offline using scripted models, local HTTP/SSE fixtures, ETS
+and private PostgreSQL clusters (no paid provider calls).
+
+- **Runtime matrix and test suites.** Three consecutive full runs of
+  `bin/check --partitions 9 --integrations` passed on Elixir 1.20.0 / OTP 29
+  (including a constrained 2-scheduler pass and an 8-seed cluster-chaos + soak
+  pass), with **5,081** core offline cases, **37** Dashboard, **10** Ash and
+  **15** Kino tests passing per run and clean Dialyzer across all four Mix
+  projects on Elixir 1.18.4 / OTP 28, 1.19.7 / OTP 28 and 1.20.0 / OTP 29 (zero
+  obsolete filters). Private PostgreSQL **17.4** and **18.7** each passed **457**
+  core and **4** Dashboard SQL tests.
+- **Upgrade and rollback compatibility.** Compared directly against the
+  published `3.2.0` Hex archive, the package preserves exports, stability
+  tiers, struct fields (760 defaults), 363 types and required callbacks across
+  all 117 stable and 88 candidate modules. PostgreSQL schema dumps match byte
+  for byte for unified migration versions `1` and `2` (default and custom table
+  names). Separate VMs read and resumed 12 records in both directions
+  (`3.2.0 → 3.2.1` and `3.2.1 → 3.2.0`) across PostgreSQL 18.7 restarts using
+  both inline and segmented layouts — covering pending approvals, delegated
+  runs, workflow continuations and actor checkpoints.
+- **Fault injection and 20-minute soak.** Across three BEAM nodes and
+  PostgreSQL 18.7, 16 injected failures exercised 316 operations: 311 completed
+  and 5 remained open as `:uncertain` (184 confirmed writes, 2 lost model
+  responses reconciled from the scripted model's independent receipt, and zero
+  duplicate effects, unexpected deliveries or unmarked losses).
+- **Interoperability, load and retention.** Generated Phoenix hosts ran with
+  and without authentication, AI SDK `7.0.183` decoded 14 streams, MCP interop
+  exercised Python SDK `2.2.0`, TypeScript SDK `2.4.0` and two local servers,
+  and OpenTelemetry Collector `0.162.0` delivered traces and histograms to the
+  local receiver. On PostgreSQL 17.4 and 18.7, both storage layouts retained
+  the expected 300 admission receipts across three waves; local probes also
+  covered 1,000 MCP lifecycles, 100 streams under backpressure and an 800-step
+  run.
+- **Dependency diagnostics.** All five lockfiles passed `mix hex.audit`, and
+  all four clean TAR consumer profiles passed their runtime contracts on Elixir
+  1.18 and 1.20. Strict dependency compilation still reports upstream warnings
+  from TOML `0.7.0` (and `gproc 1.2.0` on OTP 29 with the test exporter); no
+  local patches, forks or overrides are used.
 
 ## 3.2.0 verification
 

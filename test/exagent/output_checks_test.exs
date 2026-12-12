@@ -108,7 +108,12 @@ defmodule ExAgent.OutputChecksTest do
         model: agent.model,
         name: name,
         capabilities: [Guardrail.output("veto", fn _ -> {:tripwire, "denied"} end)],
-        output_checks: [unreached: fn _, _ -> send(owner, :check_called) && :ok end]
+        output_checks: [
+          unreached: fn _, _ ->
+            send(owner, :check_called)
+            :ok
+          end
+        ]
       )
 
     assert {:error, %RunError{partial: %{output_checks: nil}}} = ExAgent.run(denied, "go")

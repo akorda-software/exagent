@@ -28,18 +28,11 @@ defmodule ExAgent.ContinuationHeaderProbe do
   end
 
   def run do
-    "1" = System.fetch_env!("EXAGENT_OFFLINE")
-    port = String.to_integer(System.fetch_env!("EXAGENT_PG_PORT"))
-    true = port in 1024..65_535 and port not in [5432, 55433]
+    endpoint = TestRepo.load_probe_endpoint!()
     {:ok, _} = Application.ensure_all_started(:postgrex)
 
     {:ok, observer} =
-      Postgrex.start_link(
-        hostname: "127.0.0.1",
-        port: port,
-        username: "postgres",
-        database: "exagent_test"
-      )
+      Postgrex.start_link(endpoint ++ [username: "postgres", database: "exagent_test"])
 
     schema = RuntimeIdentity.generate_id("exagent_c7_headers_")
     Postgrex.query!(observer, "CREATE SCHEMA #{schema}", [])
@@ -47,11 +40,12 @@ defmodule ExAgent.ContinuationHeaderProbe do
     try do
       {:ok, repo} =
         TestRepo.start_link(
-          hostname: "127.0.0.1",
-          port: port,
-          log: false,
-          pool_size: 1,
-          parameters: [search_path: schema]
+          endpoint ++
+            [
+              log: false,
+              pool_size: 1,
+              parameters: [search_path: schema]
+            ]
         )
 
       try do

@@ -9,7 +9,7 @@ end
 defmodule ExAgent.PostgresAcceptance do
   import ExUnit.Assertions
   alias ExAgent.{Continuation, Permissions, Store, Tool}
-  alias ExAgent.Continuation.Record
+  alias ExAgent.Continuation.{Lease, Record, RunHeader}
   alias ExAgent.Message.Part
   alias ExAgent.PostgresAcceptance.{ProxyRepo, Repo}
 
@@ -485,23 +485,16 @@ defmodule ExAgent.PostgresAcceptance do
     ]
   end
 
+  @records ~w(create-race lost-ack lost-ack-network runtime crash)
+
   defp execute("inventory", artifacts) do
-    {:ok, %{rows: rows}} =
-      Repo.query("SELECT key, data FROM qualification_records ORDER BY key", [])
-
-    assert length(rows) == 5
-
-    for [_, bytes] <- rows do
-      decoded = Jason.decode!(bytes)
-      assert is_map(decoded)
-      assert decoded["record_version"] in [1, 2, 3]
-    end
-
+    rows = inventory()
     File.write!(Path.join(artifacts, "record-inventory.json"), Jason.encode!(rows))
 
     [
       %{
-        records: length(rows),
+        records: length(@records),
+        physical_rows: length(rows),
         digest: Base.encode16(:crypto.hash(:sha256, Jason.encode!(rows)), case: :lower)
       }
     ]
@@ -509,10 +502,7 @@ defmodule ExAgent.PostgresAcceptance do
 
   defp execute("restored", artifacts) do
     expected = File.read!(Path.join(artifacts, "record-inventory.json")) |> Jason.decode!()
-
-    {:ok, %{rows: rows}} =
-      Repo.query("SELECT key, data FROM qualification_records ORDER BY key", [])
-
+    rows = inventory()
     assert rows == expected
     assert {:ok, %{status: :completed}} = Continuation.get(store(), "runtime")
     assert {:ok, %{status: :uncertain}} = Continuation.get(store(), "crash")
@@ -520,12 +510,61 @@ defmodule ExAgent.PostgresAcceptance do
 
     [
       %{
-        records: length(rows),
+        records: length(@records),
+        physical_rows: length(rows),
         byte_equal: true,
         completed_and_uncertain_readable: true,
         effects: 2
       }
     ]
+  end
+
+  # A continuation, its renewable lease and its retention fence are different
+  # physical rows. Snapshot deletion leaves the retention fence in place.
+  defp inventory do
+    {:ok, %{rows: rows}} =
+      Repo.query(
+        """
+        SELECT key, data, continuation_header, snapshot_revision, admission_scope,
+               admission_expires_at, (extract(epoch FROM updated_at) * 1000000)::bigint
+        FROM qualification_records ORDER BY key COLLATE "C"
+        """,
+        []
+      )
+
+    physical = Map.new(rows, fn [key, data, header | _] -> {key, {data, header}} end)
+
+    expected =
+      for id <- @records ++ ~w(legacy denied-delete) do
+        key = {@namespace, :agent, id}
+        assert {:ok, {:agent, encoded}} = Record.key(key)
+        fence = "retention_subject:" <> ExAgent.Retention.Subject.key(encoded)
+        assert {"open", nil} = Map.fetch!(physical, fence)
+
+        if id in @records do
+          root = "agent:" <> encoded
+          {bytes, header} = Map.fetch!(physical, root)
+          record = Jason.decode!(bytes)
+          assert :ok = Record.validate(record, key)
+          assert header == RunHeader.encode(record, false)
+          assert {:ok, ^record} = Store.load_record(store(), :agent, id)
+
+          if id == "create-race" do
+            lease = "continuation_lease:" <> root
+            assert {projection, nil} = Map.fetch!(physical, lease)
+            assert Jason.decode!(projection) == Lease.project(record)
+            [fence, root, lease]
+          else
+            [fence, root]
+          end
+        else
+          assert {:error, :not_found} = Store.load_record(store(), :agent, id)
+          [fence]
+        end
+      end
+
+    assert Enum.sort(Map.keys(physical)) == Enum.sort(List.flatten(expected))
+    rows
   end
 
   defp delete_controls do

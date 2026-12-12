@@ -631,5 +631,5 @@ defmodule ExAgent.Continuation.Recovery do
   end
 
   @impl true
-  def format_status(status), do: %{status | state: :redacted}
+  def format_status(status), do: ExAgent.Runtime.format_status(status, :redacted)
 end

@@ -46,7 +46,7 @@ defmodule ExAgent.TelemetryMetricsTest do
       end)
 
     metrics = Events.metrics()
-    assert metrics != []
+    assert Enum.any?(metrics, &(&1.name == [:exagent, :run, :stop, :duration]))
 
     for metric <- metrics do
       assert metric.event_name in inventory, "no emitter for #{inspect(metric.name)}"

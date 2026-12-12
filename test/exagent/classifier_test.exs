@@ -159,6 +159,59 @@ defmodule ExAgent.ClassifierTest do
     refute Process.alive?(worker)
   end
 
+  @tag :wall_clock
+  test "a late classification cannot supply a decision even if the caller was descheduled" do
+    owner = self()
+
+    classifier =
+      custom(
+        fn _, request ->
+          send(owner, {:classifying, self(), request.timeout})
+
+          receive do
+            :finish -> choice("allow")
+          end
+        end,
+        timeout: 200
+      )
+
+    caller = Task.async(fn -> Classifier.classify(classifier, "check") end)
+    assert_receive {:classifying, worker, remaining}, 1_000
+    monitor = Process.monitor(worker)
+    true = :erlang.suspend_process(caller.pid)
+
+    try do
+      Process.sleep(remaining + 10)
+      send(worker, :finish)
+      assert_receive {:DOWN, ^monitor, :process, ^worker, :normal}, 1_000
+    after
+      :erlang.resume_process(caller.pid)
+    end
+
+    assert {:error, %Classifier.Error{reason: :deadline_exceeded, usage: usage}} =
+             Task.await(caller)
+
+    assert %{input_tokens: 7, output_tokens: 0} = usage
+  end
+
+  test "only a complete classifier result with declared fields can supply a decision" do
+    {:ok, result} = choice("allow")
+
+    for malformed <- [
+          Map.put(result, :raw, "private"),
+          Map.delete(result, :confidence),
+          Map.delete(result, :label)
+        ] do
+      classifier = custom(fn _, _ -> {:ok, malformed} end)
+
+      assert {:error, %Classifier.Error{reason: :invalid_response, usage: usage} = error} =
+               Classifier.classify(classifier, "check")
+
+      assert %{input_tokens: 7, output_tokens: 0} = usage
+      refute inspect(error) =~ "private"
+    end
+  end
+
   test "classifier guardrails share request accounting in run and stream" do
     classifier = custom(fn _, _ -> choice("allow") end)
     guard = Classifier.guardrail(classifier, :input, "entry", allow: ["allow"])
@@ -220,7 +273,11 @@ defmodule ExAgent.ClassifierTest do
     owner = self()
 
     classifier =
-      custom(fn _, _ -> send(owner, :classification_started) && Process.sleep(:infinity) end,
+      custom(
+        fn _, _ ->
+          send(owner, :classification_started)
+          Process.sleep(:infinity)
+        end,
         timeout: 200
       )
 
@@ -242,7 +299,13 @@ defmodule ExAgent.ClassifierTest do
 
   test "a live classifier tool cannot spend more than the shared request limit" do
     owner = self()
-    classifier = custom(fn _, _ -> send(owner, :classifier_dispatched) && choice("allow") end)
+
+    classifier =
+      custom(fn _, _ ->
+        send(owner, :classifier_dispatched)
+        choice("allow")
+      end)
+
     model = %Test{script: [call("classify", %{"text" => "inspect"}), "done"]}
     agent = ExAgent.new(model: model, tools: [Classifier.tool(classifier)])
 

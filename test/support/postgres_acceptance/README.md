@@ -40,7 +40,11 @@ the server's COMMIT, stale revisions, legacy mutation guards,
 a suppressing DELETE trigger with rollback, runtime pause in one VM and approved
 resume in a second after a database restart, abrupt VM exit after a real tool
 effect, explicit recovery with uncertainty and no replay, and backup/restore of
-identical record bytes and effects. Source/phase commands, statuses and log hashes
+identical record bytes and effects. The main database holds five continuation
+records, one lease and seven retention fences, including fences left by deletion.
+The inventory checks their exact keys, validates the records, headers and lease,
+and compares all physical rows, including metadata, before and after restore.
+Source/phase commands, statuses and log hashes
 are retained in a new `exagent-pg-*` artifact directory. Database files are private
 synthetic artifacts; the runner stops its own cluster and preserves the dump/logs.
 Its command wrapper kills and reaps its registered process group when an

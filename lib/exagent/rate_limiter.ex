@@ -269,7 +269,7 @@ defmodule ExAgent.RateLimiter do
 
   defp call(server, message, deadline) do
     ack =
-      case local_pid(server) do
+      case local_pid(server, deadline) do
         pid when is_pid(pid) and pid != self() ->
           pid |> :gen_server.send_request(message) |> receive_ack(deadline)
 
@@ -285,8 +285,8 @@ defmodule ExAgent.RateLimiter do
     end
   end
 
-  defp local_pid(server) do
-    case GenServer.whereis(server) do
+  defp local_pid(server, deadline) do
+    case ServerCall.whereis(server, deadline || :infinity) do
       pid when is_pid(pid) and node(pid) == node() -> pid
       _ -> nil
     end
@@ -310,6 +310,9 @@ defmodule ExAgent.RateLimiter do
       :gen_server.receive_response(request, {:abs, deadline})
     end
   end
+
+  @impl GenServer
+  def format_status(status), do: ExAgent.Runtime.format_status(status, :redacted)
 
   @impl true
   def init(state), do: {:ok, state}

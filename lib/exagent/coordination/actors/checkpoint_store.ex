@@ -17,7 +17,10 @@ defmodule ExAgent.Coordination.Actors.CheckpointStore do
   returns `:ok`. Read again to obtain the committed revision for a later edit.
   Runtime activation acquires its own writer token after validating the seed.
 
-  ETF is the default. For JSON pass `codec: {:json, dump, load}`. Each function
+  ETF is the default. JSON object keys must be unique at every depth.
+  Duplicate keys return `{:error, :checkpoint_codec_failed}` before a write
+  or a call to the host decoder.
+  For JSON pass `codec: {:json, dump, load}`. Each function
   takes one argument and returns `{:ok, value}` or an error. Dump maps the
   entire v1 envelope to a JSON value, and load reconstructs its Elixir shape,
   including calendar tuples. Both sides must agree on this mapping across
@@ -35,6 +38,7 @@ defmodule ExAgent.Coordination.Actors.CheckpointStore do
   alias ExAgent.{Options, Store}
   alias ExAgent.Coordination.Actors
   alias ExAgent.Store.Format
+  alias ExAgent.Tool.JSON
 
   @type t :: %__MODULE__{load: function(), save: function(), claim: function()}
   @callbacks [load_actor_checkpoint: 2, cas_actor_checkpoint: 5, format_level: 1]
@@ -156,7 +160,9 @@ defmodule ExAgent.Coordination.Actors.CheckpointStore do
   defp encode(cp, :etf), do: {:ok, <<1, 0, :erlang.term_to_binary(cp)::binary>>}
 
   defp encode(cp, {:json, dump, _}) do
-    with {:ok, json} <- dump.(cp), {:ok, bytes} <- Jason.encode(json) do
+    with {:ok, json} <- dump.(cp),
+         {:ok, bytes} <- Jason.encode(json, maps: :strict),
+         true <- JSON.unique_encoded?(bytes) do
       {:ok, <<1, 1, bytes::binary>>}
     else
       _ -> {:error, :checkpoint_codec_failed}
@@ -175,7 +181,11 @@ defmodule ExAgent.Coordination.Actors.CheckpointStore do
   end
 
   defp decode(<<1, 1, bytes::binary>>, {:json, _, load}) do
-    with {:ok, json} <- Jason.decode(bytes), {:ok, cp} <- load.(json) do
+    # Keep Jason's native number decoding, but reject ambiguous object keys
+    # before the host receives a map in which one value has already been lost.
+    with {:ok, ordered} <- JSON.decode_ordered(bytes),
+         {:ok, json} <- JSON.unique_value(ordered),
+         {:ok, cp} <- load.(json) do
       {:ok, cp}
     else
       _ -> {:error, :checkpoint_codec_failed}

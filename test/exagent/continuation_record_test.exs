@@ -36,6 +36,34 @@ defmodule ExAgent.ContinuationRecordTest do
     end
   end
 
+  test "command sizes include escaped bytes and preserve the canonical limit" do
+    for {op, error} <- [{"checkpoint", :invalid_command}, {"supply_result", :record_limit}] do
+      data = %{"z" => [1, 1.0, nil, "\n", <<0>>, "ñ中😀"], "a" => %{"a\"b" => "\\"}, "pad" => ""}
+      base = command(op, data)
+      {:ok, bytes} = Record.canonical(base)
+      pad = :binary.copy("x", Record.max_bytes() - byte_size(bytes))
+      exact = put_in(base, ["payload", "pad"], pad)
+      {:ok, canonical} = Record.canonical(exact)
+      assert byte_size(canonical) == Record.max_bytes()
+      assert {:ok, ^exact} = Transition.command(exact)
+
+      oversized = put_in(exact, ["payload", "pad"], pad <> "x")
+      assert {:error, ^error} = Transition.command(oversized)
+    end
+  end
+
+  test "UTF-8 validation checks the whole string after a long ASCII prefix" do
+    alias ExAgent.Tool.JSON
+    prefix = :binary.copy("x", 4_097)
+    text = prefix <> "¿中文? 👩🏽‍💻"
+    assert {:ok, ^text} = JSON.normalize(text)
+
+    for bad <- [<<255>>, <<0xC0, 0x80>>, <<0xED, 0xA0, 0x80>>, <<0xF0, 0x9F>>] do
+      assert {:error, [%{path: "/history/0", keyword: "json"}]} =
+               JSON.normalize(%{history: [prefix <> bad]})
+    end
+  end
+
   test "JSON normalization materializes identical escaped diagnostic pointers" do
     alias ExAgent.Tool.JSON
 

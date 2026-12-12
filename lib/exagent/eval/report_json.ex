@@ -128,7 +128,7 @@ defmodule ExAgent.Eval.ReportJSON do
 
   defp portable_map(doc) do
     with {:ok, json} <- Jason.encode(doc, maps: :strict),
-         {:ok, map} <- Jason.decode(json),
+         {:ok, map} <- Jason.decode(json, strings: :copy),
          true <- valid_document?(map),
          :ok <- unique_attempts(map["results"]) do
       {:ok, map}
@@ -142,7 +142,10 @@ defmodule ExAgent.Eval.ReportJSON do
   defp diagnostic(nil), do: nil
 
   defp diagnostic(error) do
-    Fixtures.diagnostic(error) || ExAgent.ErrorProjection.diagnostic(error)
+    # Store and admission diagnostics also have local fields (version,
+    # feature, etc.). A v1 reader only knows these three portable fields.
+    (Fixtures.diagnostic(error) || ExAgent.ErrorProjection.diagnostic(error))
+    |> Map.take([:type, :provider, :status])
   end
 
   defp preview(nil, _), do: nil
@@ -160,11 +163,13 @@ defmodule ExAgent.Eval.ReportJSON do
   def from_map(%{"format" => "exagent.eval_report", "version" => v}) when v !== @version,
     do: {:error, {:unsupported_report_version, v}}
 
-  def from_map(%{"format" => "exagent.eval_report", "version" => @version} = doc) do
-    with true <- valid_document?(doc),
+  def from_map(%{"format" => "exagent.eval_report", "version" => @version} = document) do
+    with true <- valid_document?(document),
+         # Reliability is recomputed below. Copy only slices in the retained fields.
+         doc = document |> Map.drop(@reliability_fields) |> ExAgent.Retention.detach_slices(),
          :ok <- unique_attempts(doc["results"]),
          report = doc["results"] |> Enum.map(&decode_result/1) |> Report.new(),
-         true <- Map.take(doc, @reliability_fields) == encode_reliability(report.summary) do
+         true <- Map.take(document, @reliability_fields) == encode_reliability(report.summary) do
       warnings = for w <- doc["warnings"], do: {:judge_same_model, w["evaluator"]}
       report = put_in(report.summary.warnings, warnings)
 
@@ -193,14 +198,14 @@ defmodule ExAgent.Eval.ReportJSON do
   def from_map(_), do: {:error, :invalid_report}
 
   defp valid_document?(doc) do
-    Record.exact?(doc, @top) and is_binary(doc["exagent"]) and nullable_text?(doc["suite"]) and
+    Record.exact?(doc, @top) and text?(doc["exagent"]) and nullable_text?(doc["suite"]) and
       nullable_text?(doc["created_at"]) and
       Enum.all?(@reliability_fields, &is_map(doc[&1])) and
       (is_nil(doc["mode"]) or Map.has_key?(@modes, doc["mode"])) and
       evaluators?(doc["evaluators"]) and
       unique_rows?(doc["cases"], &case?/1) and
-      is_list(doc["results"]) and Enum.all?(doc["results"], &result?/1) and
-      is_list(doc["warnings"]) and Enum.all?(doc["warnings"], &warning?/1)
+      results?(doc["results"], doc["evaluators"]) and
+      rows?(doc["warnings"], &warning?/1)
   end
 
   defp value(_values, nil), do: nil
@@ -256,8 +261,11 @@ defmodule ExAgent.Eval.ReportJSON do
         {Map.fetch!(@coverage_keys, k), value(@coverage_values, v)}
       end)
 
+  defp rows?(rows, fun),
+    do: is_list(rows) and not List.improper?(rows) and Enum.all?(rows, fun)
+
   defp unique_rows?(rows, fun),
-    do: is_list(rows) and Enum.all?(rows, fun) and Enum.uniq_by(rows, & &1["name"]) == rows
+    do: rows?(rows, fun) and Enum.uniq_by(rows, & &1["name"]) == rows
 
   defp unique_attempts(rows) do
     Enum.reduce_while(rows, MapSet.new(), fn row, seen ->
@@ -274,25 +282,37 @@ defmodule ExAgent.Eval.ReportJSON do
   end
 
   defp evaluators?(rows),
-    do: is_list(rows) and Enum.all?(rows, &evaluator?/1) and Enum.uniq(rows) == rows
+    do: rows?(rows, &evaluator?/1) and Enum.uniq(rows) == rows
 
   defp evaluator?(m),
     do:
-      Record.exact?(m, ~w(name threshold version)) and is_binary(m["name"]) and
+      Record.exact?(m, ~w(name threshold version)) and text?(m["name"]) and
         rate?(m["threshold"]) and (is_nil(m["version"]) or Record.text?(m["version"]))
 
   defp case?(m),
     do:
-      Record.exact?(m, ~w(name digest verified)) and is_binary(m["name"]) and
+      Record.exact?(m, ~w(name digest verified)) and text?(m["name"]) and
         is_binary(m["digest"]) and Regex.match?(~r/\A[a-f0-9]{64}\z/, m["digest"]) and
         is_boolean(m["verified"])
 
   defp rate?(n), do: is_number(n) and n >= 0 and n <= 1
-  defp nullable_text?(s), do: is_nil(s) or is_binary(s)
+  defp text?(s), do: is_binary(s) and String.valid?(s)
+  defp nullable_text?(s), do: is_nil(s) or text?(s)
 
-  defp result?(r) do
+  defp results?(rows, evaluators) do
+    # The CLI can combine plans with distinct thresholds for the same name.
+    # A grade must agree with at least one of the declared thresholds.
+    thresholds =
+      evaluators
+      |> Enum.group_by(& &1["name"], & &1["threshold"])
+      |> Map.new(fn {name, values} -> {name, Enum.min_max(values)} end)
+
+    rows?(rows, &result?(&1, thresholds))
+  end
+
+  defp result?(r, thresholds) do
     is_map(r) and row_fields?(Map.delete(r, "output_preview")) and
-      is_binary(r["case"]) and Record.positive?(r["attempt"]) and is_boolean(r["passed"]) and
+      text?(r["case"]) and Record.positive?(r["attempt"]) and is_boolean(r["passed"]) and
       (is_nil(r["fixture"]) or Map.has_key?(@fixtures, r["fixture"])) and
       (is_nil(r["run_status"]) or Map.has_key?(@run_statuses, r["run_status"])) and
       nullable_text?(r["continuation_id"]) and
@@ -306,8 +326,11 @@ defmodule ExAgent.Eval.ReportJSON do
         ~w(cost_cents known_cost_cents),
         &(is_nil(r[&1]) or (is_number(r[&1]) and r[&1] >= 0))
       ) and
-      coverage?(r["token_coverage"]) and (is_nil(r["grading"]) or grading?(r["grading"])) and
-      is_list(r["scores"]) and Enum.all?(r["scores"], &score?/1)
+      coverage?(r["token_coverage"]) and
+      (r["token_coverage"]["input"] == "unknown" or not is_nil(r["input_tokens"])) and
+      (r["token_coverage"]["output"] == "unknown" or not is_nil(r["output_tokens"])) and
+      (is_nil(r["grading"]) or grading?(r["grading"])) and
+      unique_rows?(r["scores"], &score?(&1, thresholds))
   end
 
   defp row_fields?(%{"simulation" => %{"stop" => stop, "usage" => usage} = sim} = row) do
@@ -341,24 +364,35 @@ defmodule ExAgent.Eval.ReportJSON do
   defp warning?(w),
     do:
       Record.exact?(w, ~w(type evaluator)) and w["type"] == "judge_same_model" and
-        is_binary(w["evaluator"])
+        text?(w["evaluator"])
 
   defp diagnostic?(nil), do: true
 
-  defp diagnostic?(%{"type" => t} = d),
-    do: is_binary(t) and Map.keys(d) -- ~w(type provider status) == []
+  defp diagnostic?(%{"type" => t} = d) do
+    text?(t) and Map.keys(d) -- ~w(type provider status) == [] and
+      (not Map.has_key?(d, "status") or d["status"] in 100..599) and
+      (not Map.has_key?(d, "provider") or ExAgent.ErrorProjection.valid_provider?(d["provider"]))
+  end
 
   defp diagnostic?(_), do: false
 
-  defp score?(s) when is_map_key(s, "diagnostic") do
+  defp score?(s, thresholds) when is_map_key(s, "diagnostic") do
     s["error"] == true and s["score"] == 0 and s["passed"] == false and
       not is_nil(Fixtures.diagnostic(s["diagnostic"])) and
-      score?(Map.delete(s, "diagnostic"))
+      score?(Map.delete(s, "diagnostic"), thresholds)
   end
 
-  defp score?(s),
+  defp score?(s, thresholds),
     do:
-      Record.exact?(s, @score_fields) and is_binary(s["name"]) and
-        (is_nil(s["score"]) or rate?(s["score"])) and s["passed"] in [true, false, nil] and
-        is_boolean(s["error"]) and nullable_text?(s["reason"])
+      Record.exact?(s, @score_fields) and text?(s["name"]) and
+        nullable_text?(s["reason"]) and byte_size(s["reason"] || "") <= @max_reason and
+        (map_size(thresholds) == 0 or Map.has_key?(thresholds, s["name"])) and
+        grade?(s["score"], s["passed"], s["error"], thresholds[s["name"]])
+
+  defp grade?(score, false, true, _), do: score == 0
+  defp grade?(nil, nil, false, _), do: true
+  defp grade?(score, passed, false, nil), do: rate?(score) and is_boolean(passed)
+  defp grade?(score, true, false, {low, _}), do: rate?(score) and score >= low
+  defp grade?(score, false, false, {_, high}), do: rate?(score) and score < high
+  defp grade?(_, _, _, _), do: false
 end

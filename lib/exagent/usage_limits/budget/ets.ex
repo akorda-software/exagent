@@ -80,6 +80,9 @@ defmodule ExAgent.UsageLimits.Budget.ETS do
   end
 
   @impl GenServer
+  def format_status(status), do: ExAgent.Runtime.format_status(status, :redacted)
+
+  @impl GenServer
   def init(state) do
     :ets.new(state.name, [:set, :protected, :named_table, read_concurrency: true])
     publish_balance(state)

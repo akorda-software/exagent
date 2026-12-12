@@ -85,6 +85,9 @@ defmodule ExAgent.Store.Postgres.Maintenance do
     })
   end
 
+  @impl GenServer
+  def format_status(status), do: ExAgent.Runtime.format_status(status, :redacted)
+
   @impl true
   @doc false
   def init(state) do

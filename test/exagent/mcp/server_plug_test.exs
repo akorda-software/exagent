@@ -91,6 +91,48 @@ defmodule ExAgent.MCP.ServerPlugTest do
     end
   end
 
+  test "an escaped quote in a media parameter preserves the following weight", %{config: config} do
+    accept = ~S(application/json; profile="screen 8\""; q=0, text/event-stream)
+    headers = List.keystore(@headers, "accept", 0, {"accept", accept})
+    assert send_req(config, "POST", @init, headers).status == 406
+  end
+
+  test "commas inside quoted parameters do not offer a media type or hide its weight", %{
+    config: config
+  } do
+    for accept <- [
+          ~S(application/json; profile="one, text/event-stream, two"),
+          ~S(application/json, text/event-stream; profile="one, two"; q=0),
+          ~S(application/json, text/event-stream; profile="unfinished),
+          ~S(application/json; profile="one\", two"; q=0, text/event-stream),
+          ~S(application/json; profile="one\\", text/event-stream; q=0)
+        ] do
+      headers = List.keystore(@headers, "accept", 0, {"accept", accept})
+      response = send_req(config, "POST", @init, headers)
+      assert response.status == 406, accept
+      assert get_resp_header(response, "mcp-session-id") == []
+    end
+
+    for accept <- [
+          ~S(application/json; profile="one\", two"; q=0.75, text/event-stream),
+          ~S(application/json; profile="screen 8\"; q=0"; q=1, text/event-stream),
+          ~S(application/json; profile="one\\", text/event-stream; q=1)
+        ] do
+      headers = List.keystore(@headers, "accept", 0, {"accept", accept})
+      assert send_req(config, "POST", @init, headers).status == 200
+    end
+  end
+
+  test "a full HTTP weight can end at the decimal point across Accept fields", %{config: config} do
+    headers = [
+      {"accept", ~S(application/json; profile="one, two"; q=0.5)},
+      {"accept", "text/event-stream; q=1."}
+      | List.keydelete(@headers, "accept", 0)
+    ]
+
+    assert send_req(config, "POST", @init, headers).status == 200
+  end
+
   test "session lifecycle, version header, notifications and actor isolation", %{config: config} do
     init = send_req(config, "POST", @init)
     assert init.status == 200

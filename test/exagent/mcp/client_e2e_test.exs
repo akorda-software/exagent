@@ -2,6 +2,7 @@ defmodule ExAgent.MCP.ClientE2ETest do
   use ExUnit.Case, async: false
 
   import ExUnit.CaptureLog
+  import ExAgent.Test.Synchronization, only: [assert_port_closed: 1]
 
   alias ExAgent.MCP.Client
   alias ExAgent.Test.DocumentationSnippet
@@ -41,7 +42,7 @@ defmodule ExAgent.MCP.ClientE2ETest do
 
     assert {:ok, "hi Ada"} = Client.call_tool(client, "greet", %{"name" => "Ada"})
     assert :ok = Client.close(client)
-    assert Port.info(port) == nil
+    assert_port_closed(port)
   end
 
   test "a real stdio process exit drains pending requests and permits safe close" do
@@ -67,7 +68,7 @@ defmodule ExAgent.MCP.ClientE2ETest do
     refute state.ready
     assert {:error, :not_ready} = Client.tools(client)
     assert :ok = Client.close(client)
-    assert Port.info(port) == nil
+    assert_port_closed(port)
   end
 
   test "the stdio child receives only its selected environment by default" do
@@ -204,7 +205,7 @@ defmodule ExAgent.MCP.ClientE2ETest do
     refute_receive {^tag, _duplicate}, 0
     assert :ok = Client.close(client)
     assert_receive {:DOWN, ^client_monitor, :process, ^client, :normal}, 1_000
-    assert Port.info(port) == nil
+    assert_port_closed(port)
   end
 
   test "abnormal Port death is handled while initialize is waiting" do
@@ -216,7 +217,7 @@ defmodule ExAgent.MCP.ClientE2ETest do
     :erlang.exit(port, :kill)
     assert_receive {:initialize_result, ^worker, {:stop, {:port_exited, :killed}}}, 2_000
     assert_receive {:DOWN, ^monitor, :process, ^worker, :normal}, 1_000
-    assert Port.info(port) == nil
+    assert_port_closed(port)
   end
 
   test "parent shutdown during initialize is not swallowed by Port exit trapping" do
@@ -237,7 +238,7 @@ defmodule ExAgent.MCP.ClientE2ETest do
     send(owner, :shutdown)
     assert_receive {:initialize_result, ^worker, {:stop, :shutdown}}, 2_000
     assert_receive {:DOWN, ^worker_monitor, :process, ^worker, :normal}, 1_000
-    assert Port.info(port) == nil
+    assert_port_closed(port)
   end
 
   test "a supervisor can still shut down a ready Port-owning Client" do
@@ -254,7 +255,7 @@ defmodule ExAgent.MCP.ClientE2ETest do
     Supervisor.stop(supervisor)
     assert_receive {^tag, {:error, {:client_stopped, :shutdown}}}, 1_000
     assert_receive {:DOWN, ^monitor, :process, ^client, :shutdown}, 1_000
-    assert Port.info(port) == nil
+    assert_port_closed(port)
   end
 
   defp waiting_server_opts do

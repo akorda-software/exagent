@@ -5,9 +5,9 @@
 | Access | Entry |
 |---|---|
 | Lowest context (recommended) | Start here (`agents.md`), then load `usage-rules.md` and only the matching skill/contract sheet below. |
-| Select pages & module index | [Markdown index](https://hexdocs.pm/exagent/3.2.0/llms.txt) |
-| Fetch one module or guide | Use the page's `.md` sibling, e.g. `ExAgent.Server.md` or [Getting started Markdown](https://hexdocs.pm/exagent/3.2.0/getting-started.md). |
-| Optional single-fetch bundle | [ExAgent 3.2.0 LLM reference bundle](https://hexdocs.pm/exagent/3.2.0/llms-full.txt) (manual + rules + 12 skills + detailed contracts + support/limits; fetch `<Module>.md` for per-function specs and guides for full tutorials). |
+| Select pages & module index | [Markdown index](https://hexdocs.pm/exagent/3.2.1/llms.txt) |
+| Fetch one module or guide | Use the page's `.md` sibling, e.g. `ExAgent.Server.md` or [Getting started Markdown](https://hexdocs.pm/exagent/3.2.1/getting-started.md). |
+| Optional single-fetch bundle | [ExAgent 3.2.1 LLM reference bundle](https://hexdocs.pm/exagent/3.2.1/llms-full.txt) includes the manual, rules, 12 skills, contracts and support limits. Fetch `<Module>.md` for per-function specs and guides for full tutorials. |
 | Installed dependency | Run `mix run --no-start -e 'IO.puts(Path.expand(Map.fetch!(Mix.Project.deps_paths(), :exagent)))'`. Load `usage-rules.md` and `usage-rules/skills/<skill>/SKILL.md` there. Sync a configured host with `mix usage_rules.sync`. |
 | API tier and backend support | `priv/api-stability.exs` lists Stable modules and their member/option tiers; check module docs for Candidate modules (such as `ExAgent.Coordination.Flow`) and [Supported features and limits](support.md). |
 | Limits of the contract | [Known limits](known-limits.md) |

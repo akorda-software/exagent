@@ -131,7 +131,15 @@ defmodule ExAgent.StrictToolsTest do
 
   test "a hook cannot inject a non-projectable schema or enlarge the inventory" do
     owner = self()
-    model = %Test{script: [fn _, _ -> send(owner, :dispatched) && "done" end]}
+
+    model = %Test{
+      script: [
+        fn _, _ ->
+          send(owner, :dispatched)
+          "done"
+        end
+      ]
+    }
 
     bad = %AddTool{
       tool: tool("injected", %{@empty | "properties" => %{"note" => %{"type" => "string"}}})
@@ -158,7 +166,13 @@ defmodule ExAgent.StrictToolsTest do
   test "Frame 3 root and delegate resume with a different strict policy and the same tool fingerprints" do
     store = store()
     owner = self()
-    review = tool("review", @empty, fn _, _ -> send(owner, :reviewed) && "approved" end)
+
+    review =
+      tool("review", @empty, fn _, _ ->
+        send(owner, :reviewed)
+        "approved"
+      end)
+
     finish = request(owner, "finished")
     start = request(owner, {:tool_calls, [call("review")]})
 
@@ -314,7 +328,10 @@ defmodule ExAgent.StrictToolsTest do
   end
 
   defp request(owner, reply) do
-    fn _, params -> send(owner, {:model_request, params.strict_tools}) && reply end
+    fn _, params ->
+      send(owner, {:model_request, params.strict_tools})
+      reply
+    end
   end
 
   defp tool(name, schema, callback \\ fn _, _ -> "ok" end),

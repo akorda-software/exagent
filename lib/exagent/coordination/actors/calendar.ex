@@ -33,6 +33,7 @@ defmodule ExAgent.Coordination.Actors.Calendar do
   The `:crontab` dependency and an IANA time zone database must be available.
   Elixir's default `Calendar.UTCOnlyTimeZoneDatabase` is rejected.
   Calls return `{:error, reason}` for an invalid expression or time zone.
+  A failing clock callback returns `{:error, :invalid_clock}`.
 
   The default clock reads system time. A timer measures monotonic time, so a
   system clock step backwards can deliver a timer before its fire instant.
@@ -205,6 +206,8 @@ defmodule ExAgent.Coordination.Actors.Calendar do
       %DateTime{} = now -> {:ok, DateTime.shift_zone!(now, "Etc/UTC")}
       _ -> {:error, :invalid_clock}
     end
+  catch
+    _, _ -> {:error, :invalid_clock}
   end
 
   defp local(now, time_zone, database)

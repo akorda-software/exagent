@@ -280,6 +280,40 @@ defmodule ExAgent.FixtureIdentityTest do
     refute File.exists?(path)
   end
 
+  test "an omitted response is readable as history but cannot be replayed", %{tmp_dir: dir} do
+    path = Path.join(dir, "omitted.json")
+    assert {:ok, record} = Fixture.open(path, mode: :record)
+    assert model_request(record, "answer") == "answer"
+    assert {:ok, _} = Fixture.close(record)
+    %{"attempts" => [%{"interactions" => [entry]} = attempt]} = doc = document(path)
+    marker = ExAgent.Retention.marker(:response, 5000, 1000)
+    omitted = %{response("answer") | payload_omitted: marker}
+    encoded = Message.to_json([omitted])
+    assert {:ok, [^omitted]} = Message.from_json(encoded)
+    [stored] = Jason.decode!(encoded)
+
+    for mode <- [:replay, :record_missing], row <- [entry, Map.put(entry, "events", [])] do
+      updated = Map.put(row, "response", stored)
+      bytes = write_attempt(path, doc, %{attempt | "interactions" => [updated]})
+      assert {:error, :invalid_fixture} = Fixture.open(path, mode: mode)
+      assert File.read!(path) == bytes
+    end
+  end
+
+  test "a redactor cannot record or supply a response marked as omitted", %{tmp_dir: dir} do
+    path = Path.join(dir, "redacted.json")
+    marker = ExAgent.Retention.marker(:response, 5000, 1000)
+    redact = &%{&1 | payload_omitted: marker}
+    assert {:ok, fixture} = Fixture.open(path, mode: :record, redact_response: redact)
+    params = %ModelRequestParameters{fixture: fixture}
+
+    assert {:error, %RequestError{provider: :fixture, reason: :invalid_checkpoint_response}} =
+             Model.request(%Test{label: "answer"}, [], nil, params)
+
+    assert {:error, :not_written} = Fixture.close(fixture)
+    refute File.exists?(path)
+  end
+
   test "rejects the development cassettes and validates entry identities", %{tmp_dir: dir} do
     path = Path.join(dir, "identities.json")
     assert {:ok, record} = Fixture.open(path, mode: :record)
@@ -332,7 +366,13 @@ defmodule ExAgent.FixtureIdentityTest do
         )
 
       call = %Part.ToolCall{tool_name: "accept", tool_call_id: "approval", args: %{}}
-      stubs = %{"accept" => fn _ -> send(owner, :stub_called) && "accepted" end}
+
+      stubs = %{
+        "accept" => fn _ ->
+          send(owner, :stub_called)
+          "accepted"
+        end
+      }
 
       for mode <- [:record, :replay] do
         script = if mode == :record, do: [{:tool_calls, [call]}, "approved"], else: [:invalid]

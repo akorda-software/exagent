@@ -1,7 +1,7 @@
 defmodule ExAgent.ControlTimeoutTest do
   use ExUnit.Case, async: true
 
-  alias ExAgent.{Jobs, Server, ServerCall}
+  alias ExAgent.{Jobs, RateLimiter, Server, ServerCall}
   alias ExAgent.MCP.Server, as: MCPServer
 
   defmodule SlowVia do
@@ -12,6 +12,61 @@ defmodule ExAgent.ControlTimeoutTest do
         :resolve -> owner
       end
     end
+  end
+
+  test "a wait on an absent Jobs registry is a failed read" do
+    address = {:via, Registry, {__MODULE__.Missing, "jobs"}}
+    assert {:error, :unavailable} = Jobs.wait(address, "job", 1)
+  end
+
+  test "Jobs.wait pins a single lookup inside the original wait budget" do
+    address = {:via, SlowVia, {self(), self()}}
+    caller = Task.async(fn -> Jobs.wait(address, "job", 500) end)
+    assert_receive {:lookup_started, lookup}, 1_000
+    latest = System.monotonic_time(:millisecond) + 500 + 5_000
+    Process.sleep(5)
+    send(lookup, :resolve)
+
+    assert_receive {:"$gen_call", from, {:wait, "job", 500, deadline}}, 1_000
+    GenServer.reply(from, {:error, :not_found})
+    assert Task.await(caller) == {:error, :not_found}
+    assert deadline <= latest
+    refute_received {:lookup_started, _}
+  end
+
+  @tag :wall_clock
+  test "a blocked quota registry lookup expires without reserving any capacity" do
+    address = {:via, SlowVia, {self(), self()}}
+
+    caller =
+      Task.async(fn ->
+        deadline = System.monotonic_time(:millisecond) + 200
+        RateLimiter.reserve(address, {"provider", "model"}, 1, 1, deadline)
+      end)
+
+    assert_receive {:lookup_started, lookup}, 1_000
+    ref = Process.monitor(lookup)
+    result = Task.yield(caller, 1_000) || Task.shutdown(caller, :brutal_kill)
+    assert result == {:ok, {:error, :deadline_exceeded}}
+    assert_receive {:DOWN, ^ref, :process, ^lookup, _}, 1_000
+    refute_received {:"$gen_call", _, {:reserve, _, _, _, _, _}}
+  end
+
+  test "a quota lookup also accepts deadlines beyond a single BEAM timer" do
+    limiter =
+      start_supervised!({RateLimiter, name: __MODULE__.Limiter, limits: %{"a" => [rpm: 1]}})
+
+    address = {:via, SlowVia, {self(), limiter}}
+    deadline = System.monotonic_time(:millisecond) + 4_295_000_000
+
+    caller =
+      Task.async(fn ->
+        RateLimiter.reserve(address, {"other", "model"}, 1, 1, deadline)
+      end)
+
+    assert_receive {:lookup_started, lookup}, 1_000
+    send(lookup, :resolve)
+    assert {:ok, nil} = Task.await(caller)
   end
 
   test "a zero budget skips a custom registry lookup for every control" do

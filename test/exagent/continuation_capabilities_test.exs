@@ -85,7 +85,14 @@ defmodule ExAgent.ContinuationCapabilitiesTest do
     owner = self()
 
     agent =
-      parent(fn _, _ -> send(owner, :built_delegate) && child end, config, owner)
+      parent(
+        fn _, _ ->
+          send(owner, :built_delegate)
+          child
+        end,
+        config,
+        owner
+      )
 
     assert {:ok, %{output: "parent finished", request_count: 2, messages: messages}} =
              ExAgent.run(agent, "go", continuation: config)

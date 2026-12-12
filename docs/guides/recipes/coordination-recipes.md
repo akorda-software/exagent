@@ -18,6 +18,13 @@ branches do not. Branch descriptors bind trusted agent, policy, model and output
 references plus a host model codec. Version a reference when its meaning changes.
 Portable binding data cannot reconstruct a live agent or authenticate an actor.
 
+Keep selectors, merges and input mappers pure: they execute in isolated tasks,
+so pass data explicitly and place external side effects inside tools. Root and
+attempt deadlines bound all three callbacks (with the step deadline also
+bounding its input mapper). Once admitted, an interrupted selector or merge
+requires explicit recovery, whereas an unconfirmed step input may be
+recalculated on recovery.
+
 ## Persist extraction before approval
 
 The sequence persists JSON text, validates it with the Ecto changeset in a

@@ -402,6 +402,21 @@ mix exagent.eval --baseline evals/baseline.json --min-pass-rate 0.9 --format jun
   --output eval-junit.xml 2> eval-gate.log
 ```
 
+When `Eval.judge/1` bumps its scoring revision (ExAgent 3.2.1 introduces
+revision `2`), regenerate affected baselines — cases recorded under an earlier
+verified judge revision appear under `changed_cases` and are excluded from
+paired comparisons, while other evaluators keep their existing revisions.
+
+Because 3.2.1 triggers a format retry on ambiguous verdicts, an older scripted
+cassette may miss that extra turn (exiting with code `2` without modifying the
+cassette). For a full `Models.Test` script, re-record into a fresh directory
+with `--record --fixtures PATH` and inspect the replay before replacing
+existing files. Alternatively, use `--record-missing` so only unmatched
+requests advance the model — supply just the missing replies in a scripted
+model, then replay against the original suite to produce a comparable baseline.
+*(Be aware that both recording modes call live providers if the suite uses
+real models.)*
+
 Read saved JSON reports back into Elixir to inspect pass rates programmatically:
 
 ```elixir

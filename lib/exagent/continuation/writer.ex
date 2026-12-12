@@ -1,7 +1,7 @@
 defmodule ExAgent.Continuation.Writer do
   @moduledoc false
   use GenServer
-  alias ExAgent.{ExecutionScope, Message, Retention}
+  alias ExAgent.{ExecutionScope, Message}
   alias ExAgent.Continuation.{Frame, HandoffJournal, Lease}
   alias ExAgent.Observability.OpenTelemetry
 
@@ -254,8 +254,8 @@ defmodule ExAgent.Continuation.Writer do
 
   def step_status(record, config, step_id), do: Workflow.step_status(record, config, step_id)
 
-  def step_descriptor(pid, definition, step_id),
-    do: Owner.call(pid, {:step_descriptor, definition, step_id})
+  def step_descriptor(pid, definition, step_id, deadline),
+    do: Owner.call(pid, {:step_descriptor, definition, step_id, deadline})
 
   def attach_step(pid, ticket, run, options),
     do: Owner.call(pid, {:attach_step, ticket, run, options})
@@ -285,6 +285,9 @@ defmodule ExAgent.Continuation.Writer do
   def flow_checkpoint(pid, operation, data),
     do: Owner.call(pid, {:flow_checkpoint, operation, data})
 
+  def flow_callback(pid, operation, callback),
+    do: Owner.call(pid, {:flow_callback, operation, callback})
+
   def follow_up_owner(pid) when is_pid(pid), do: Owner.call(pid, :follow_up_owner)
   def follow_up_owner(_), do: {:error, :follow_up_requires_conversation}
 
@@ -311,6 +314,7 @@ defmodule ExAgent.Continuation.Writer do
        workers: %{},
        interrupted_tool: nil,
        drain_waiters: [],
+       workflow_callback: nil,
        step_ticket: nil,
        flow_tickets: %{},
        lease: nil,
@@ -323,18 +327,30 @@ defmodule ExAgent.Continuation.Writer do
   def format_status(status) do
     # Runtime messages/config contain trusted model handles, deps and callbacks;
     # crash reporting must not dump them or whole persisted application payloads.
-    status
-    |> Map.put(:state, :continuation_writer)
-    |> Map.put(:message, :redacted)
-    |> Map.put(:log, [])
-    |> Map.update(:reason, :redacted, &Retention.reason/1)
+    ExAgent.Runtime.format_status(status, :continuation_writer)
   end
 
   @impl true
   def handle_info({:DOWN, ref, :process, _, _}, %{monitor: ref} = s), do: {:stop, :normal, s}
 
   def handle_info({:renew_lease, advance_ms}, s),
-    do: {:noreply, Claims.renew_lease(s, advance_ms)}
+    do: {:noreply, s |> Claims.renew_lease(advance_ms) |> Workflow.check_callback()}
+
+  def handle_info({ref, result}, %{workflow_callback: %{task: %{ref: ref}}} = s) do
+    Process.demonitor(ref, [:flush])
+    {:noreply, Workflow.finish_callback(s, result)}
+  end
+
+  def handle_info({:DOWN, ref, :process, _, _}, %{workflow_callback: %{task: %{ref: ref}}} = s),
+    do: {:noreply, Workflow.finish_callback(s, :worker_exit)}
+
+  def handle_info(
+        {:timeout, timer, :workflow_callback},
+        %{workflow_callback: %{timer: timer}} = s
+      ),
+      do: {:noreply, Workflow.check_callback(put_in(s.workflow_callback.timer, nil))}
+
+  def handle_info({:timeout, _stale, :workflow_callback}, s), do: {:noreply, s}
 
   def handle_info({:DOWN, ref, :process, _, _}, %{step_ticket: %{monitor: ref}} = s),
     do: {:noreply, %{s | step_ticket: nil}}
@@ -425,22 +441,26 @@ defmodule ExAgent.Continuation.Writer do
   def handle_call({:flow_checkpoint, operation, data}, {owner, _}, %{owner: owner} = s),
     do: Workflow.flow_checkpoint(s, operation, data)
 
+  def handle_call({:flow_callback, operation, callback}, {owner, _} = from, %{owner: owner} = s)
+      when operation in ~w(flow_select_begin flow_merge_begin) and is_function(callback, 0),
+      do: Workflow.flow_callback(s, operation, callback, from)
+
   def handle_call({:flow_branch_done, id}, {owner, _}, %{owner: owner} = s),
     do: Workflow.flow_branch_done(s, id)
 
   def handle_call(
-        {:step_descriptor, definition, step_id},
+        {:step_descriptor, definition, step_id, _deadline},
         {owner, _},
         %{record: %{"execution" => %{"progress" => %{"runtime" => %{"frame_version" => 11}}}}} = s
       ),
       do: Workflow.branch_descriptor(s, definition, step_id, owner)
 
   def handle_call(
-        {:step_descriptor, definition, step_id},
-        {owner, _},
+        {:step_descriptor, definition, step_id, deadline},
+        {owner, _} = from,
         %{config: %{kind: :composition}, owner: owner} = s
       ),
-      do: Workflow.step_descriptor(s, definition, step_id, owner)
+      do: Workflow.step_descriptor(s, definition, step_id, deadline, from)
 
   def handle_call({:release_step, ticket}, {owner, _}, s),
     do: Workflow.release_step(s, ticket, owner)

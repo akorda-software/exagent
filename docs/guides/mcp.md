@@ -359,6 +359,12 @@ defmodule MyApp.MCPRouter do
 end
 ```
 
+POST requests must send `Content-Type: application/json` and advertise both
+`application/json` and `text/event-stream` in `Accept` (either comma-separated
+or across multiple header fields, respecting commas inside quoted parameters).
+If either media type is missing or disabled with `q=0`, the endpoint replies
+with HTTP `406` before reading the request body.
+
 ### Authorize the catalogue per principal
 
 Filter visible tools, resources and prompts per authenticated principal with

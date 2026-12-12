@@ -54,6 +54,9 @@ if Code.ensure_loaded?(Plug.Conn) do
 
     Tool calls return JSON or stream JSON-RPC over SSE on POST when progress
     or form elicitation is needed. Discovery and initialization return JSON.
+    POST clients must list both `application/json` and `text/event-stream`
+    in `Accept` with positive weights. A quoted parameter can contain
+    commas without offering another media type.
     Notifications and approval replies receive 202. GET returns
     405 for an active session or a request without a session ID. An unknown
     or other-principal session receives 404. Streams are ephemeral.
@@ -555,10 +558,10 @@ if Code.ensure_loaded?(Plug.Conn) do
       accepted =
         conn
         |> get_req_header("accept")
-        |> Enum.flat_map(&String.split(&1, ","))
+        |> Enum.flat_map(&media_ranges/1)
         |> Enum.flat_map(fn value ->
           with {:ok, type, sub, params} <- Plug.Conn.Utils.media_type(String.trim(value)),
-               {q, ""} when q > 0 and q <= 1 <- Float.parse(Map.get(params, "q", "1")) do
+               true <- positive_weight?(Map.get(params, "q", "1")) do
             [type <> "/" <> sub]
           else
             _ -> []
@@ -582,6 +585,31 @@ if Code.ensure_loaded?(Plug.Conn) do
           {:error, 415}
       end
     end
+
+    # Only commas outside quoted parameters separate Accept ranges. Keep
+    # each range intact for Plug to parse. Order doesn't affect membership.
+    defp media_ranges(value), do: media_ranges(value, value, false, [])
+
+    defp media_ranges(<<?\\, _, rest::binary>>, range, true, acc),
+      do: media_ranges(rest, range, true, acc)
+
+    defp media_ranges(<<?", rest::binary>>, range, quoted?, acc),
+      do: media_ranges(rest, range, not quoted?, acc)
+
+    defp media_ranges(<<?,, rest::binary>>, range, false, acc) do
+      item = binary_part(range, 0, byte_size(range) - byte_size(rest) - 1)
+      media_ranges(rest, rest, false, [item | acc])
+    end
+
+    defp media_ranges(<<_, rest::binary>>, range, quoted?, acc),
+      do: media_ranges(rest, range, quoted?, acc)
+
+    defp media_ranges(<<>>, range, false, acc), do: [range | acc]
+    defp media_ranges(<<>>, _unterminated, true, acc), do: acc
+
+    # RFC 9110 §12.4.2 allows zero fractional digits after the decimal point.
+    defp positive_weight?("1."), do: true
+    defp positive_weight?(value), do: match?({q, ""} when q > 0 and q <= 1, Float.parse(value))
 
     defp media_type(value),
       do: value |> String.split(";", parts: 2) |> hd() |> String.trim() |> String.downcase()

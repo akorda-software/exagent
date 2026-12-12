@@ -26,7 +26,9 @@ true = :opentelemetry in apps == mode in ["sdk", "exporter"]
 true = :opentelemetry_exporter in apps == (mode == "exporter")
 true = Version.match?(Application.spec(:finch, :vsn) |> to_string(), ">= 0.24.0")
 true = Version.match?(Application.spec(:mint, :vsn) |> to_string(), ">= 1.11.0")
-true = Version.match?(Application.spec(:hpax, :vsn) |> to_string(), ">= 1.1.0")
+true = Version.match?(Application.spec(:hpax, :vsn) |> to_string(), ">= 1.1.1")
+decimal = Application.spec(:decimal, :vsn) |> to_string()
+true = Version.match?(decimal, "~> 3.1.2 or ~> 3.2 and >= 3.2.1")
 true = Version.match?(Application.spec(:jsv, :vsn) |> to_string(), "~> 0.28.0")
 true = Version.match?(Application.spec(:idna, :vsn) |> to_string(), "~> 8.0")
 

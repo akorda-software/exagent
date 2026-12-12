@@ -1753,6 +1753,36 @@ defmodule ExAgent.Observability.OpenTelemetryTest do
     end
   end
 
+  test "model spans use the ledger's counter aliases, semantics and coverage", %{tracing: tracing} do
+    usage =
+      Usage.qualify(%Usage{
+        input_tokens: 70,
+        output_tokens: 3,
+        details: %{cached_input: 20, cache_creation_tokens: 10, reasoning: 2}
+      })
+      |> put_in([Access.key(:accounting), "input_semantics"], "exclusive_cache")
+
+    for {coverage, expected} <- [{"available", 100}, {"unavailable", nil}] do
+      report = put_in(usage.accounting["availability"]["cache_write"], coverage)
+
+      OpenTelemetry.around(tracing, :model, %{}, nil, fn operation ->
+        OpenTelemetry.model_result(
+          operation,
+          {:ok,
+           %{usage: report, usage_status: :complete, cost_cents: nil, cost_status: :unknown}},
+          %TestModel{}
+        )
+      end)
+
+      [span] = collect(1)
+      assert span.attrs["gen_ai.usage.input_tokens"] == expected
+      assert span.attrs["exagent.usage.reported_input_tokens"] == 70
+      assert span.attrs["gen_ai.usage.reasoning.output_tokens"] == 2
+      assert span.attrs["gen_ai.usage.cache_read.input_tokens"] == 20
+      assert span.attrs["gen_ai.usage.cache_write.input_tokens"] == if(expected, do: 10)
+    end
+  end
+
   defp qualified_semantics(usage, semantics) do
     usage = Usage.qualify(usage)
 

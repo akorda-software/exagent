@@ -2,7 +2,7 @@ defmodule ExAgent.Continuation.Writer.Workflow do
   @moduledoc false
 
   alias ExAgent.{ExecutionScope, Retention}
-  alias ExAgent.Continuation.{Authority, Frame, Lease, Record, Retry}
+  alias ExAgent.Continuation.{Authority, CompositionRestore, Frame, Lease, Record, Retry}
 
   alias ExAgent.Continuation.Writer.{Checkpoints, Config, Delegation, Owner, Structural}
   alias ExAgent.Coordination.Flow
@@ -49,11 +49,20 @@ defmodule ExAgent.Continuation.Writer.Workflow do
     end
   end
 
+  def flow_callback(s, operation, callback, from) do
+    with {:reply, :ok, next} <- flow_checkpoint(s, operation, %{}) do
+      # Only a returned value can confirm a host phase. Losing the worker
+      # leaves the admitted phase unresolved, just like losing the owner.
+      start_callback(next, from, :flow, step_deadline(next), fn -> {:ok, callback.()} end)
+    end
+  end
+
   def flow_checkpoint(s, operation, data) do
     root = Structural.root10(s)
 
     with true <- root["frame_version"] == 11 and s.record["execution"]["state"] == "claimed",
          nil <- s.checkpoint.pending,
+         nil <- s.workflow_callback,
          :ok <- ExecutionScope.check(s.scope),
          :ok <- check_step_deadline(s),
          true <- s.workers == %{} do
@@ -181,9 +190,10 @@ defmodule ExAgent.Continuation.Writer.Workflow do
     end
   end
 
-  def step_descriptor(s, definition, step_id, owner) do
+  def step_descriptor(s, definition, step_id, leaf_deadline, from) do
     with nil <- s.checkpoint.pending,
          nil <- s.step_ticket,
+         nil <- s.workflow_callback,
          :ok <-
            ExAgent.Coordination.Composition.validate_binding(
              definition,
@@ -197,36 +207,23 @@ defmodule ExAgent.Continuation.Writer.Workflow do
              if(frame["cursor"] == "completed", do: index - 1, else: index)
            ),
          true <- step.id === step_id do
-      frame = s.record["execution"]["progress"]["runtime"]
+      deadline = Authority.minimum(step_deadline(s), leaf_deadline)
 
       case {frame["cursor"], s.record["execution"]["state"]} do
         {cursor, "claimed"} when cursor in ["empty", "between_steps"] ->
           with :ok <- ExecutionScope.check(s.scope),
                :ok <- step_capacity(s),
                :ok <- step_journal_capacity(s.record),
-               :ok <- check_step_deadline(s),
-               true <- Enum.all?(frame["children"], fn {_, c} -> is_nil(c["result_omitted"]) end),
-               {:ok, input} <- retained_step_input(step, frame, s),
-               :ok <- check_step_deadline(s) do
-            ticket = make_ref()
-
+               :ok <- check_step_deadline(s, deadline),
+               true <- Enum.all?(frame["children"], fn {_, c} -> is_nil(c["result_omitted"]) end) do
             descriptor = %{
-              ticket: ticket,
-              owner: owner,
-              monitor: Process.monitor(owner),
               step: step,
               index: index,
               revision: s.record["revision"],
-              input: input,
-              deadline: step_deadline(s),
-              parent: %{
-                run_id: s.scope.run_id,
-                root_run_id: s.scope.root_run_id,
-                execution_scope: s.scope
-              }
+              deadline: deadline
             }
 
-            {:reply, {:ok, descriptor}, %{s | step_ticket: descriptor}}
+            prepare_step_input(s, frame, descriptor, from)
           else
             {:error, reason} -> {:reply, {:error, Retention.reason(reason)}, s}
             _ -> {:reply, {:error, :omitted_payload_history}, s}
@@ -329,18 +326,129 @@ defmodule ExAgent.Continuation.Writer.Workflow do
        else: {:error, :record_limit}
   end
 
-  defp check_step_deadline(s) do
-    with :ok <- ExAgent.Continuation.CompositionRestore.check_deadline(step_deadline(s)),
+  defp check_step_deadline(s), do: check_step_deadline(s, step_deadline(s))
+
+  defp check_step_deadline(s, deadline) do
+    with :ok <- CompositionRestore.check_deadline(deadline),
          do: Lease.check(s.lease)
   end
 
-  defp retained_step_input(step, frame, s) do
-    with {:ok, input} <- mapped_step_input(step, frame),
-         {:ok, input} <- ExAgent.Tool.JSON.normalize(input),
-         :ok <- Retention.check(input, Checkpoints.checkpoint_limit(s), :checkpoint) do
-      {:ok, input}
+  # Keep the Writer available for lease renewals. Only the portable prefix,
+  # callback and size limit cross into the mapper task. The Writer alone can
+  # issue the ticket, after checking the original revision and deadlines.
+  defp prepare_step_input(s, frame, %{step: %{input: mapper}} = descriptor, from) do
+    initial = frame["input"]
+    outputs = Map.new(step_nodes(frame), &{&1["link"]["step_id"], &1["result"]})
+    limit = Checkpoints.checkpoint_limit(s)
+
+    start_callback(s, from, descriptor, descriptor.deadline, fn ->
+      with {:ok, input} <-
+             ExAgent.Coordination.Callback.invoke(:mapping, mapper, [initial, outputs]) do
+        retained_step_input(input, limit)
+      end
+    end)
+  end
+
+  defp prepare_step_input(s, frame, descriptor, {owner, _}) do
+    input =
+      case step_nodes(frame) do
+        [] -> frame["input"]
+        nodes -> Enum.max_by(nodes, & &1["link"]["index"])["result"]
+      end
+
+    result = retained_step_input(input, Checkpoints.checkpoint_limit(s))
+    step_reply(s, descriptor, owner, result)
+  end
+
+  defp start_callback(s, from, target, deadline, callback) do
+    lease = s.lease
+
+    task =
+      ExAgent.RuntimeTask.start(fn ->
+        with :ok <- CompositionRestore.check_deadline(deadline),
+             :ok <- Lease.check(lease),
+             do: callback.()
+      end)
+
+    pending = %{from: from, target: target, deadline: deadline, task: task, timer: nil}
+    {:noreply, check_callback(%{s | workflow_callback: pending})}
+  end
+
+  def check_callback(%{workflow_callback: nil} = s), do: s
+
+  def check_callback(%{workflow_callback: pending} = s) do
+    case check_step_deadline(s, pending.deadline) do
+      :ok when is_reference(pending.timer) ->
+        s
+
+      :ok ->
+        # A renewal can move the lease horizon, never the attempt or step deadline.
+        remaining = ExAgent.CallTimeout.remaining(pending.deadline || :infinity)
+        delay = min(remaining, Lease.remaining(s.lease)) |> max(0) |> min(4_294_967_295)
+        put_in(s.workflow_callback.timer, :erlang.start_timer(delay, self(), :workflow_callback))
+
+      {:error, _} = error ->
+        Task.shutdown(pending.task, :brutal_kill)
+        finish_callback(s, error)
+    end
+  end
+
+  def finish_callback(%{workflow_callback: pending} = s, result) do
+    if pending.timer, do: Process.cancel_timer(pending.timer)
+    {owner, _} = pending.from
+    s = %{s | workflow_callback: nil}
+
+    {:reply, reply, s} =
+      case pending.target do
+        :flow ->
+          result = if result == :worker_exit, do: {:error, :continuation_uncertain}, else: result
+          reply = with :ok <- check_step_deadline(s, pending.deadline), do: result
+          {:reply, reply, s}
+
+        descriptor ->
+          result =
+            if result == :worker_exit,
+              do: {:error, {:callback_failed, :mapping, :worker_exit}},
+              else: result
+
+          step_reply(s, descriptor, owner, result)
+      end
+
+    GenServer.reply(pending.from, reply)
+    s
+  end
+
+  defp step_reply(s, descriptor, owner, result) do
+    with :ok <- check_step_deadline(s, descriptor.deadline),
+         true <-
+           s.record["revision"] == descriptor.revision and
+             s.record["execution"]["state"] == "claimed",
+         {:ok, input} <- result do
+      ticket =
+        Map.merge(descriptor, %{
+          ticket: make_ref(),
+          owner: owner,
+          monitor: Process.monitor(owner),
+          input: input,
+          parent: %{
+            run_id: s.scope.run_id,
+            root_run_id: s.scope.root_run_id,
+            execution_scope: s.scope
+          }
+        })
+
+      {:reply, {:ok, ticket}, %{s | step_ticket: ticket}}
     else
-      {:error, {:callback_failed, _, _}} = error -> error
+      {:error, reason} -> {:reply, {:error, Retention.reason(reason)}, s}
+      false -> {:reply, {:error, :composition_step_unavailable}, s}
+    end
+  end
+
+  defp retained_step_input(input, limit) do
+    with {:ok, input} <- ExAgent.Tool.JSON.normalize(input),
+         :ok <- Retention.check(input, limit, :checkpoint) do
+      {:ok, Retention.detach_slices(input)}
+    else
       {:error, {:retention_limit_exceeded, _}} = error -> error
       _ -> {:error, {:callback_failed, :mapping, :invalid_json}}
     end
@@ -361,15 +469,6 @@ defmodule ExAgent.Continuation.Writer.Workflow do
 
       ExAgent.UsageLimits.check_ledger_request(limits, total.usage, total.request_count)
     end
-  end
-
-  defp mapped_step_input(step, frame) do
-    children = Enum.sort_by(step_nodes(frame), & &1["link"]["index"])
-    outputs = Map.new(children, &{&1["link"]["step_id"], &1["result"]})
-
-    if Map.has_key?(step, :input),
-      do: ExAgent.Coordination.Callback.invoke(:mapping, step.input, [frame["input"], outputs]),
-      else: {:ok, if(children == [], do: frame["input"], else: List.last(children)["result"])}
   end
 
   defp step_deadline(s) do

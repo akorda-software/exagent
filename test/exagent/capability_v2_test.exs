@@ -37,6 +37,12 @@ defmodule ExAgent.CapabilityV2Test do
     def before_model_request(cap, req, _), do: {:ok, %{req | tools: [cap.tool]}}
   end
 
+  defmodule EditRequest do
+    use ExAgent.Capability
+    defstruct [:change]
+    def before_model_request(cap, req, _), do: {:ok, cap.change.(req)}
+  end
+
   defmodule LegacyBehaviour do
     @behaviour ExAgent.Capability
     def before_tool_execute(_, _, call), do: call
@@ -206,7 +212,10 @@ defmodule ExAgent.CapabilityV2Test do
             "type" => "object",
             "properties" => %{"path" => %{"type" => "string"}}
           },
-          call: fn args -> send(owner, {:invoked, "write", args}) && "written" end
+          call: fn args ->
+            send(owner, {:invoked, "write", args})
+            "written"
+          end
         )
 
       script = [call("write", "w1", %{"path" => "notes.txt"}), "done"]
@@ -226,7 +235,7 @@ defmodule ExAgent.CapabilityV2Test do
 
     test "a hook offering a tool outside the inventory fails before model IO" do
       owner = self()
-      inventory = echo(owner)
+      inventory = %{echo(owner) | timeout: 50}
 
       script = [
         fn _, _ ->
@@ -235,7 +244,11 @@ defmodule ExAgent.CapabilityV2Test do
         end
       ]
 
-      for offered <- [echo(owner, "foreign"), %{inventory | description: "widened"}] do
+      for offered <- [
+            echo(owner, "foreign"),
+            %{inventory | description: "widened"},
+            %{inventory | timeout: 50.0}
+          ] do
         agent =
           ExAgent.new(
             model: %Test{script: script},
@@ -254,6 +267,79 @@ defmodule ExAgent.CapabilityV2Test do
       end
 
       refute_received :model_io
+    end
+
+    test "a selection keeps the prepared validators from the declared inventory" do
+      owner = self()
+      original = echo(owner)
+      selected = %{original | prepared_validator: :stale, prepared_result_validator: :stale}
+
+      observe = fn req ->
+        send(owner, {:selected, req.tools === req.inventory})
+        req
+      end
+
+      agent =
+        ExAgent.new(
+          model: %Test{script: [call("echo", "one"), "done"]},
+          tools: [original],
+          capabilities: [%Offer{tool: selected}, %EditRequest{change: observe}]
+        )
+
+      assert {:ok, _} = ExAgent.run(agent, "go")
+      assert_received {:invoked, "echo", %{}}
+      assert_received {:selected, true}
+      refute_received {:selected, false}
+    end
+
+    test "a malformed hook projection stops at that hook, before any model request" do
+      owner = self()
+      entry = echo(owner)
+
+      model = %Test{
+        script: [
+          fn _, _ ->
+            send(owner, :dispatched)
+            "done"
+          end
+        ]
+      }
+
+      for {edit, reason} <- [
+            {fn req -> %{req | tools: [nil]} end, {:invalid_field, :tools}},
+            {fn req -> %{req | tools: [false, entry]} end, {:invalid_field, :tools}},
+            {fn req -> %{req | tools: [entry | :tail]} end, {:invalid_field, :tools}},
+            {fn req -> %{req | tools: [Map.delete(entry, :prepared_validator)]} end,
+             {:invalid_field, :tools}},
+            {fn req -> %{req | tools: [Map.delete(entry, :name)]} end, {:invalid_field, :tools}},
+            {fn req -> %{req | messages: req.messages ++ :tail} end, {:invalid_field, :messages}},
+            {fn req -> %{req | messages: [%{parts: []}]} end, {:invalid_field, :messages}},
+            {fn req -> %{req | messages: [%Request{parts: [nil]}]} end,
+             {:invalid_field, :messages}},
+            {fn req ->
+               %{req | messages: [%Request{parts: [%Part.Text{content: "response"}]}]}
+             end, {:invalid_field, :messages}},
+            {fn req -> %{req | messages: [Map.delete(hd(req.messages), :run_id)]} end,
+             {:invalid_field, :messages}},
+            {fn req -> %{req | messages: [%Request{parts: [%Part.User{content: <<255>>}]}]} end,
+             {:invalid_field, :messages}},
+            {fn req ->
+               %{req | messages: [%Request{parts: [%Part.User{content: "x"} | :tail]}]}
+             end, {:invalid_field, :messages}},
+            {fn req -> %{req | step: req.step / 1} end, {:read_only, :step}},
+            {fn req -> Map.delete(req, :model) end, :invalid_return}
+          ] do
+        agent =
+          ExAgent.new(model: model, tools: [entry], capabilities: [%EditRequest{change: edit}])
+
+        assert {:error,
+                %RunError{
+                  reason: {:capability_failed, EditRequest, :before_model_request, ^reason},
+                  partial: %{request_count: 0}
+                }} = ExAgent.run(agent, "go")
+      end
+
+      refute_received :dispatched
     end
 
     test "a 2.x hook is refused at compile time, by ExAgent.new/1 and at the run boundary" do
@@ -347,6 +433,16 @@ defmodule ExAgent.CapabilityV2Test do
                      {:invalid_field, :settings}},
                   partial: %{request_count: 0}
                 }} = ExAgent.run(agent, "go")
+      end
+    end
+
+    test "a provider cannot add partial tools or an improper inventory at construction" do
+      entry = echo(self())
+
+      for tools <- [[Map.delete(entry, :prepared_validator)], [entry | :tail], [nil]] do
+        assert_raise ArgumentError, ~r/tools\/1 returns a valid tools list/, fn ->
+          ExAgent.new(model: "test", capabilities: [%Provide{tools: tools}])
+        end
       end
     end
 
@@ -510,6 +606,7 @@ defmodule ExAgent.CapabilityV2Test do
       for {fun, reason} <- [
             {fn _ -> raise "no tenant" end, %RuntimeError{message: "no tenant"}},
             {fn _ -> 42 end, :invalid_return},
+            {fn _ -> ["ok" | :tail] end, :invalid_return},
             {fn _ -> ["ok", :bad] end, :invalid_return}
           ] do
         owner = self()
@@ -595,7 +692,9 @@ defmodule ExAgent.CapabilityV2Test do
         for module <- Application.spec(:exagent, :modules),
             source = to_string(module.module_info(:compile)[:source]),
             source in files or Enum.any?(dirs, &String.starts_with?(source, &1)) do
-          {:ok, {_, [atoms: atoms]}} = :beam_lib.chunks(:code.which(module), [:atoms])
+          # Inspect the original BEAM even when :cover has instrumented the module.
+          {^module, beam, _} = :code.get_object_code(module)
+          {:ok, {^module, [atoms: atoms]}} = :beam_lib.chunks(beam, [:atoms])
 
           for {_, atom} <- atoms,
               name = Atom.to_string(atom),

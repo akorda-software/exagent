@@ -197,6 +197,25 @@ with {:ok, review} <-
 end
 ```
 
+- **Authorization and idempotency:** Authorize payload disclosure at `:review`
+  and the decision at `:approve` or `:deny` under the same reviewer ID, reading
+  the requested arguments from `target.original_args` across all three
+  operations (`target.args` is `nil` on a denial because nothing will be
+  dispatched). If a commit reply is lost, retry with the **exact same review**
+  — a different verdict or policy version cannot replay that receipt. After a
+  conflict, inspect `Approval.evidence/2` and the current continuation before
+  resuming.
+- **Text reviewers and timeouts:** To review with an LLM instead of a
+  classifier, pass `model:` and `policy:` in place of `classifier:` and ask for
+  a single-line verdict (such as `ALLOW — read within the permitted scope`)
+  with a plain-language explanation. Contradictory choices or a second decision
+  marker (like `Decision: "DENY"` after `ALLOW`) trigger one format reminder;
+  the parser checks decision boundaries rather than inferring free-text intent.
+  The initial attempt and any reminder share one `:timeout`. If a reviewer
+  blocks or times out, the request stays pending — because a local timeout
+  cannot cancel a call the provider has already accepted, route it to an
+  authorized operator before starting another review.
+
 ### Defer a tool call
 
 When a tool hands work off to an external asynchronous system (declaring
@@ -251,14 +270,29 @@ authorized operator inspection).
 
 ## Recover uncertainty explicitly
 
-If a worker crashes mid-flight, its lease expires without guessing whether the
-external HTTP call succeeded:
+After a crash or lost worker, start by reading `ExAgent.Continuation.get/2` so
+you act on the actual persisted state rather than guessing:
 
-- **Lease expired before an effect started:** `ExAgent.Continuation.recover/3`
-  transitions the run back to `:ready` so it can resume cleanly.
-- **Process crashed during an unconfirmed external effect:** the run enters
-  `:uncertain`. Inspect your external system (Stripe, database, MCP peer) and
-  reconcile explicitly before resuming.
+- **Writer observed a killed write task:** Once remaining workers settle, the
+  Writer releases the claim directly into `:uncertain`. Inspect the external
+  system and reconcile the effect — calling `Continuation.recover/3` on an
+  already-released claim returns `{:error, :invalid_transition}`.
+- **Owner VM died before recording an outcome:** The run still reports
+  `:executing`. Wait for its lease to expire, then call
+  `ExAgent.Continuation.recover/3`: a run interrupted before any effect started
+  returns to `:ready`, while an unconfirmed write enters `:uncertain` and must
+  be reconciled.
+
+In either case, check the original idempotency key in your external system
+before retrying a write.
+
+A durable job can also report `:recovery_required` **after** a write succeeds
+if the subsequent model request loses its reply. Inspect `effects` first and
+leave the confirmed write untouched; call `ExAgent.Continuation.reconcile_model/5`
+only when you have the verified model answer and adapter state for that exact
+request, otherwise leave it open for an operator. Always bound request timeouts
+in your model adapter, since an in-flight HTTP call can outlive a continuation
+lease.
 
 ### Reconcile an effect
 

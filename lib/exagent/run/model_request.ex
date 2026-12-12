@@ -538,10 +538,10 @@ defmodule ExAgent.Run.ModelRequest do
 
     case Retention.check(response, state.max_payload_bytes, :response) do
       :ok when is_nil(usage_error) ->
-        check_envelope_budget(state, response, model)
+        check_envelope_budget(state, Retention.detach_slices(response), model)
 
       :ok when not Model.complete_finish?(response.finish_reason) ->
-        {:ok, %{response | usage: usage}, model}
+        {:ok, Retention.detach_slices(%{response | usage: usage}), model}
 
       # Keep the incomplete terminal and omit the oversized diagnostic payload.
       {:error, _} when not Model.complete_finish?(response.finish_reason) ->
@@ -632,6 +632,8 @@ defmodule ExAgent.Run.ModelRequest do
          :ok <- Retention.check(response, state.max_payload_bytes, :response),
          size = Retention.appended_history_bytes(state.messages, response),
          {:ok, slot} <- response_slots(state, response, size) do
+      # Skipped and recovered responses enter here without a model terminal.
+      response = if source == :supplied, do: Retention.detach_slices(response), else: response
       appended = Run.append_message(state, response)
       state = %{appended | tool_return_bytes: slot}
       state = Result.progress(state)
@@ -676,22 +678,8 @@ defmodule ExAgent.Run.ModelRequest do
                           Run.emit(transformed, :model_response, %{response: effective})
                           Loop.handle_response(effective, transformed)
 
-                        {:error, :invalid_checkpoint_response = reason} ->
-                          pending =
-                            Retention.omit_response(
-                              effective,
-                              transformed.max_payload_bytes,
-                              :checkpoint
-                            )
-
-                          Run.fail(
-                            %{
-                              transformed
-                              | messages: prefix.messages,
-                                pending_response: pending
-                            },
-                            reason
-                          )
+                        {:error, :invalid_checkpoint_response} ->
+                          reject_checkpoint(transformed, prefix, effective)
 
                         {:error, reason} ->
                           Run.fail(transformed, reason)
@@ -704,6 +692,9 @@ defmodule ExAgent.Run.ModelRequest do
 
               {:error, %Rejection{} = reason} ->
                 stream_rejected(state, reason)
+
+              {:error, {:invalid_checkpoint_response, invalid}} ->
+                reject_checkpoint(state, prefix, invalid)
 
               {:error, reason} ->
                 Run.fail(state, reason)
@@ -723,6 +714,15 @@ defmodule ExAgent.Run.ModelRequest do
     Run.fail(%{state | pending_response: pending}, reason)
   end
 
+  defp reject_checkpoint(state, prefix, response) do
+    pending = Retention.omit_response(response, state.max_payload_bytes, :checkpoint)
+
+    Run.fail(
+      %{state | messages: prefix.messages, pending_response: pending},
+      :invalid_checkpoint_response
+    )
+  end
+
   # The hooks control the parts, never the provider's reported bill, finish
   # reason or identity; the effective response is bounded again.
   defp effective_response(original, original, confirmed, _prefix), do: {:ok, original, confirmed}
@@ -738,6 +738,7 @@ defmodule ExAgent.Run.ModelRequest do
          :ok <- Retention.check_bytes(size, confirmed.max_history_bytes, :hook),
          :ok <- Retention.check(response, confirmed.max_payload_bytes, :response),
          {:ok, slot} <- response_slots(confirmed, response, size) do
+      response = Retention.detach_slices(response)
       updated = %{confirmed | messages: Run.append(prefix.messages, response)}
       {:ok, response, Result.progress(%{updated | tool_return_bytes: slot})}
     else
@@ -837,6 +838,38 @@ defmodule ExAgent.Run.ModelRequest do
     Run.fail(state, reason)
   end
 
+  # A malformed completed terminal used to reach Writer.model_done/2.
+  # Preserve its checkpoint failure and byte count without retaining the
+  # invalid parts or giving a recovery hook a chance to authorize them.
+  def request_failed(
+        %{continuation: writer} = state,
+        %ExAgent.RequestError{
+          provider: nil,
+          reason: :invalid_model_result,
+          details: %{response_bytes: bytes},
+          partial_response: %Response{finish_reason: finish, parts: []} = partial,
+          model: model
+        }
+      )
+      when not is_nil(writer) and Model.complete_finish?(finish) and is_integer(bytes) and
+             bytes >= 0 do
+    state = model_failure_state(state, model)
+
+    ExecutionScope.record_usage(
+      state.execution_scope,
+      state.model_request_id,
+      partial.usage,
+      true
+    )
+
+    ExecutionScope.finish_request(state.execution_scope, state.model_request_id)
+    marker = Retention.marker(:checkpoint, bytes, state.max_payload_bytes)
+    pending = %{snapshot_usage(state, partial) | payload_omitted: marker}
+    previous = state.pending_response && state.pending_response.usage
+    usage = replace_request_usage(state.usage, previous, pending.usage)
+    Run.fail(%{state | usage: usage, pending_response: pending}, :invalid_checkpoint_response)
+  end
+
   def request_failed(state, %ExAgent.RequestError{} = reason) do
     state = model_failure_state(state, reason.model)
     reason = %{reason | model: nil}
@@ -891,7 +924,7 @@ defmodule ExAgent.Run.ModelRequest do
 
     response =
       if Retention.check(raw, state.max_payload_bytes, :response) == :ok,
-        do: %{raw | usage: bounded_usage},
+        do: Retention.detach_slices(%{raw | usage: bounded_usage}),
         else: Retention.omit_response(raw, state.max_payload_bytes)
 
     previous = if state.pending_response, do: state.pending_response.usage, else: nil

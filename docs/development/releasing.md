@@ -1,20 +1,20 @@
 # Publicar ExAgent en Hex
 
-La versión `3.0.0` ya está publicada: [release](https://github.com/akorda-software/exagent/releases/tag/v3.0.0),
-[Hex](https://hex.pm/packages/exagent/3.0.0), [HexDocs](https://hexdocs.pm/exagent/3.0.0/) y
-[workflow 46252278105](https://github.com/akorda-software/exagent/actions/runs/46252278105).
+La versión de referencia es [ExAgent 3.2.0 en Hex](https://hex.pm/packages/exagent/3.2.0).
+El parche 3.2.1 se prepara localmente sobre esa versión. La publicación
+anterior de 3.0.0 conserva su [recibo](https://github.com/akorda-software/exagent/actions/runs/46252278105).
 (La primera publicación automatizada `2.0.0` conserva su
 [recibo histórico](../archive/orchestration/2026-10-01-v2-codex/RELEASE-PUBLICATION.md).)
 
 Por decisión `2026-11-29`, se trabaja con **una rama por release**:
-- `main` permanece en la última versión estable publicada (`3.0.0`) para sacar
-  hotfixes (`3.0.1`, etc.) o actualizaciones solo-HexDocs (`documentation.yml`).
-- La evolución de la siguiente release ocurre en su rama dedicada (p. ej. `3.1.0`).
+- `main` permanece en la última línea estable publicada para sacar
+  parches o actualizaciones solo-HexDocs (`documentation.yml`).
+- La evolución de la siguiente versión menor o mayor ocurre en su rama dedicada.
 - Al preparar la publicación de una nueva minor/major, la rama de release se
   integra en `main` antes de crear el tag `vX.Y.Z`, de modo que `bin/release-check`
   siga verificando ancestralidad sobre `origin/main` sin cambiar los workflows.
-- Si sale un hotfix en `main`, se vuelve a integrar `main` en la rama de la
-  release siguiente (`3.1.0`).
+- Si sale un parche en `main`, se vuelve a integrar `main` en la rama de la
+  versión siguiente.
 
 Publicar una release estable en GitHub activa la subida a Hex. El usuario
 configuró `HEX_API_KEY` en GitHub el 2026-10-04. El job de cada release
@@ -109,14 +109,14 @@ moduledocs sin alterar el comportamiento publicado. Nunca se usa `--replace`.
 
    ```bash
    python3 test/support/release_workflow_test.py
-   python3 bin/release-check v3.0.0 --prepare
+   python3 bin/release-check v3.2.1 --prepare
    ```
 
    `--prepare` lee el checkout y construye el TAR offline antes de crear el
    tag. Inspecciona el archivo real y enumera los bloqueos. Para conservar
    un TAR validado, añade `--output /ruta/exagent.tar`.
-3. Integrar la rama de release (p. ej. `3.1.0`) en `main` —o comitear en `main`
-   si es un hotfix `3.0.x`— y pushear la preparación a `origin/main`. La versión
+3. Integrar la rama de release en `main` o preparar el commit en `main`
+   si es un parche, y enviar la preparación a `origin/main`. La versión
    oficial debe incluir el workflow y corresponder a un commit ya integrado en
    `origin/main`.
 4. Crear el tag de la versión sobre ese commit y pushearlo, sin mover un tag existente.

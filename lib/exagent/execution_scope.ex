@@ -11,6 +11,25 @@ defmodule ExAgent.ExecutionScope do
   @empty_usage Usage.sum([])
   @empty_accounting UsageCoverage.project(@empty_usage)
 
+  # In addition to format_status/1, protect callback arguments rendered by
+  # OTP stacktraces while an active request still owns a model or callback.
+  defmodule State do
+    @moduledoc false
+    @derive {Inspect, only: [:durable]}
+    @enforce_keys [:owner, :root, :nodes, :revision]
+    defstruct owner: nil,
+              root: nil,
+              nodes: %{},
+              revision: nil,
+              operations: %{},
+              tool_receipts: %{},
+              batches: MapSet.new(),
+              batch_counts: %{},
+              retry_batches: %{},
+              durable: false,
+              continuation_lease: nil
+  end
+
   @enforce_keys [:pid, :token, :run_id, :root_run_id]
   defstruct [
     :pid,
@@ -419,20 +438,11 @@ defmodule ExAgent.ExecutionScope do
     node = node(owner, run_id, model_id, opts, nil)
 
     {:ok,
-     %{
-       owner: owner,
-       root: node.token,
-       nodes: %{node.token => node},
-       operations: %{},
-       revision: make_ref(),
-       tool_receipts: %{},
-       batches: MapSet.new(),
-       batch_counts: %{},
-       retry_batches: %{},
-       durable: false,
-       continuation_lease: nil
-     }}
+     %State{owner: owner, root: node.token, nodes: %{node.token => node}, revision: make_ref()}}
   end
+
+  @impl true
+  def format_status(status), do: ExAgent.Runtime.format_status(status, :redacted)
 
   @impl true
   def handle_call(:root, _, state), do: {:reply, {:ok, handle(state, state.root)}, state}
@@ -1130,8 +1140,17 @@ defmodule ExAgent.ExecutionScope do
            end) do
       ids = Enum.sort_by(Map.keys(frame["children"]), &composition_depth(frame, &1))
 
+      # Converting UTC to a monotonic deadline and back can round up by a
+      # millisecond. Retain the saved ceiling for each live ancestor so
+      # new descendants inherit it, along with any tighter host deadline.
+      live =
+        Map.new(state.nodes, fn {token, node} ->
+          saved = frame["authority"][node.run_id]["deadline_at"]
+          {token, %{node | logical_deadline_at: minimum(node.logical_deadline_at, saved)}}
+        end)
+
       nodes =
-        Enum.reduce(ids, state.nodes, fn id, nodes ->
+        Enum.reduce(ids, live, fn id, nodes ->
           child = frame["children"][id]
 
           if id in active do
@@ -1490,7 +1509,7 @@ defmodule ExAgent.ExecutionScope do
         cond do
           acc == :first -> value
           is_nil(acc) and is_nil(value) -> nil
-          true -> (acc || 0) + (value || 0)
+          true -> UsageLimits.Money.add_cents(acc || 0, value || 0)
         end
       else
         acc
@@ -1499,10 +1518,13 @@ defmodule ExAgent.ExecutionScope do
   end
 
   defp estimate(descriptors, model, usage, report) do
-    # A token-free update can carry a new upstream price. Carried counts alone
-    # do not justify calling a host estimator again.
+    # A token-free update can carry a new upstream price. Numeric placeholders
+    # marked unavailable are not new measurements. Repricing only the carried
+    # counts could erase a previously observed subtotal.
+    reported = Usage.known_measurements(report)
+
     price_tokens? =
-      (is_integer(report.input_tokens) or is_integer(report.output_tokens)) and
+      (Map.has_key?(reported, :input_tokens) or Map.has_key?(reported, :output_tokens)) and
         Usage.priceable?(usage)
 
     {costs, error} =

@@ -391,7 +391,7 @@ native tool parts and interrupts. Use the AI SDK encoder for `useChat` clients.
 [AG-UI recipe](#serve-ag-ui-from-phoenix) ·
 [AI SDK recipe](#encode-a-vercel-ai-sdk-stream)
 
-Add `{:plug, "~> 1.18"}` to a Plug application and forward from an authenticated
+Add `{:plug, "~> 1.20 and >= 1.20.6"}` to a Plug application and forward from an authenticated
 route. On every request the host resolves the authorized conversation to a
 concrete owner PID. Derive its namespace from the authenticated identity.
 Keep the host's CSRF protection on cookie-authenticated mutations.

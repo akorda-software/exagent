@@ -84,9 +84,10 @@ defmodule ExAgent.Run.ModelStream do
         # partial response; the terminal response carries the authoritative
         # tool calls. A malformed or oversized fragment is not previewed.
         {:tool_call_delta, %{index: index, fragment: fragment} = delta}, acc
-        when is_integer(index) and is_binary(fragment) ->
+        when is_integer(index) and index >= 0 and is_binary(fragment) ->
           if state.tool_call_deltas and byte_size(fragment) <= 65_536 do
             tool = if is_binary(delta[:name]), do: preview_tool(delta.name, params)
+            fragment = Retention.detach_binary(fragment)
             Run.emit(state, :tool_call_delta, %{index: index, tool: tool, fragment: fragment})
           end
 
@@ -97,7 +98,7 @@ defmodule ExAgent.Run.ModelStream do
           {:cont, %{acc | preview: nil}}
 
         {:usage, %Usage{} = usage}, acc ->
-          {usage, error} = Retention.usage(usage)
+          {usage, error} = Retention.retain_usage(usage)
           update = {:usage, usage}
           acc = %{acc | partial: StreamPartial.append(acc.partial, update, acc.part_mode)}
           ExecutionScope.record_usage(state.execution_scope, state.model_request_id, usage)

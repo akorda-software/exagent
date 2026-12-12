@@ -241,7 +241,12 @@ defmodule ExAgent.ContinuationGuardrailTest do
 
   defp interrupted_request(parent) do
     TestModel.stream(
-      [await: fn -> send(parent, :provider_started) && Process.sleep(:infinity) end],
+      [
+        await: fn ->
+          send(parent, :provider_started)
+          Process.sleep(:infinity)
+        end
+      ],
       {:finish, Message.new_response([%Part.Text{content: "unused"}], finish_reason: :stop)}
     )
   end
@@ -344,7 +349,19 @@ defmodule ExAgent.ContinuationGuardrailTest do
         _ -> :ok
       end)
 
-    agent = agent([call(1), fn _, _ -> send(parent, :next_model) && "done" end], [tool], [check])
+    agent =
+      agent(
+        [
+          call(1),
+          fn _, _ ->
+            send(parent, :next_model)
+            "done"
+          end
+        ],
+        [tool],
+        [check]
+      )
+
     opts = [continuation: c, permissions: @ask]
     assert {:ok, %{status: :paused}} = ExAgent.run(agent, "approve", opts)
     ref = review(c, {:approve, args: %{"amount" => 40}}, tool)
@@ -378,8 +395,14 @@ defmodule ExAgent.ContinuationGuardrailTest do
     tool = pay(parent)
 
     checks = [
-      Guardrail.tool_input("a", fn _ -> send(parent, :checked) && :ok end),
-      Guardrail.output("b", fn _ -> send(parent, :checked) && :ok end)
+      Guardrail.tool_input("a", fn _ ->
+        send(parent, :checked)
+        :ok
+      end),
+      Guardrail.output("b", fn _ ->
+        send(parent, :checked)
+        :ok
+      end)
     ]
 
     agent = agent([call(1), "done"], [tool], checks)
@@ -414,10 +437,20 @@ defmodule ExAgent.ContinuationGuardrailTest do
       end)
 
     agent =
-      agent([call(8), fn _, _ -> send(parent, :next_model) && "done" end], [pay(parent)], [
-        guard,
-        %Wrap{owner: parent}
-      ])
+      agent(
+        [
+          call(8),
+          fn _, _ ->
+            send(parent, :next_model)
+            "done"
+          end
+        ],
+        [pay(parent)],
+        [
+          guard,
+          %Wrap{owner: parent}
+        ]
+      )
 
     assert {:error, %RunError{reason: @tool_rejection, partial: partial}} =
              ExAgent.run_internal(agent, "pay",
@@ -542,7 +575,8 @@ defmodule ExAgent.ContinuationGuardrailTest do
 
     guard =
       Guardrail.tool_output("receipt", fn _ ->
-        send(parent, :checked) && {:tripwire, "private"}
+        send(parent, :checked)
+        {:tripwire, "private"}
       end)
 
     agent = agent([call(1), "done"], [pay(parent)], [guard])
@@ -570,7 +604,13 @@ defmodule ExAgent.ContinuationGuardrailTest do
     config: c
   } do
     parent = self()
-    guard = Guardrail.tool_output("receipt", fn _ -> send(parent, :checked) && :ok end)
+
+    guard =
+      Guardrail.tool_output("receipt", fn _ ->
+        send(parent, :checked)
+        :ok
+      end)
+
     c = %{c | lease_ms: 1_500}
     agent = agent([call(1), "done"], [pay(parent)], [guard, %WaitInResultHook{owner: parent}])
     opts = [continuation: c]
@@ -649,7 +689,13 @@ defmodule ExAgent.ContinuationGuardrailTest do
     config: c
   } do
     parent = self()
-    guard = Guardrail.tool_output("receipt", fn _ -> send(parent, :checked) && :ok end)
+
+    guard =
+      Guardrail.tool_output("receipt", fn _ ->
+        send(parent, :checked)
+        :ok
+      end)
+
     wrap = %Wrap{owner: parent, content: String.duplicate("private", 4_000)}
     agent = agent([call(9), "done"], [pay(parent)], [guard, wrap])
     agent = %{agent | max_payload_bytes: 8_192}
@@ -672,11 +718,19 @@ defmodule ExAgent.ContinuationGuardrailTest do
   test "reconciliation confirms the effect and leaves the returned value subject to its policy",
        %{config: c} do
     parent = self()
-    tool = %{pay(parent) | call: fn _ -> send(parent, :effect) && {:unknown, :lost_receipt} end}
+
+    tool = %{
+      pay(parent)
+      | call: fn _ ->
+          send(parent, :effect)
+          {:unknown, :lost_receipt}
+        end
+    }
 
     guard =
       Guardrail.tool_output("receipt", fn part ->
-        send(parent, {:checked, part.content}) && {:tripwire, "private"}
+        send(parent, {:checked, part.content})
+        {:tripwire, "private"}
       end)
 
     agent = agent([call(3), "done"], [tool], [guard])
@@ -710,7 +764,10 @@ defmodule ExAgent.ContinuationGuardrailTest do
     tool = %{
       pay(parent)
       | requires_deferral: true,
-        call: fn _ -> send(parent, :deferred_effect) && {:defer, %{"job" => "payment"}} end
+        call: fn _ ->
+          send(parent, :deferred_effect)
+          {:defer, %{"job" => "payment"}}
+        end
     }
 
     guard =
@@ -755,7 +812,10 @@ defmodule ExAgent.ContinuationGuardrailTest do
       script: [
         "candidate",
         "second candidate",
-        fn messages, _ -> send(parent, {:next_request, messages}) && "safe" end
+        fn messages, _ ->
+          send(parent, {:next_request, messages})
+          "safe"
+        end
       ]
     }
 
@@ -810,7 +870,13 @@ defmodule ExAgent.ContinuationGuardrailTest do
     parent = self()
     fault = start_supervised!({Agent, fn -> {"finish", :after} end})
     c = with_loss(c, fault)
-    guard = Guardrail.output("delivery", fn _ -> send(parent, :checked) && :ok end)
+
+    guard =
+      Guardrail.output("delivery", fn _ ->
+        send(parent, :checked)
+        :ok
+      end)
+
     agent = agent(["visible"], [], [guard])
     opts = server_options(c, agent)
     server = start_supervised!({Server, opts}, id: :chat)
@@ -830,10 +896,23 @@ defmodule ExAgent.ContinuationGuardrailTest do
     config: c
   } do
     parent = self()
-    model = %TestModel{script: [fn _, _ -> send(parent, :model_io) && "done" end]}
+
+    model = %TestModel{
+      script: [
+        fn _, _ ->
+          send(parent, :model_io)
+          "done"
+        end
+      ]
+    }
+
     guard = Guardrail.tool_output("receipt", fn _ -> :ok end)
     target = ExAgent.new(model: model, capabilities: [guard])
-    rehydrate = fn _ -> send(parent, :tool_codec) && {:ok, []} end
+
+    rehydrate = fn _ ->
+      send(parent, :tool_codec)
+      {:ok, []}
+    end
 
     for root <- [handoff([hd(model.script)], target), target] do
       assert {:error,
@@ -869,7 +948,8 @@ defmodule ExAgent.ContinuationGuardrailTest do
 
     source_guard =
       Guardrail.tool_input("origin", fn %{args: args} ->
-        send(parent, {:origin_guard, args}) && :ok
+        send(parent, {:origin_guard, args})
+        :ok
       end)
 
     target_guard =
@@ -1411,7 +1491,10 @@ defmodule ExAgent.ContinuationGuardrailTest do
         "properties" => %{"amount" => %{"type" => "integer"}},
         "required" => ["amount"]
       },
-      call: fn args -> send(owner, {:paid, args}) && "raw-private" end
+      call: fn args ->
+        send(owner, {:paid, args})
+        "raw-private"
+      end
     )
   end
 

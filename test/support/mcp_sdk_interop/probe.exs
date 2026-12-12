@@ -1,6 +1,7 @@
 defmodule ExAgent.MCPSDKInterop.Probe do
   @moduledoc false
   import ExUnit.Assertions
+  import ExAgent.Test.Synchronization, only: [assert_port_closed: 1]
   alias ExAgent.MCP.Client
   alias ExAgent.Message.Part
   alias ExAgent.Models.Test
@@ -122,7 +123,7 @@ defmodule ExAgent.MCPSDKInterop.Probe do
       assert :ok = Client.close(client)
       assert_receive {:DOWN, ^monitor, :process, ^client, :normal}, 2_000
       assert not Process.alive?(client)
-      if is_port(port), do: assert(Port.info(port) == nil)
+      if is_port(port), do: assert_port_closed(port)
 
       requests = journal(profile) |> Enum.filter(&(&1["event"] == "request"))
       ids = requests |> Enum.map(& &1["id"]) |> Enum.reject(&is_nil/1)

@@ -703,7 +703,9 @@ defmodule ExAgent.Message do
 
   @doc false
   def checkpoint_response_json(%Response{} = response) do
-    if valid_message?(response),
+    # A fixture or model checkpoint can authorize another step. Diagnostic
+    # history may carry omitted data, but an executable checkpoint cannot.
+    if valid_message?(response) and ExAgent.Retention.executable?([response]),
       do: {:ok, to_json([response])},
       else: {:error, :invalid_checkpoint_response}
   rescue
@@ -785,6 +787,74 @@ defmodule ExAgent.Message do
   defp list_of?(list, predicate),
     do: is_list(list) and not List.improper?(list) and Enum.all?(list, predicate)
 
+  @request_keys Map.keys(struct(Request))
+  @request_part_keys Map.new(
+                       [Part.System, Part.User, Part.JobNotice, Part.ToolReturn, Part.Retry],
+                       &{&1, Map.keys(struct(&1))}
+                     )
+  @response_keys Map.keys(struct(Response))
+  @text_keys Map.keys(struct(Part.Text))
+  @thinking_keys Map.keys(struct(Part.Thinking))
+  @call_keys Map.keys(struct(Part.ToolCall))
+
+  # A hook may project the native history, including arbitrary workflow
+  # inputs. Validate roles and fields without serializing the transcript.
+  @doc false
+  def valid_projection?(messages) do
+    list_of?(messages, fn
+      %Request{} = request ->
+        fields?(request, @request_keys) and list_of?(request.parts, &projected_request_part?/1) and
+          valid_message?(request)
+
+      %Response{} = response ->
+        model_response?(response) and valid_message?(response)
+
+      _ ->
+        false
+    end)
+  end
+
+  defp projected_request_part?(%module{} = part) when is_map_key(@request_part_keys, module) do
+    fields?(part, @request_part_keys[module]) and
+      (module != Part.User or not is_binary(part.content) or String.valid?(part.content))
+  end
+
+  defp projected_request_part?(_), do: false
+
+  # Live model responses may contain a call whose arguments need a repair.
+  # Keep that path separate from structural validation and historical JSON.
+  # The run checks call IDs and accounts for usage at their own boundaries.
+  @doc false
+  def model_response?(%Response{} = response) do
+    fields?(response, @response_keys) and optional_text?(response.model_name) and
+      timestamp?(response.timestamp) and
+      (is_nil(response.continuation) or is_map(response.continuation)) and
+      model_parts?(response.parts, false)
+  end
+
+  @doc false
+  def model_parts?(parts, text_only?) do
+    list_of?(parts, fn part ->
+      (not text_only? or is_struct(part, Part.Text)) and model_part?(part)
+    end)
+  end
+
+  defp model_part?(%Part.Text{} = part),
+    do: fields?(part, @text_keys) and is_map(part.metadata) and response_part?(part)
+
+  defp model_part?(%Part.Thinking{} = part),
+    do: fields?(part, @thinking_keys) and is_map(part.metadata) and response_part?(part)
+
+  defp model_part?(%Part.ToolCall{} = part) do
+    fields?(part, @call_keys) and is_map(part.metadata) and text?(part.tool_name) and
+      part.kind in [:function, :output, :external]
+  end
+
+  defp model_part?(_), do: false
+
+  defp fields?(value, keys),
+    do: map_size(value) == length(keys) and Enum.all?(keys, &Map.has_key?(value, &1))
+
   defp valid_message?(%Request{} = r),
     do:
       optional_text?(r.instructions) and optional_text?(r.run_id) and
@@ -841,7 +911,7 @@ defmodule ExAgent.Message do
   defp text?(value), do: is_binary(value) and String.valid?(value)
   defp optional_text?(value), do: is_nil(value) or text?(value)
   defp text_or_objects?(value), do: text?(value) or list_of?(value, &is_non_struct_map/1)
-  defp timestamp?(value), do: is_nil(value) or is_struct(value, DateTime)
+  defp timestamp?(value), do: is_nil(value) or ExAgent.Timestamp.valid?(value)
 
   defp to_encodable(%Request{parts: parts} = r) do
     request = %{
@@ -1107,8 +1177,8 @@ defmodule ExAgent.Message do
     Map.put(map, "citations", response.citations)
   end
 
-  defp maybe_put_ts(map, %DateTime{} = ts), do: Map.put(map, "timestamp", DateTime.to_iso8601(ts))
-  defp maybe_put_ts(map, _), do: map
+  defp maybe_put_ts(map, nil), do: map
+  defp maybe_put_ts(map, ts), do: Map.put(map, "timestamp", ExAgent.Timestamp.encode!(ts))
 
   defp maybe_put_id(map, id) when is_binary(id), do: Map.put(map, "id", id)
   defp maybe_put_id(map, _), do: map

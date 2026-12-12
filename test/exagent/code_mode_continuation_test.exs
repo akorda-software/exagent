@@ -220,6 +220,33 @@ defmodule ExAgent.Tool.CodeModeContinuationTest do
     end
   end
 
+  test "a killed write without a heap override also releases its claim as uncertain" do
+    test = self()
+    store = store(:ets)
+    config = config(store, ExAgent)
+
+    tool =
+      Tool.new(
+        name: "write",
+        effect: :write,
+        call: fn _, _ ->
+          send(test, :dispatched)
+          Process.exit(self(), :kill)
+        end
+      )
+
+    model = %TestModel{script: [{:tool_calls, [call("write")]}, "done"]}
+    agent = ExAgent.new(model: model, tools: [tool])
+
+    assert {:error, %RunError{reason: {:tool_execution_failed, "write", {:exit, :killed}}}} =
+             ExAgent.run(agent, "go", continuation: config)
+
+    assert_received :dispatched
+    assert {:ok, %{effects: effects} = run} = Continuation.get(store, config.id)
+    assert_interrupted(:write, Enum.find(effects, &(&1.tool_name == "write")), run)
+    refute_received :dispatched
+  end
+
   defp assert_interrupted(:write, effect, run) do
     assert effect.state == :uncertain
     assert %{status: :uncertain, lease_until: nil} = run

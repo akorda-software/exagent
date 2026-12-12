@@ -121,6 +121,8 @@ defmodule ExAgent.Model do
   `nil`) ends the run with `{:incomplete_response, finish_reason}` and a
   diagnostic in `partial.pending_response`. Unrecognized values are reported
   as `:unknown`. The historical reader still accepts missing finishes.
+  Leave `payload_omitted` unset on new responses. A marked response is
+  diagnostic history and cannot supply an answer or trigger a tool.
 
   This uses Elixir behaviours plus struct dispatch so providers can stay small
   and explicit.
@@ -147,6 +149,11 @@ defmodule ExAgent.Model do
   End a completed text response with `:stop` and a tool batch with
   `:tool_calls`. These rules also apply to the terminal streaming response.
 
+  Return complete `ExAgent.Message.Response` and part structs. Use UTF-8
+  for text, tool names and reasoning, and a map for part metadata. A
+  malformed part invalidates the batch before tool dispatch. Tool argument
+  errors keep their own validation and retry policy.
+
   A persisted continuation requires a JSON-portable response, including
   any changes made by after-model hooks.
   """
@@ -166,7 +173,7 @@ defmodule ExAgent.Model do
   replace earlier snapshots for this request; they are not additive deltas.
   When `params.tool_call_deltas` is true, implementations may also emit
   `{:tool_call_delta, %{index: index, name: name_or_nil, fragment: binary}}`
-  as tool-call arguments are generated: the first event for an index carries
+  as tool-call arguments are generated. Indices start at zero. The first event for an index carries
   the tool name, later ones carry raw argument JSON fragments. They are a
   preview only; the terminal response stays authoritative. Structured output
   consumers request these fragments independently of raw preview delivery.
@@ -412,10 +419,10 @@ defmodule ExAgent.Model do
         ModelAttempt.buffered(observation, model, messages, admit, fn ->
           case mod.request(model, messages, settings, params) do
             {:ok, %Message.Response{} = response, %_{} = updated} ->
-              {:ok, normalize_response(response), updated}
+              terminal(:ok, response, updated)
 
             {:error, reason} ->
-              {:error, ExAgent.RequestError.wrap(reason)}
+              sanitize_terminal({:error, RequestError.wrap(reason)})
 
             _ ->
               {:error, ExAgent.RequestError.wrap(:invalid_model_result)}
@@ -456,7 +463,7 @@ defmodule ExAgent.Model do
                  ModelAttempt.stream(observation, model, messages, admit, fn ->
                    case mod.request_stream(model, messages, settings, params) do
                      {:error, _} = error ->
-                       [error]
+                       [sanitize_terminal(error)]
 
                      stream ->
                        if Enumerable.impl_for(stream),
@@ -511,14 +518,52 @@ defmodule ExAgent.Model do
   end
 
   defp sanitize_terminal({:response, %Message.Response{} = response, %_{} = model}),
-    do: {:response, normalize_response(response), model}
+    do: terminal(:response, response, model)
+
+  defp sanitize_terminal(
+         {:error, %RequestError{partial_response: %Message.Response{} = partial} = error} = event
+       ) do
+    if Message.model_response?(partial) do
+      event
+    else
+      # Erasing evidence of a partial response could make a retryable HTTP
+      # status eligible for fallback. Keep its presence and any metering.
+      {usage, _} = ExAgent.Retention.retain_usage(Map.get(partial, :usage))
+      safe = %Message.Response{parts: [], usage: usage, finish_reason: :unknown}
+      {:error, %{error | partial_response: safe}}
+    end
+  end
 
   defp sanitize_terminal(event), do: event
 
-  # Normalize before a fixture can try to record the terminal.
-  defp normalize_response(response) do
-    response = %{response | finish_reason: normalize_finish(response.finish_reason)}
-    Message.Response.discard_invalid_citations(response)
+  # Validate the whole terminal before a fixture or the run can accept
+  # any of its parts. Keep the updated adapter and bounded usage on failure.
+  defp terminal(tag, response, model) do
+    finish = normalize_finish(Map.get(response, :finish_reason))
+
+    # Omission markers describe diagnostic history. Never use the remaining
+    # parts of such a response to authorize a fresh tool dispatch.
+    if Message.model_response?(response) and is_nil(response.payload_omitted) do
+      response = Message.Response.discard_invalid_citations(%{response | finish_reason: finish})
+      {tag, response, model}
+    else
+      {usage, _} = ExAgent.Retention.retain_usage(Map.get(response, :usage))
+      partial = %Message.Response{parts: [], usage: usage}
+
+      if complete_finish?(finish) do
+        {:error,
+         %RequestError{
+           provider: nil,
+           reason: :invalid_model_result,
+           details: %{response_bytes: ExAgent.Retention.bytes(response)},
+           partial_response: %{partial | finish_reason: finish},
+           model: model
+         }}
+      else
+        # A provider's incomplete finish still outranks payload diagnostics.
+        {tag, %{partial | finish_reason: finish}, model}
+      end
+    end
   end
 
   defp stream_next({:done, _} = state), do: {:halt, state}

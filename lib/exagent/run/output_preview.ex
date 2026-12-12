@@ -77,7 +77,7 @@ defmodule ExAgent.Run.OutputPreview do
       | branch: p.branches[name],
         index: i,
         name: Retention.detach_binary(name),
-        codec: delta[:arguments_codec]
+        codec: if(delta[:arguments_codec] == :arguments_envelope, do: :arguments_envelope)
     }
 
     append(p, delta.fragment, state)

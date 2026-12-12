@@ -1,7 +1,7 @@
 defmodule ExAgent.RuntimeTest do
   use ExUnit.Case, async: true
   import ExAgent.TestSupport.Read, only: [read_ok!: 1]
-  alias ExAgent.{AgentSupervisor, Jobs, Runtime, Server, Session}
+  alias ExAgent.{AgentSupervisor, ExecutionScope, Jobs, Runtime, Server, Session}
   alias ExAgent.Models.Test
   @secret "private-runtime-canary"
 
@@ -158,6 +158,50 @@ defmodule ExAgent.RuntimeTest do
     assert log =~ "#ExAgent.Jobs.State<"
     assert length(Regex.scan(~r/terminating/, log)) >= 9
     refute log =~ @secret
+  end
+
+  test "execution scope status hides the active model, the message and the reason" do
+    model = %Test{label: @secret}
+    {:ok, scope} = ExecutionScope.start("status", model, [])
+    on_exit(fn -> ExecutionScope.stop(scope) end)
+    assert :ok = ExecutionScope.admit_request(scope, "active", model)
+    check_status(ExecutionScope, scope.pid)
+    refute inspect(:sys.get_state(scope.pid), limit: :infinity) =~ @secret
+  end
+
+  test "OTP summaries hide application-defined keys as well as payloads" do
+    metadata = %{@secret => "value"}
+    server = start_supervised!({Server, agent: ExAgent.new(model: %Test{}), metadata: metadata})
+    session = start_supervised!({Session, metadata: metadata, shared_state: metadata})
+
+    check_status(Server, server)
+    check_status(Session, session)
+  end
+
+  test "workers handling application data redact the last message and diagnostic log" do
+    for module <- [
+          ExAgent.Continuation.Recovery,
+          ExAgent.Continuation.Writer,
+          ExAgent.Conversations.Activation,
+          ExAgent.Eval.Online,
+          ExAgent.Memory.ETS,
+          ExAgent.RateLimiter,
+          ExAgent.Runtime.Index,
+          ExAgent.Store.ETS,
+          ExAgent.Store.Postgres.Maintenance,
+          ExAgent.Tool.ResultStore.ETS,
+          ExAgent.UsageLimits.Budget.ETS,
+          ExAgent.UsageLimits.Budget.Postgres.Admission
+        ] do
+      status = %{
+        state: %{@secret => @secret},
+        message: {:call, @secret},
+        log: [@secret],
+        reason: {:failed, @secret}
+      }
+
+      private?(module.format_status(status))
+    end
   end
 
   test "invalid options, timeout and unavailable" do

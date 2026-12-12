@@ -6,8 +6,8 @@ defmodule ExAgent.Run.Capabilities do
   # {:capability_failed, module, hook, reason}; the policy outside the chain
   # (identity, schema, authority, limits, retention) stays with the caller.
 
-  alias ExAgent.{ModelRequest, ModelSettings, Options, Tool}
-  alias ExAgent.Message.{Part, Request, Response, Usage}
+  alias ExAgent.{Message, ModelRequest, ModelSettings, Options, Tool}
+  alias ExAgent.Message.{Part, Response, Usage}
   alias ExAgent.Models.ReqLLM.StrictSchema
   alias ExAgent.Run.StrictTools
   require Logger
@@ -133,9 +133,10 @@ defmodule ExAgent.Run.Capabilities do
         []
 
       {:ok, tools} when is_list(tools) ->
-        if Enum.all?(tools, &match?(%Tool{kind: :function}, &1)),
-          do: tools,
-          else: invalid_package!(:tools)
+        if proper_list?(tools) and
+             Enum.all?(tools, &(complete_tool?(&1) and &1.kind == :function)),
+           do: tools,
+           else: invalid_package!(:tools)
 
       _ ->
         invalid_package!(:tools)
@@ -358,7 +359,7 @@ defmodule ExAgent.Run.Capabilities do
   defp system_parts(text) when is_binary(text), do: system_parts([text])
 
   defp system_parts(list) when is_list(list) do
-    if Enum.all?(list, &(is_binary(&1) and String.valid?(&1))),
+    if not List.improper?(list) and Enum.all?(list, &(is_binary(&1) and String.valid?(&1))),
       do: {:ok, for(text <- list, text != "", do: %Part.System{content: text})},
       else: :error
   end
@@ -388,8 +389,11 @@ defmodule ExAgent.Run.Capabilities do
           case check_request(next, current, inventory, strict_tools?) do
             :ok ->
               request = Map.merge(current, Map.take(next, ModelRequest.writable()))
+              # Selection can change names and order, never the derived
+              # validators or managed provenance of the declared tools.
+              selected = Enum.map(next.tools, &Map.fetch!(inventory, &1.name))
               compacted? = compacted_projection?(cap, current.messages, next.messages, compacted?)
-              {:cont, {:ok, request, compacted?}}
+              {:cont, {:ok, %{request | tools: selected}, compacted?}}
 
             {:error, {:unsupported, {:strict_tools, _, _}}} = error ->
               {:halt, error}
@@ -431,22 +435,29 @@ defmodule ExAgent.Run.Capabilities do
   # capability's.
   defp supplied_response(%Response{parts: parts} = response, usage) do
     cond do
-      not (is_list(parts) and Enum.all?(parts, &supplied_part?/1)) ->
+      not same_fields?(response, %Response{parts: []}) ->
+        {:error, :invalid_return}
+
+      not Message.model_parts?(parts, true) ->
         {:error, {:invalid_field, :parts}}
 
       response.finish_reason != :stop ->
         {:error, {:invalid_field, :finish_reason}}
 
-      not (is_nil(response.model_name) or is_binary(response.model_name)) ->
+      not (is_nil(response.model_name) or
+               (is_binary(response.model_name) and String.valid?(response.model_name))) ->
         {:error, {:invalid_field, :model_name}}
 
       not is_nil(response.continuation) ->
         {:error, {:invalid_field, :continuation}}
 
+      not is_nil(response.payload_omitted) ->
+        {:error, {:invalid_field, :payload_omitted}}
+
       not Response.valid_citations?(response) ->
         {:error, {:invalid_field, :citations}}
 
-      not (is_nil(response.timestamp) or is_struct(response.timestamp, DateTime)) ->
+      not (is_nil(response.timestamp) or ExAgent.Timestamp.valid?(response.timestamp)) ->
         {:error, {:invalid_field, :timestamp}}
 
       true ->
@@ -454,7 +465,6 @@ defmodule ExAgent.Run.Capabilities do
          %{
            response
            | usage: usage,
-             payload_omitted: nil,
              timestamp: response.timestamp || DateTime.utc_now()
          }}
     end
@@ -465,15 +475,14 @@ defmodule ExAgent.Run.Capabilities do
   defp check_request(next, current, inventory, strict_tools?) do
     with :ok <- read_only(next, current, ModelRequest.read_only()) do
       cond do
-        next.messages !== current.messages and
-            not (is_list(next.messages) and Enum.all?(next.messages, &message?/1)) ->
+        next.messages !== current.messages and not Message.valid_projection?(next.messages) ->
           {:error, {:invalid_field, :messages}}
 
-        not is_list(next.tools) ->
+        not proper_list?(next.tools) ->
           {:error, {:invalid_field, :tools}}
 
-        tool = Enum.find(next.tools, &(not inventory_tool?(&1, inventory))) ->
-          rejected_tool(tool, strict_tools?)
+        error = invalid_tool(next.tools, inventory, strict_tools?) ->
+          error
 
         not settings?(next.settings) ->
           {:error, {:invalid_field, :settings}}
@@ -495,11 +504,22 @@ defmodule ExAgent.Run.Capabilities do
   end
 
   defp rejected_tool(%Tool{name: name}, _), do: {:error, {:unknown_tool, name}}
-  defp rejected_tool(_, _), do: {:error, {:invalid_field, :tools}}
 
-  defp message?(%Request{parts: parts}), do: is_list(parts)
-  defp message?(%Response{parts: parts}), do: is_list(parts)
-  defp message?(_), do: false
+  defp proper_list?(items), do: is_list(items) and not List.improper?(items)
+
+  defp complete_tool?(%Tool{} = tool), do: same_fields?(tool, %Tool{})
+  defp complete_tool?(_), do: false
+
+  # Return the error itself. An offending entry can be nil or false.
+  defp invalid_tool(tools, inventory, strict_tools?) do
+    Enum.find_value(tools, fn tool ->
+      cond do
+        not complete_tool?(tool) -> {:error, {:invalid_field, :tools}}
+        inventory_tool?(tool, inventory) -> nil
+        true -> rejected_tool(tool, strict_tools?)
+      end
+    end)
+  end
 
   # The equality of the inventory in new/1: the struct a capability returned
   # from tools/1 is the prepared inventory tool.
@@ -527,17 +547,21 @@ defmodule ExAgent.Run.Capabilities do
         :skip ->
           {:cont, {:ok, current}}
 
-        {:ok, {:ok, %Response{} = next}} ->
+        {:ok, {:ok, %Response{parts: parts} = next}} ->
           fields = Map.keys(Map.from_struct(current)) -- [:parts]
 
-          part? = if supplied?, do: &supplied_part?/1, else: &response_part?/1
-
           with :ok <- read_only(next, current, fields),
-               true <- is_list(next.parts) and Enum.all?(next.parts, part?) do
-            {:cont, {:ok, Response.replace_parts(current, next.parts)}}
+               true <- Message.model_parts?(parts, supplied?) do
+            {:cont, {:ok, Response.replace_parts(current, parts)}}
           else
-            false -> {:halt, failed(cap, :after_model_request, {:invalid_field, :parts})}
-            {:error, reason} -> {:halt, failed(cap, :after_model_request, reason)}
+            false when not is_nil(ctx.continuation) and not supplied? ->
+              {:halt, {:error, {:invalid_checkpoint_response, next}}}
+
+            false ->
+              {:halt, failed(cap, :after_model_request, {:invalid_field, :parts})}
+
+            {:error, reason} ->
+              {:halt, failed(cap, :after_model_request, reason)}
           end
 
         other ->
@@ -545,16 +569,6 @@ defmodule ExAgent.Run.Capabilities do
       end
     end)
   end
-
-  defp response_part?(%Part.Text{content: text, phase: phase}),
-    do: is_binary(text) and Part.Text.valid_phase?(phase)
-
-  defp response_part?(%Part.Thinking{content: text}), do: is_binary(text)
-  defp response_part?(%Part.ToolCall{tool_name: name}), do: is_binary(name)
-  defp response_part?(_), do: false
-
-  defp supplied_part?(%Part.Text{} = part), do: response_part?(part)
-  defp supplied_part?(_), do: false
 
   @doc false
   # Observers of an operational model failure; a different reason is a hook
@@ -662,11 +676,25 @@ defmodule ExAgent.Run.Capabilities do
   # -------------------------------------------------------------------------
 
   defp read_only(next, current, fields) do
-    case Enum.find(fields, &(Map.get(next, &1) != Map.get(current, &1))) do
-      nil -> :ok
-      field -> {:error, {:read_only, field}}
+    cond do
+      # Hooks only copy back their writable fields into the original struct.
+      # Extra top-level keys stay local to the hook, as in 3.2.0.
+      not has_fields?(next, current) ->
+        {:error, :invalid_return}
+
+      field = Enum.find(fields, &(Map.get(next, &1) !== Map.get(current, &1))) ->
+        {:error, {:read_only, field}}
+
+      true ->
+        :ok
     end
   end
+
+  defp same_fields?(next, current),
+    do: map_size(next) == map_size(current) and has_fields?(next, current)
+
+  defp has_fields?(next, current),
+    do: Enum.all?(Map.keys(current), &Map.has_key?(next, &1))
 
   defp failure({:ok, {:error, reason}}), do: reason
   defp failure({:ok, _invalid}), do: :invalid_return

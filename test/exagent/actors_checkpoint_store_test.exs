@@ -212,6 +212,41 @@ defmodule ExAgent.ActorsCheckpointStoreTest do
   for backend <- [:ets, :postgres] do
     if backend == :postgres, do: @tag(:postgres)
 
+    test "#{backend} refuses ambiguous JSON before committing or calling the host decoder", %{
+      descriptor: descriptor
+    } do
+      test = self()
+      dump = fn %{data: data} -> {:ok, %{"value" => data}} end
+
+      load = fn %{"value" => value} ->
+        send(test, :decoded)
+        {:ok, checkpoint(value)}
+      end
+
+      store = CheckpointStore.store(descriptor, codec: {:json, dump, load})
+      key = {nil, :ambiguous}
+      assert :ok = store.save.(key, checkpoint(1.0))
+      assert {:ok, %{data: 1.0} = before} = store.load.(key)
+      assert_received :decoded
+
+      for collision <- [
+            %{"count" => 1, count: 2},
+            %Jason.OrderedObject{values: [{"count", 1}, {"count", 2}]}
+          ] do
+        assert {:error, :checkpoint_codec_failed} =
+                 store.save.(key, %{before | data: [collision]})
+
+        assert {:ok, ^before} = store.load.(key)
+        assert_received :decoded
+      end
+
+      replace_bytes!(descriptor, <<1, 1>> <> ~S({"value":{"count":1,"\u0063ount":2}}))
+      assert {:error, :checkpoint_codec_failed} = store.load.(key)
+      refute_received :decoded
+    end
+
+    if backend == :postgres, do: @tag(:postgres)
+
     test "#{backend} refuses unsupported or malformed bytes before registration", %{
       descriptor: descriptor
     } do
@@ -226,6 +261,11 @@ defmodule ExAgent.ActorsCheckpointStoreTest do
             {<<1, 0>> <> :erlang.term_to_binary(%{checkpoint(0) | version: 2}), future},
             {<<1, 99>>, :unsupported_checkpoint_codec},
             {<<1, 0, 0>>, :invalid_checkpoint},
+            {<<1, 0>> <>
+               :erlang.term_to_binary(%{
+                 checkpoint(0)
+                 | calendar: List.duplicate({:cron, :daily, "*", "UTC", {:tick, nil}}, 2)
+               }), :invalid_checkpoint},
             {<<1, 0>> <> :erlang.term_to_binary(checkpoint(self())), :nonportable_checkpoint}
           ] do
         replace_bytes!(descriptor, bytes)

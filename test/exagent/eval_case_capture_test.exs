@@ -216,7 +216,12 @@ defmodule ExAgent.EvalCaseCaptureTest do
     owner = self()
 
     evaluator =
-      Eval.evaluator("capture", fn sample -> send(owner, {:sample, sample}) && true end,
+      Eval.evaluator(
+        "capture",
+        fn sample ->
+          send(owner, {:sample, sample})
+          true
+        end,
         version: "1"
       )
 

@@ -38,8 +38,11 @@ defmodule ExAgent.Dashboard.MixProject do
     [
       exagent(),
       {:phoenix_live_dashboard, "~> 0.8.7 or ~> 0.9"},
-      {:phoenix_live_view, "~> 1.0"},
-      {:lazy_html, "~> 0.1", only: :test},
+      {:phoenix, "~> 1.6.19 or ~> 1.7.26 or ~> 1.8 and >= 1.8.18", optional: true},
+      {:phoenix_live_view, "~> 1.0.21 or ~> 1.1.35 or ~> 1.2 and >= 1.2.16"},
+      # LiveView accepts both major versions. Keep the patched releases of each.
+      {:phoenix_html, "~> 3.3 and >= 3.3.5 or ~> 4.4", optional: true},
+      {:lazy_html, "~> 0.1 and >= 0.1.13", only: :test},
       {:ecto_sql, "~> 3.12", only: :test},
       {:postgrex, "~> 0.23.0", only: :test},
       {:dialyxir, "~> 1.4.8", only: [:dev, :test], runtime: false},

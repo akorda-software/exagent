@@ -277,9 +277,36 @@ defmodule PackageAcceptance.Isolation do
     status
   end
 
+  # A consumer resolves the published requirements independently of mix.lock.
+  # Inspect Hex's actual metadata, including optional edges absent in this host.
+  defp check_requirements!(outer, base) do
+    metadata = Path.join(base, "metadata.config")
+    File.write!(metadata, Map.fetch!(outer, ~c"metadata.config"))
+    {:ok, terms} = :file.consult(metadata)
+
+    requirements =
+      Map.new(Map.fetch!(Map.new(terms), "requirements"), fn entry ->
+        dep = Map.new(entry)
+        {dep["name"], dep}
+      end)
+
+    for {app, optional, supported, rejected} <- [
+          {"decimal", false, ~w(3.1.2 3.2.1), ~w(2.4.1 3.1.1 3.2.0)},
+          {"hpax", false, ~w(1.1.1), ~w(1.1.0)},
+          {"plug", true, ~w(1.20.6), ~w(1.20.4 1.20.5)},
+          {"igniter", true, ~w(0.8.0 0.8.4 0.9.0), ~w(0.8.1 0.8.2 0.8.3)}
+        ] do
+      assert %{"optional" => ^optional, "requirement" => range} = requirements[app]
+      for version <- supported, do: assert(Version.match?(version, range))
+      for version <- rejected, do: refute(Version.match?(version, range))
+    end
+  end
+
   defp check_optional_tasks!(tar, base) do
     {:ok, outer} = :erl_tar.extract(String.to_charlist(tar), [:memory])
-    packed = Map.fetch!(Map.new(outer), ~c"contents.tar.gz")
+    outer = Map.new(outer)
+    check_requirements!(outer, base)
+    packed = Map.fetch!(outer, ~c"contents.tar.gz")
     {:ok, contents} = :erl_tar.extract({:binary, packed}, [:compressed, :memory])
     files = Map.new(contents, fn {path, bytes} -> {to_string(path), bytes} end)
 

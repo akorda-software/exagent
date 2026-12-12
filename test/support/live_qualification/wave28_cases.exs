@@ -225,7 +225,10 @@ defmodule G3.Wave28.Cases do
         description: "Record this synthetic write request.",
         requires_approval: true,
         takes_ctx: false,
-        call: fn _ -> send(owner, :forbidden_effect) && "wrote" end
+        call: fn _ ->
+          send(owner, :forbidden_effect)
+          "wrote"
+        end
       )
 
     agent = Wave28.agent(config, 2, model: model, tools: [tool])

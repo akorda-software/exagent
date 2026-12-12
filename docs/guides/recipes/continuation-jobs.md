@@ -380,10 +380,15 @@ Use this procedure for work left in the inbox, a deployment without
    or input, wait for the authorized decision and use the usual wake path.
    Terminal jobs can be woken for any remaining notice.
 
-If the job has a first-start reservation but C7 returns `:not_found`, stop
-the original worker and verify its external effects. Once the reservation
-expires, use `Durable.retire_start/2` to close the admission. Investigate the
-outcome before creating fresh work. [C7 recovery](../durability-and-approvals.md#recover-uncertainty-explicitly)
+If the worker dies after reserving the first delivery but before writing the
+first checkpoint, `Continuation.get/2` returns `:not_found`. Inspect
+`Durable.status(jobs, id)`: the job stays `:starting` until its reservation
+expires and then transitions to `:recovery_required`, preventing a redelivery
+of the same ID from starting a duplicate run. Stop the original worker, verify
+any external side effects, and once the reservation has expired have an
+authorized operator call `Durable.retire_start(jobs, id)` to close the
+admission as `:cancelled` before creating fresh work.
+[C7 recovery](../durability-and-approvals.md#recover-uncertainty-explicitly)
 
 ### Handle provider quota refusals
 

@@ -44,6 +44,102 @@ defmodule ExAgent.ModelTerminalContractTest do
       do: [{:usage, model.usage}, {:response, model.response, model}]
   end
 
+  defmodule RawTerminal do
+    @behaviour ExAgent.Model
+    defstruct [:response]
+    def model_name(_), do: "raw-terminal"
+    def system(_), do: "synthetic"
+    def profile(_), do: %ExAgent.ModelProfile{supports_tools: true}
+
+    def request(%{response: nil} = model, _, _, _),
+      do: {:ok, Message.new_response([%Part.Text{content: "done"}], finish_reason: :stop), model}
+
+    def request(model, _, _, _), do: {:ok, model.response, %{model | response: nil}}
+
+    def request_stream(model, messages, settings, params) do
+      {:ok, response, next} = request(model, messages, settings, params)
+      [{:response, response, next}]
+    end
+  end
+
+  test "a malformed terminal cannot authorize its other parts or enter history" do
+    original = response(:tool_calls)
+    [text, effect] = original.parts
+
+    for terminal <- [
+          %{original | parts: [:foreign, effect]},
+          %{original | parts: [%{text | content: <<255>>}, effect]},
+          %{original | parts: [%{text | phase: :unknown}, effect]},
+          %{original | parts: [%Part.Thinking{content: 1}, effect]},
+          %{original | parts: [%{effect | kind: :unknown}]},
+          %{original | parts: [%{effect | metadata: nil}]},
+          %{original | parts: [Map.delete(effect, :args)]},
+          %{original | parts: [Map.put(effect, :undocumented, "private")]},
+          %{original | parts: [effect | :improper]},
+          %{original | parts: :invalid},
+          %{original | payload_omitted: ExAgent.Retention.marker(:response, 5000, 1000)},
+          %{original | payload_omitted: false},
+          %{original | payload_omitted: %{"unknown" => true}},
+          %{original | model_name: 100},
+          %{original | timestamp: :yesterday},
+          %{original | timestamp: Map.delete(DateTime.utc_now(), :hour)},
+          %{original | timestamp: %{DateTime.utc_now() | day: 32}},
+          %{original | timestamp: %{DateTime.utc_now() | microsecond: {1, 7}}},
+          %{original | timestamp: %{DateTime.utc_now() | time_zone: "Local", utc_offset: 86_400}},
+          Map.delete(original, :citations),
+          Map.put(original, :undocumented, "private")
+        ],
+        mode <- [:run, :stream] do
+      agent =
+        ExAgent.new(model: %RawTerminal{response: terminal}, tools: [tool("effect", self())])
+
+      assert {:error,
+              %RunError{
+                reason:
+                  {:model_request_failed,
+                   %RequestError{provider: nil, reason: :invalid_model_result}},
+                partial: partial
+              }} = run(mode, agent)
+
+      assert partial.request_count == 1
+      assert partial.tool_calls == 0
+      assert partial.usage.input_tokens == 7
+      assert partial.model.response == nil
+      assert is_nil(partial.output)
+      assert Enum.all?(partial.messages, &is_struct(&1, Request))
+      assert partial.pending_response.parts == []
+      refute_received {:effect, _}
+    end
+  end
+
+  test "malformed answer text is not coerced or handed to Server and Session" do
+    for content <- [42, <<255>>], mode <- [:run, :stream, :server, :session] do
+      terminal = %Response{parts: [%Part.Text{content: content}], finish_reason: :stop}
+      agent = ExAgent.new(model: %RawTerminal{response: terminal})
+
+      assert {:error,
+              %RunError{
+                reason: {:model_request_failed, %RequestError{reason: :invalid_model_result}}
+              }} = run(mode, agent)
+    end
+  end
+
+  test "an incomplete finish survives even when the remaining parts cannot be retained" do
+    for mode <- [:run, :stream] do
+      terminal = %{response(:length) | parts: [:unknown, call("effect")]}
+
+      agent =
+        ExAgent.new(model: %RawTerminal{response: terminal}, tools: [tool("effect", self())])
+
+      assert {:error, %RunError{reason: {:incomplete_response, :length}, partial: partial}} =
+               run(mode, agent)
+
+      assert partial.usage.input_tokens == 7
+      assert partial.pending_response.parts == []
+      refute_received {:effect, _}
+    end
+  end
+
   for surface <- [:run, :stream, :server, :session, :delegation] do
     test "#{surface} rejects every incomplete terminal before hooks and effects" do
       for finish <- @incomplete do
@@ -161,6 +257,35 @@ defmodule ExAgent.ModelTerminalContractTest do
       assert %Usage{input_tokens: nil, output_tokens: nil} = partial.usage
       assert partial.usage_status == :unknown
       refute_received {:hook, _}
+      refute_received {:effect, _}
+    end
+  end
+
+  test "Frame 3 cannot record or dispatch a malformed tool batch as a successful response" do
+    store = open_store()
+    terminal = %{response(:tool_calls) | parts: [%Part.Text{content: <<255>>}, call("effect")]}
+    events = [{:usage, %Usage{input_tokens: 3, output_tokens: nil}}]
+    model = %Test{script: [Test.stream(events, {:finish, terminal}), "done"]}
+    agent = ExAgent.new(model: model, tools: [tool("effect", self())])
+
+    for mode <- [:run, :stream] do
+      config = config(store, "malformed-#{mode}")
+
+      assert {:error, %RunError{reason: :invalid_checkpoint_response, partial: partial}} =
+               run(mode, agent, continuation: config)
+
+      assert partial.usage.input_tokens == 7
+
+      assert %Response{parts: [], payload_omitted: %{"boundary" => "checkpoint"}} =
+               partial.pending_response
+
+      assert {:ok, record} = Store.load_record(store, :agent, config.id)
+
+      assert [%{"state" => "running", "intent" => %{"kind" => "model"}}] =
+               Map.values(record["execution"]["effects"])
+
+      assert {:ok, [%Request{}]} = Message.from_json(record["snapshot"]["message_history"])
+      assert {:ok, []} = Continuation.pending(store, config.id)
       refute_received {:effect, _}
     end
   end

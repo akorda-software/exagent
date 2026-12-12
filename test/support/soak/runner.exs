@@ -70,6 +70,11 @@ defmodule Soak.Cluster do
       {:error, reason}
   end
 
+  # A chat receipt or reserved job delivery can outlive an owner that
+  # never created a run. Their admission tests interrupt that window.
+  # Here each admitted turn needs a C7 record before the next crash.
+  def admission_window(fun), do: :global.trans({__MODULE__, self()}, fun, [node()])
+
   def interrupt!(cluster, %{fault: :owner} = plan, id, caller) do
     owner = on(cluster, plan.slot, :owner, [id])
     true = is_pid(owner) and node(owner) == node(caller)
@@ -86,6 +91,23 @@ defmodule Soak.Cluster do
   end
 
   def interrupt!(cluster, %{fault: :node} = plan, _id, caller) do
+    slot = admission_window(fn -> halt!(cluster, plan, caller) end)
+    boot!(cluster, slot)
+  end
+
+  def interrupt!(cluster, %{fault: :postgres} = plan, _id, caller) do
+    admission_window(fn -> pg!(cluster, ["-m", "immediate", "stop"]) end)
+
+    try do
+      fault(plan, %{outage_ms: 5_000})
+      send(caller, {:release_after_write, plan.reference})
+      Process.sleep(5_000)
+    after
+      pg!(cluster, ["-l", Path.join(cluster.evidence, "postgres.log"), "start"])
+    end
+  end
+
+  defp halt!(cluster, plan, caller) do
     {slot, peer, control} = Enum.find(peers(cluster), &(elem(&1, 1) == node(caller)))
     true = :ets.delete(cluster.peers, slot)
     monitor = Process.monitor(control)
@@ -98,19 +120,7 @@ defmodule Soak.Cluster do
     end
 
     fault(plan, %{node: peer, slot: slot})
-    boot!(cluster, slot)
-  end
-
-  def interrupt!(cluster, %{fault: :postgres} = plan, _id, caller) do
-    pg!(cluster, ["-m", "immediate", "stop"])
-
-    try do
-      fault(plan, %{outage_ms: 5_000})
-      send(caller, {:release_after_write, plan.reference})
-      Process.sleep(5_000)
-    after
-      pg!(cluster, ["-l", Path.join(cluster.evidence, "postgres.log"), "start"])
-    end
+    slot
   end
 
   defp fault(plan, fields) do
@@ -139,17 +149,12 @@ defmodule Soak.Workload do
     %{reference: reference, kind: kind, slot: slot, decision: decision} = plan
     id = await("open", fn -> accept(Cluster.on(cluster, slot, :open, [kind]), &is_binary/1) end)
     Ledger.event(:bound, %{reference: reference, id: id})
-    key = Server.new_admission_key(180_000)
+    admit(cluster, plan, id)
 
-    await("admission", fn ->
-      accept(
-        Cluster.on(cluster, slot, :submit, [kind, id, reference, key]),
-        &match?({:ok, _}, &1)
-      )
-    end)
+    if plan.gate == :model, do: interrupt(cluster, plan, id)
 
     if decision do
-      await_state(cluster, plan, id, :pending)
+      pending = await_state(cluster, plan, id, :pending)
       Process.sleep(plan.delay_ms)
 
       await("review", fn ->
@@ -168,25 +173,65 @@ defmodule Soak.Workload do
         end
       end)
 
-      Ledger.event(:reviewed, %{reference: reference, decision: decision})
+      Ledger.event(:reviewed, Map.merge(pending, %{reference: reference, decision: decision}))
     end
 
-    if plan.fault do
-      {_key, caller} =
-        await("parked tool", fn -> accept(Ledger.parked(reference), &is_tuple/1) end)
-
-      Cluster.interrupt!(cluster, plan, id, caller)
-    end
+    if plan.fault && plan.gate != :model, do: interrupt(cluster, plan, id)
 
     terminal(cluster, plan, id)
   rescue
     error -> Ledger.event(:issue, %{reference: plan.reference, error: Exception.message(error)})
   end
 
+  defp admit(cluster, plan, id) do
+    Cluster.admission_window(fn ->
+      matches =
+        case {plan.kind, submit(cluster, plan, id)} do
+          {:job, {:ok, ^id}} ->
+            &match?({:ok, %{job_status: {:ok, %{id: ^id}}}}, &1)
+
+          {kind, {:ok, %{status: :admitted, run_id: run_id}}} when kind != :job ->
+            &match?({:ok, %{run_id: ^run_id}}, &1)
+        end
+
+      {:ok, run} =
+        await("initial record", fn ->
+          result = Cluster.on(cluster, plan.slot, :observe, [plan.kind, id])
+          accept(result, matches)
+        end)
+
+      Ledger.event(:started, %{
+        reference: plan.reference,
+        id: id,
+        run_id: run.run_id,
+        record_id: run.record_id
+      })
+    end)
+  end
+
+  defp submit(cluster, plan, id) do
+    key = Server.new_admission_key(180_000)
+
+    await("admission", fn ->
+      args = [plan.kind, id, plan.reference, key]
+      accept(Cluster.on(cluster, plan.slot, :submit, args), &match?({:ok, _}, &1))
+    end)
+  end
+
+  defp interrupt(cluster, plan, id) do
+    {_key, caller} =
+      await("parked effect", fn -> accept(Ledger.parked(plan.reference), &is_tuple/1) end)
+
+    Cluster.interrupt!(cluster, plan, id, caller)
+  end
+
   defp terminal(cluster, plan, id) do
-    {run, uncertain} =
+    observation =
       await("terminal or uncertain C7 state", fn ->
         case observe(cluster, plan, id) do
+          {:open_job_model, receipt} ->
+            {:done, {:open_job_model, receipt}}
+
           {:ok, %{status: :uncertain} = run} ->
             effect = Enum.find(run.effects, &(&1.state == :uncertain and &1.effect == :write))
             if effect, do: {:done, {run, effect}}, else: {:retry, run.status}
@@ -200,6 +245,14 @@ defmodule Soak.Workload do
         end
       end)
 
+    record_terminal(cluster, plan, id, observation)
+  end
+
+  defp record_terminal(_cluster, plan, _id, {:open_job_model, receipt}) do
+    Ledger.event(:terminal, %{reference: plan.reference, status: :uncertain, open_model: receipt})
+  end
+
+  defp record_terminal(cluster, plan, id, {run, uncertain}) do
     if uncertain do
       Ledger.event(:uncertain, %{
         reference: plan.reference,
@@ -249,13 +302,82 @@ defmodule Soak.Workload do
   defp await_state(cluster, plan, id, expected) do
     await("C7 #{expected}", fn ->
       case observe(cluster, plan, id) do
-        {:ok, %{status: ^expected}} -> {:done, :ok}
-        result -> {:retry, status(result)}
+        {:ok, %{status: ^expected} = run} ->
+          {:done, Map.take(run, [:record_id, :run_id, :revision])}
+
+        result ->
+          {:retry, status(result)}
       end
     end)
   end
 
-  defp observe(cluster, plan, id), do: Cluster.on(cluster, plan.slot, :observe, [plan.kind, id])
+  defp observe(cluster, plan, id) do
+    result = Cluster.on(cluster, plan.slot, :observe, [plan.kind, id])
+
+    with {:ok, %{status: :uncertain} = run} <- result,
+         %{kind: :model} = effect <-
+           Enum.find(run.effects, &(&1.state == :uncertain and &1.kind == :model)) do
+      # An unrelated VM or SQL fault can interrupt a model either side of
+      # the approval. Only a response actually seen by the controller counts.
+      case Ledger.evidence({effect.run_id, effect.call_id}) do
+        {:ok, evidence, digest} ->
+          await("model reconciliation", fn ->
+            args = [plan.kind, id, run, effect, evidence]
+            accept(Cluster.on(cluster, plan.slot, :reconcile_model, args), &(&1 == :ok))
+          end)
+
+          Ledger.event(:model_reconciled, %{
+            reference: plan.reference,
+            record_id: run.record_id,
+            revision: run.revision,
+            effect_id: effect.effect_id,
+            run_id: effect.run_id,
+            call_id: effect.call_id,
+            digest: digest
+          })
+
+          {:retry, :model_reconciled}
+
+        :unknown when plan.kind == :job and plan.decision == :approve and is_nil(plan.fault) ->
+          open_job_model(id, run, effect)
+
+        missing ->
+          {:error, {:unconfirmed_model_response, effect.call_id, missing}}
+      end
+    else
+      _ -> result
+    end
+  end
+
+  # Another turn can halt the peer between a confirmed write and the
+  # final model answer. Keep the job open. The journal must also prove
+  # the same peer died after the write and that no answer ever arrived.
+  defp open_job_model(id, run, effect) do
+    run_id = run.run_id
+
+    with {:ok, %{id: ^id, status: :recovery_required}} <- run.job_status,
+         true <- length(run.effects) == 3 and effect.run_id == run_id,
+         [%{run_id: ^run_id, call_id: first, status: :succeeded}] <-
+           Enum.filter(run.effects, &(&1.kind == :model and &1.state == :confirmed)),
+         [%{run_id: ^run_id, idempotency_key: key, state: :confirmed, status: :succeeded}] <-
+           Enum.filter(run.effects, &(&1.effect == :write)) do
+      {:open_job_model,
+       %{
+         id: id,
+         record_id: run.record_id,
+         revision: run.revision,
+         job_status: :recovery_required,
+         run_id: run_id,
+         first_call_id: first,
+         call_id: effect.call_id,
+         effect_id: effect.effect_id,
+         key: key
+       }}
+    else
+      _ -> {:error, {:unconfirmed_model_response, effect.call_id, :unknown}}
+    end
+  end
+
   defp status({:ok, %{status: status}}), do: status
   defp status(other), do: other
 
@@ -308,6 +430,19 @@ defmodule Soak.Runner do
       for slot <- 0..2, do: Cluster.boot!(cluster, slot)
       start = now()
       last_minute = div(seconds, 60)
+      # Exercise loss of the first background model ACK on every run. Do
+      # not consume any random draws or delay the regular traffic schedule.
+      model = %{
+        reference: "#{seed}/model",
+        slot: 0,
+        kind: :job,
+        delay_ms: 2_000,
+        fault: if(rem(seed, 2) == 0, do: :postgres, else: :node),
+        gate: :model,
+        decision: :approve
+      }
+
+      dispatch(tasks, cluster, model)
       tick(cluster, tasks, seed, start, seconds * 1_000, traffic, faults, {0, 0, 0})
       drain(tasks, now() + 180_000)
       Ledger.event(:drained, %{last_minute: last_minute})
@@ -358,6 +493,20 @@ defmodule Soak.Runner do
         )
 
       elapsed >= next_traffic ->
+        if index == 10 do
+          # Interrupt the generated chat too, away from the periodic
+          # faults and without changing the seeded traffic sequence.
+          dispatch(tasks, cluster, %{
+            reference: "#{seed}/review-model",
+            slot: 1,
+            kind: :review,
+            delay_ms: 2_000,
+            fault: if(rem(seed, 2) == 0, do: :node, else: :postgres),
+            gate: :model,
+            decision: :approve
+          })
+        end
+
         kind = Enum.at(traffic, rem(index, length(traffic)))
         decision = if kind != :chat, do: if(:rand.uniform(5) == 1, do: :deny, else: :approve)
         plan = plan(seed, "turn-#{index}", kind, rem(index, 3), decision, nil, nil)

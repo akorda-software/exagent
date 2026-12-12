@@ -17,6 +17,10 @@ defmodule ExAgent.Coordination.Composition do
   Hosts must version agent definitions (including instructions/tools/settings),
   policy, model/codec, output contracts and input mappings when their meaning changes.
   Runtime Model bindings and tool inventories remain separate admission checks.
+
+  Input mappers run in separate tasks under the step, root and attempt deadlines.
+  Keep them pure and pass data explicitly. Recovery can run a mapper again if the
+  mapped input was never confirmed. Put external effects in tools.
   """
 
   alias ExAgent.Continuation.Record

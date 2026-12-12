@@ -117,8 +117,10 @@ defmodule ExAgent.Eval.Report do
   `{:error, {:unsupported_report_version, v}}`. A repeated attempt returns
   `{:error, {:duplicate_attempt, {case_name, attempt}}}`. The reader
   derives passes, reliability and grading coverage from the scores and checks
-  the supplied reliability against that calculation. The reader works in a
-  fresh VM, before the application starts.
+  the supplied reliability against that calculation. Each evaluator can grade
+  an attempt once. Grades must match a declared threshold when evaluator
+  definitions are present. A token count marked complete or partial must
+  include a value. The reader works in a fresh VM, before the application starts.
   """
   @spec from_map(term()) ::
           {:ok, %__MODULE__{}}
@@ -181,12 +183,8 @@ defmodule ExAgent.Eval.Report do
       request_coverage: request_coverage,
       tool_calls: tool_calls,
       tool_call_coverage: tool_call_coverage,
-      known_cost_cents: known_cost(results),
-      cost_cents:
-        if(results != [] and Enum.all?(results, &is_number(&1.cost_cents)),
-          do: sum(results, :cost_cents),
-          else: nil
-        ),
+      known_cost_cents: Accounting.known_cost(results),
+      cost_cents: Accounting.total_cost(results),
       grading: Accounting.combine(for %{grading: %{} = grading} <- results, do: grading),
       simulation:
         Accounting.combine(for %{simulation: %{usage: %{} = usage}} <- results, do: usage),
@@ -259,8 +257,6 @@ defmodule ExAgent.Eval.Report do
     end)
   end
 
-  defp sum(results, key), do: results |> Enum.map(&(Map.get(&1, key) || 0)) |> Enum.sum()
-
   defp counter_summary(results, key, runs) do
     counts = for %{^key => n} <- results, is_integer(n) and n >= 0, do: n
 
@@ -272,13 +268,6 @@ defmodule ExAgent.Eval.Report do
       end
 
     {Enum.sum(counts), coverage}
-  end
-
-  defp known_cost(results) do
-    Enum.reduce(results, nil, fn result, sum ->
-      cost = result.known_cost_cents
-      if is_number(cost) and cost >= 0, do: (sum || 0) + cost, else: sum
-    end)
   end
 
   defp percentiles([]), do: %{p50: nil, p95: nil, max: nil}

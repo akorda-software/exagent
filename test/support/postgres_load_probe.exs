@@ -1,4 +1,4 @@
-# Finite load probe for a private, disposable PostgreSQL on loopback. See the
+# Finite load probe for a private, disposable local PostgreSQL. See the
 # observability guide for setup and commands. The model and payloads are synthetic.
 defmodule ExAgent.PostgresLoadProbe do
   alias ExAgent.{Conversations, Event, Jobs.Durable, Memory, Permissions, PubSub, Server, Store}
@@ -57,6 +57,11 @@ defmodule ExAgent.PostgresLoadProbe do
     def server(namespace, id), do: ExAgent.PostgresLoadProbe.notice_server(namespace, id)
   end
 
+  defmodule ProbeMigration do
+    use Ecto.Migration
+    def up, do: ExAgent.Migration.up(version: 2, table: "pg_load_headers")
+  end
+
   defmodule ObanMigration do
     use Ecto.Migration
     def up, do: Oban.Migration.up(prefix: prefix(), create_schema: false)
@@ -99,9 +104,7 @@ defmodule ExAgent.PostgresLoadProbe do
   end
 
   def run(args) do
-    "1" = System.fetch_env!("EXAGENT_OFFLINE")
-    port = String.to_integer(System.fetch_env!("EXAGENT_PG_PORT"))
-    true = port in 1024..65_535 and port not in [5432, 55433]
+    endpoint = TestRepo.load_probe_endpoint!()
 
     {opts, names} =
       OptionParser.parse!(args,
@@ -127,12 +130,7 @@ defmodule ExAgent.PostgresLoadProbe do
     }
 
     {:ok, observer} =
-      Postgrex.start_link(
-        hostname: "127.0.0.1",
-        port: port,
-        username: "postgres",
-        database: "exagent_test"
-      )
+      Postgrex.start_link(endpoint ++ [username: "postgres", database: "exagent_test"])
 
     schema = RuntimeIdentity.generate_id("exagent_pg_load_")
     Postgrex.query!(observer, "CREATE SCHEMA #{schema}", [])
@@ -140,13 +138,14 @@ defmodule ExAgent.PostgresLoadProbe do
     try do
       {:ok, repo} =
         TestRepo.start_link(
-          hostname: "127.0.0.1",
-          port: port,
-          pool_size: cfg.pool,
-          log: false,
-          queue_target: 100,
-          queue_interval: 1_000,
-          parameters: [search_path: schema, application_name: schema]
+          endpoint ++
+            [
+              pool_size: cfg.pool,
+              log: false,
+              queue_target: 100,
+              queue_interval: 1_000,
+              parameters: [search_path: schema, application_name: schema]
+            ]
         )
 
       try do
@@ -167,11 +166,8 @@ defmodule ExAgent.PostgresLoadProbe do
           })
         )
 
-        :ok = Store.Postgres.migrate(TestRepo)
-
-        if cfg.segments do
-          for sql <- Store.Postgres.migration_sql(:up, version: 3), do: TestRepo.query!(sql)
-        end
+        :ok = Ecto.Migrator.up(TestRepo, 1, ProbeMigration, prefix: schema, log: false)
+        2 = ExAgent.Migration.migrated_version(repo: TestRepo)
 
         for {name, scenario} <- [
               {"conversations", &conversations/1},
@@ -288,7 +284,10 @@ defmodule ExAgent.PostgresLoadProbe do
           row("#{kind}_#{wave}", timings(times))
         end
 
-        row("conversation_rows_#{wave}", snapshot_sizes(cfg.segments))
+        sizes = snapshot_sizes(cfg.segments)
+        expected = cfg.size * wave
+        ^expected = sizes.admission_entries
+        row("conversation_rows_#{wave}", sizes)
       end
 
       owners = Enum.map(names, &Conversations.whereis(@conversations, {namespace, &1}))
@@ -351,17 +350,13 @@ defmodule ExAgent.PostgresLoadProbe do
       FROM exagent_snapshots AS root GROUP BY 1 ORDER BY 1
       """)
 
-    [[entries]] =
-      query!("""
-      SELECT coalesce(sum((SELECT count(*) FROM jsonb_object_keys(data::jsonb->'entries'))), 0)::bigint
-      FROM exagent_snapshots WHERE key LIKE 'admission:%'
-      """)
-
     groups =
       for [kind, n, bytes, max, stored] <- rows, into: %{} do
         {kind, %{rows: n, json_bytes: bytes, max_json_bytes: max, stored_data_bytes: stored}}
       end
 
+    # Each admission row stores the watermark. Receipts have their own rows.
+    entries = Map.fetch!(groups, "admission_receipt").rows
     Map.merge(relation_size("exagent_snapshots"), %{groups: groups, admission_entries: entries})
   end
 
@@ -393,8 +388,7 @@ defmodule ExAgent.PostgresLoadProbe do
   end
 
   defp jobs(cfg) do
-    TestRepo.query!(Durable.migration_sql())
-    :ok = Ecto.Migrator.up(TestRepo, 1, ObanMigration, prefix: cfg.schema, log: false)
+    :ok = Ecto.Migrator.up(TestRepo, 2, ObanMigration, prefix: cfg.schema, log: false)
     buckets = min(cfg.size, 32)
 
     options =
@@ -525,7 +519,6 @@ defmodule ExAgent.PostgresLoadProbe do
   end
 
   defp results(cfg) do
-    for sql <- Results.migration_sql(:up, version: 1), do: TestRepo.query!(sql)
     body = payload(3_072)
     refs = Enum.map(1..cfg.size, &Integer.to_string/1)
 
@@ -573,7 +566,6 @@ defmodule ExAgent.PostgresLoadProbe do
   end
 
   defp memory(cfg) do
-    :ok = Memory.Postgres.migrate(TestRepo)
     store = {Memory.Postgres, TestRepo}
     short = payload(96)
     seed = %{"/memories/note" => short, "/memories/archive" => payload(73_728)}
@@ -622,7 +614,6 @@ defmodule ExAgent.PostgresLoadProbe do
 
   defp headers(cfg) do
     table = "pg_load_headers"
-    :ok = Store.Postgres.migrate(TestRepo, table)
     store = {Store.Postgres, {ExplainRepo, table: table}}
     scoped = Store.scoped(store, "browse")
     body = payload(768)

@@ -1,6 +1,6 @@
 defmodule ExAgent.Tool.Composition do
   @moduledoc false
-  alias ExAgent.{Options, Tool}
+  alias ExAgent.{CallTimeout, Options, RuntimeTask, Tool}
   alias ExAgent.Tool.{Execution, Receipt}
 
   def many(entries, opts) do
@@ -112,20 +112,34 @@ defmodule ExAgent.Tool.Composition do
     do: raise(ArgumentError, "expected a list of at most #{limit} tool entries")
 
   defp mapped_run(agent, mapper, params, opts) do
-    case map_args(mapper, params) do
-      {:ok, args} ->
-        {:ok, receipt} = Execution.run(agent, args, opts)
-        receipt
+    deadline = opts[:deadline] || :infinity
 
-      :error ->
-        %Receipt{status: :not_executed, reason: :argument_mapping_failed}
+    with :ok <- time_left(deadline),
+         {:ok, args} <- mapped_args(mapper, params, deadline),
+         :ok <- time_left(deadline) do
+      {:ok, receipt} = Execution.run(agent, args, opts)
+      receipt
+    else
+      {:error, reason} -> %Receipt{status: :not_executed, reason: reason}
     end
   end
 
-  defp map_args(mapper, params) do
-    {:ok, apply(mapper, params)}
+  defp time_left(deadline) do
+    if CallTimeout.remaining(deadline) == 0, do: {:error, :deadline_exceeded}, else: :ok
+  end
+
+  defp mapped_args(mapper, params, deadline) do
+    case RuntimeTask.run_until(deadline, fn -> map_args(mapper, params, deadline) end) do
+      {:ok, result} -> result
+      {:exit, _} -> {:error, :argument_mapping_failed}
+      :timeout -> {:error, :deadline_exceeded}
+    end
+  end
+
+  defp map_args(mapper, params, deadline) do
+    with :ok <- time_left(deadline), do: {:ok, apply(mapper, params)}
   catch
-    _, _ -> :error
+    _, _ -> {:error, :argument_mapping_failed}
   end
 
   defp finish(entries, results, opts) do

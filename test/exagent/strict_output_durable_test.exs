@@ -174,7 +174,14 @@ defmodule ExAgent.StrictOutputDurableTest do
   end
 
   defp agent(owner, mode) do
-    review = Tool.new(name: "review", call: fn _, _ -> send(owner, :effect) && "approved" end)
+    review =
+      Tool.new(
+        name: "review",
+        call: fn _, _ ->
+          send(owner, :effect)
+          "approved"
+        end
+      )
 
     output =
       if mode == :native,

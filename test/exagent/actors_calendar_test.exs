@@ -132,6 +132,18 @@ defmodule ExAgent.Coordination.Actors.CalendarTest do
   end
 
   describe "configuration" do
+    test "a failing clock returns a typed error" do
+      for clock <- [
+            fn -> raise "unavailable" end,
+            fn -> exit(:closed) end,
+            fn -> throw(:lost) end
+          ] do
+        cal = Calendar.new(fold: :first, time_zone_database: @database, clock: clock)
+        assert Calendar.next_fire(cal, "@daily", "Etc/UTC") == {:error, :invalid_clock}
+        assert Calendar.delay(cal, "@daily", "Etc/UTC") == {:error, :invalid_clock}
+      end
+    end
+
     test "invalid options raise before any call" do
       for {opts, message} <- [
             {[], "missing required Actors.Calendar options: [:fold]"},

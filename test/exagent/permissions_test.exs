@@ -57,7 +57,7 @@ defmodule ExAgent.PermissionsTest do
       assert :deny == Permissions.decide(policy, "http", %{"url" => "https://example.test/items"})
       """
 
-      beam = Permissions |> :code.which() |> List.to_string() |> Path.dirname()
+      beam = Application.app_dir(:exagent, "ebin")
 
       {output, status} =
         System.cmd(System.find_executable("elixir"), ["-pa", beam, "-e", script],
@@ -107,6 +107,33 @@ defmodule ExAgent.PermissionsTest do
   end
 
   describe "decide/2 (glob rules, last match wins)" do
+    test "name globs cover every byte and cannot ignore a final newline after a literal" do
+      policy = Permissions.new!(rules: [{"*", :deny}, {"read", :allow}, {"ask?", :ask}])
+      persisted = Permissions.dump(policy)
+
+      for p <- [policy, Permissions.load!(persisted)] do
+        assert Permissions.decide(p, "read") == :allow
+        assert Permissions.decide(p, "read\n") == :deny
+        assert Permissions.decide(p, "re\nad") == :deny
+        assert {:ask, "rule-3-" <> _} = Permissions.match_rule(p, "ask\n", %{})
+        assert Permissions.dump(p) == persisted
+      end
+
+      guarded = Permissions.new!(rules: [{"*", :deny, args: %{"kind" => "write"}}])
+      assert Permissions.decide(guarded, "a\nb", %{kind: "write"}) == :deny
+      assert Permissions.decide(guarded, "a\nb", %{kind: "read"}) == :allow
+    end
+
+    test "an exhausted name match cannot fall through to a permissive rule" do
+      pattern = Regex.compile!("(*LIMIT_MATCH=1)^a.*a.*x$")
+      policy = %Permissions{rules: [{pattern, :deny}, {~r/.*/, :allow}]}
+      assert Permissions.match_rule(policy, "aaax", %{}) == {:deny, nil}
+      assert Permissions.decide(policy, "aaax") == :deny
+
+      guarded = %Permissions{rules: [{pattern, :allow, "guard", []}], default: :deny}
+      refute Permissions.possible?(guarded, "aaax", :allow)
+    end
+
     test "matches exact names" do
       perms = Permissions.new!(rules: [{"read", :allow}, {"write", :deny}])
       assert Permissions.decide(perms, "read") == :allow

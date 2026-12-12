@@ -82,6 +82,10 @@ defmodule ExAgent.Jobs.Durable.ToolModel do
 
   defp result(%{mode: :step} = model, "succeeded", value), do: finish(model, Jason.encode!(value))
   defp result(%{mode: :step}, status, _), do: {:error, {:tool_step_status, status}}
+
+  defp result(%{mode: :standalone} = model, "invalid_arguments", _),
+    do: finish(model, "invalid_arguments")
+
   defp result(%{mode: :standalone} = model, _, _), do: finish(model, "done")
 
   defp result(model, status, value) do

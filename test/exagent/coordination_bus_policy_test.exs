@@ -90,6 +90,9 @@ defmodule ExAgent.Coordination.BusPolicyTest do
         "invalid" ->
           %{s | id: nil}
 
+        "invalid.trace" ->
+          %{s | metadata: %{traceparent: ""}}
+
         "hold" ->
           send(owner, {:waiting, self()})
           Process.sleep(:infinity)
@@ -110,7 +113,8 @@ defmodule ExAgent.Coordination.BusPolicyTest do
           {"exit", :hook_failed},
           {"raise", :hook_failed},
           {"die", :hook_failed},
-          {"invalid", :invalid_hook_result}
+          {"invalid", :invalid_hook_result},
+          {"invalid.trace", :invalid_hook_result}
         ] do
       assert {:error, {:rejected, ^reason}} = Bus.publish(bus, Signal.new!(type, "sensitive"))
     end
@@ -178,5 +182,60 @@ defmodule ExAgent.Coordination.BusPolicyTest do
     assert {:error, :timeout} = Bus.await(bus, "**", check: block, timeout: 50)
     assert_received {:check, waiter2}
     refute Process.alive?(waiter2)
+  end
+
+  test "a live await predicate failure is distinct from a timeout and preserves other deliveries" do
+    bus = start_supervised!({Bus, name: __MODULE__.Bus})
+    {:ok, _} = Bus.subscribe(bus, "order.*", pid: self())
+    signal = Signal.new!("order.done")
+    owner = self()
+
+    check = fn ->
+      send(owner, :waiting)
+      :pending
+    end
+
+    waiter =
+      Task.async(fn ->
+        Bus.await(bus, "order.*", check: check, where: fn _ -> raise "private" end, timeout: 500)
+      end)
+
+    assert_receive :waiting, 1_000
+    assert {:ok, %{deliveries: [%{status: :accepted}]}} = Bus.publish(bus, signal)
+    assert_received {:signal, ^signal}
+    assert {:error, :check_failed} = Task.await(waiter)
+  end
+
+  test "await observes a Bus that terminates after registration" do
+    bus = start_supervised!({Bus, name: __MODULE__.Bus}, restart: :temporary)
+    owner = self()
+
+    check = fn ->
+      send(owner, :registered)
+      :pending
+    end
+
+    waiter = Task.async(fn -> Bus.await(bus, "**", check: check, timeout: 5_000) end)
+    assert_receive :registered, 1_000
+    GenServer.stop(bus)
+    assert {:error, :not_running} = Task.await(waiter)
+  end
+
+  test "host checks cannot impersonate registration failures" do
+    bus = start_supervised!({Bus, name: __MODULE__.Bus})
+    signal = Signal.new!("order.done")
+
+    assert {:error, :invalid_check_result} = Bus.await(bus, "**", check: fn -> {:ok, :done} end)
+
+    for reason <- [:timeout, :noproc] do
+      assert {:error, :check_failed} =
+               Bus.await(bus, "**", check: fn -> exit({reason, :host}) end)
+
+      assert {:error, :check_failed} =
+               Bus.await(bus, "**",
+                 check: fn -> {:ok, signal} end,
+                 where: fn _ -> exit({reason, :host}) end
+               )
+    end
   end
 end

@@ -314,6 +314,11 @@ defmodule ExAgent.RunStream do
       {:DOWN, ^owner_monitor, :process, ^owner, _} ->
         cancel(g)
 
+      # Another emitter can still be waiting for demand ahead of the terminal.
+      # The worker already handed over its result before exiting.
+      {:DOWN, ^worker_monitor, :process, ^worker, _} when not is_nil(g.terminal) ->
+        guard(%{g | worker: nil, worker_monitor: nil})
+
       {:DOWN, ^worker_monitor, :process, ^worker, reason} ->
         if progress = project_progress(g.partial) do
           accounting = UsageCoverage.incomplete(progress.usage)

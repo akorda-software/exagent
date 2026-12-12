@@ -66,7 +66,11 @@ defmodule ExAgent.EvalSimulatorTest do
     assert %{"version" => 1, "attempts" => [%{"interactions" => interactions}]} = original
     assert length(interactions) == 5
 
-    poison = fn _, _ -> send(owner, :live_model_called) && "unexpected" end
+    poison = fn _, _ ->
+      send(owner, :live_model_called)
+      "unexpected"
+    end
+
     replay_target = %{target | model: %Test{script: [poison]}}
     replay_user = %{user | script: [poison]}
 

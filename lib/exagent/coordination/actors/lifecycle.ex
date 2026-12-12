@@ -5,6 +5,24 @@ defmodule ExAgent.Coordination.Actors.Lifecycle do
 
   defstruct restart: :temporary, idle_timeout: :infinity, max_restarts: 3, max_seconds: 5
 
+  @max_timers 128
+
+  def timer_slot?(timers, tag),
+    do: Map.has_key?(timers, tag) or map_size(timers) < @max_timers
+
+  # A snapshot comes from a map keyed by timer tag. Reject a calendar that
+  # would replace or drop an entry while restoring it, before taking a fence.
+  def valid_calendar?(entries), do: valid_calendar?(entries, %{})
+
+  defp valid_calendar?([], _seen), do: true
+
+  defp valid_calendar?([{:cron, tag, expression, timezone, {type, _}} | rest], seen)
+       when is_binary(expression) and is_binary(timezone) and is_atom(type) and
+              map_size(seen) < @max_timers and not is_map_key(seen, tag),
+       do: valid_calendar?(rest, Map.put(seen, tag, true))
+
+  defp valid_calendar?(_, _), do: false
+
   def parse!(opts) do
     label = "actor lifecycle"
     defaults = %__MODULE__{}
@@ -125,14 +143,10 @@ defmodule ExAgent.Coordination.Actors.Lifecycle do
   end
 
   def start_timer(delay, message) do
-    deadline = System.monotonic_time(:millisecond) + delay
-    last = System.convert_time_unit(:erlang.system_info(:end_time), :native, :millisecond)
-
-    # A deadline beyond the VM's monotonic clock range cannot fire in this VM.
-    # Keep a cancellable identity without passing an unrepresentable time to OTP.
-    if deadline > last,
-      do: make_ref(),
-      else: :erlang.start_timer(deadline, self(), message, abs: true)
+    case CallTimeout.wake_at(delay) do
+      :infinity -> make_ref()
+      at -> :erlang.start_timer(at, self(), message, abs: true)
+    end
   end
 
   defp positive?(n), do: is_integer(n) and n > 0

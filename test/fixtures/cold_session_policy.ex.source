@@ -1,5 +1,6 @@
 defmodule ExAgent.Test.ColdSessionPolicy do
   @moduledoc false
+  # Compiled separately so the cold restore test never unloads a covered module.
   @behaviour ExAgent.Session.TurnPolicy
   defstruct [:actor]
 

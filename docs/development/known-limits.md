@@ -8,18 +8,21 @@ caso 08 de ChatApp, resuelta en el contrato de la aplicación) están en el
 
 ## Mapper de secuencias
 
-El Writer ejecuta `input/2` de forma síncrona antes de confirmar el input del paso.
-Un mapper lento bloquea ese Writer y puede agotar el plazo del intento.
-Tras recuperar un claim con input sin confirmar, el mapper puede volver a ejecutarse.
-Usar mappers puros y rápidos. Mover su ejecución fuera del Writer queda para 3.x.
+Desde 3.2.1 el Writer renueva su reserva mientras se ejecuta `input/2` en una
+tarea separada. Como una entrada sin confirmar puede volver a calcularse al
+recuperar un intento interrumpido, los mappers deben ser puros y conviene fijar
+un plazo explícito; sin plazo, una reserva que sigue renovándose permite
+prolongar la espera indefinidamente.
 
 ## Avisos estrictos de dependencias
 
 | Ruta | Aviso | Por qué sigue abierto |
 |---|---|---|
 | ReqLLM → llm_db → TOML 0.7.0 | 15 deprecaciones de charlists en 1.18; en 1.20, además, 4 ramas inalcanzables del decoder datetime | La [corrección de charlists](https://github.com/bitwalker/toml-elixir/pull/43) está mergeada, sin release en Hex; no cubre los avisos de tipos. |
-| ReqLLM → WebSockex 0.5.1 | 19 avisos de tamaño de bitstring que piden pin explícito (1.20) | 0.5.1 sigue siendo la release estable. ExAgent no usa sus sesiones WebSocket. |
 | Exporter de test → grpcbox 0.18.0 → gproc 1.2.0 | 8 bindings exportados desde subexpresiones y 1 `lists:zf` (OTP 29) | La [corrección](https://github.com/uwiger/gproc/pull/206) está en gproc 1.3, pero grpcbox exige `~> 1.2.0`. |
+
+WebSockex 0.5.2 elimina los 19 avisos de tamaño de bitstring de 0.5.1
+en los consumidores de Elixir 1.20. ExAgent no usa sus sesiones WebSocket.
 
 **Causa:** código upstream; no hay warnings de compilación de ExAgent.
 **Tratamiento:** el diagnóstico estricto de los consumidores del TAR sale 1 y se
@@ -27,7 +30,7 @@ registra aparte de los contratos funcionales, que pasan. Sin fork, parche,
 override ni supresión. Los avisos de gproc son también deuda frente a futuras
 versiones de OTP.
 **Siguiente acción:** al publicarse una release compatible (TOML con los
-arreglos, WebSockex con el pin, grpcbox que admita gproc 1.3), adoptarla según
+arreglos o grpcbox que admita gproc 1.3), adoptarla según
 [dependencias](dependencies.md) y repetir `./bin/check --package-consumers`;
 comprobar catálogo/resolución de modelos, fronteras HTTP/SSE o el grafo
 exporter y OTLP local, según el paquete.
@@ -134,18 +137,18 @@ El limitador mantiene su captura del 429 en el transporte para esas rutas.
 
 ## `invalid_record` del caso 24 de ChatApp
 
-**Causa:** sin determinar. En la aceptación de la candidata 2.4 (2026-11-22), el
-caso complejo 24 devolvió `invalid_record` al reanudar en el primer intento; el
-último registro persistido era válido y dos repeticiones en bases nuevas
-completaron los seis pasos con efectos únicos.
-**Tratamiento:** ninguno todavía; no se ha relajado ninguna validación. En G3
-de 3.0 (2026-11-24, APIs directas) el 24 pasó en las diez ejecuciones reales en
-que entró (seis con `openai:gpt-6-luna`, cuatro con `anthropic:claude-haiku-5-5`),
-sin reproducir el fallo.
-**Siguiente acción:** reproducirlo con `scripts/run_complex_e2e.py --offline`
-del consumidor y la evidencia por intento de
-`.exagent-local/releases/2.4.0-candidate-v2.3-base/acceptance/`, y corregir la
-causa con su regresión. Ver [E2E del consumidor](real-consumer-e2e.md).
+En la candidata 2.4 del 2026-11-22 una secuencia de seis pasos falló al
+reanudar. El último registro era válido. Dos repeticiones y los diez
+intentos de G3 de 3.0 pasaron. Falta el comando rechazado en 2.4 para
+atribuir ese intento histórico a una causa concreta.
+
+Durante la preparación de 3.2.1 se reprodujo el mismo síntoma en PostgreSQL
+17.4 con `Models.Test`: se capturó un `step_input` cuyo plazo superaba en 1 ms
+el de la raíz por redondeo al restaurar el árbol. Al corregir solo ese cálculo
+(conservando el límite UTC exacto), la revisión 48 se confirmó con los mismos
+efectos que la 47 mientras el intento tardío sigue rechazándose. Si reaparece,
+conservar la transición propuesta en una reproducción con datos sintéticos.
+Ver [E2E del consumidor](real-consumer-e2e.md).
 
 ## Diagnósticos de herramientas en Frame10/11
 

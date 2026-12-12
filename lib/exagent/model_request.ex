@@ -14,13 +14,17 @@ defmodule ExAgent.ModelRequest do
       capabilities' `instructions/2` inserted after the first request's own
       instructions. An opt-in `ExAgent.Memory.capability/2` can add data
       to the current user turn. Changing the projection never changes the
-      history, `new_messages` or a later request.
+      history, `new_messages` or a later request. Keep complete request
+      and response structs and use the parts defined for each role.
     * `:tools` — the function tools selected for this request. It starts as the
       whole `:inventory`, in order, for every request: a selection never
       carries over to the next one. A hook may drop and reorder tools, but
-      every tool must be one of the `:inventory` structs; any other value fails
-      the run before IO with
+      every tool must match the inventory struct exactly, including numeric
+      types. The runtime keeps the inventory's private validator caches.
+      A different tool fails before IO with
       `{:capability_failed, module, :before_model_request, {:unknown_tool, name}}`.
+      A malformed list or a non-tool entry returns `{:invalid_field, :tools}`
+      in the same failure.
       Only the selected tools are executable for that request. In
       `ExAgent.Tool.Search` bridge mode, the final selection can include
       deferred tools callable through the bridge. The runtime omits their

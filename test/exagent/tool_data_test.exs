@@ -24,6 +24,67 @@ defmodule ExAgent.ToolDataTest do
   defp elements(agent, opts \\ []), do: agent |> ExAgent.run_stream("go", opts) |> Enum.to_list()
 
   describe "RunContext.emit/4" do
+    test "a queued event from another emitter cannot overwrite a completed run" do
+      owner = self()
+
+      progress = fn ctx ->
+        emitter =
+          spawn(fn ->
+            receive do
+              :emit -> RunContext.emit(ctx, "late", %{})
+            after
+              5_000 -> :ok
+            end
+          end)
+
+        send(owner, {:emitter, emitter})
+        "ok"
+      end
+
+      stream = ExAgent.run_stream(agent("progress", progress), "go")
+
+      assert {:suspended, :end_of_steps, next} =
+               Enumerable.reduce(stream, {:cont, nil}, fn
+                 {:run_step_finished, %{step: 2}}, _ -> {:suspend, :end_of_steps}
+                 {:tool_data, %{name: "late"}}, _ -> {:suspend, :data}
+                 event, _ -> {:cont, event}
+               end)
+
+      # Hold demand, queue the concurrent emission, then let the run finish
+      # while the last element still awaits the consumer's acknowledgment.
+      assert_received {:emitter, emitter}
+      1 = :erlang.trace(emitter, true, [:send])
+      send(emitter, :emit)
+      assert_receive {:trace, ^emitter, :send, {_, :emit, ^emitter, _, _}, guardian}, 1_000
+      1 = :erlang.trace(guardian, true, [:receive])
+      assert {:suspended, :data, next} = next.({:cont, nil})
+      assert_receive {:trace, ^guardian, :receive, {_, :terminal, _}}, 1_000
+      assert_receive {:trace, ^guardian, :receive, {:DOWN, _, :process, _, :normal}}, 1_000
+
+      assert {status, {:result, %{output: "done"}}} = next.({:cont, nil})
+      assert status in [:halted, :done]
+    end
+
+    test "event labels, nested keys and values release the source buffer" do
+      progress = fn ctx ->
+        slice = binary_part(:binary.copy("a", 2_200_000), 60, 110)
+        :ok = RunContext.emit(ctx, slice, %{slice => [slice]}, id: slice)
+        "done"
+      end
+
+      stream = elements(agent("progress", progress))
+
+      assert {:tool_data, %{name: name, part_id: id, data: data}} =
+               List.keyfind(stream, :tool_data, 0)
+
+      assert [{key, [item]}] = Map.to_list(data)
+
+      for value <- [name, id, key, item] do
+        assert value == String.duplicate("a", 110)
+        assert :binary.referenced_byte_size(value) == byte_size(value)
+      end
+    end
+
     test "emissions keep their order and part id; the 257th is refused without changing the outcome" do
       owner = self()
 

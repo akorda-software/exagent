@@ -165,14 +165,15 @@ defmodule ExAgent.RunContext do
               parent_run_id: ctx.parent_run_id,
               attempt_id: events.attempt_id,
               step: ctx.run_step,
-              data: %{
-                call_ref: events.call_ref,
-                tool: events.tool,
-                part_id: part_id || ExAgent.Run.new_id("data"),
-                name: name,
-                data: data,
-                transient: transient
-              }
+              data:
+                ExAgent.Retention.detach_slices(%{
+                  call_ref: events.call_ref,
+                  tool: events.tool,
+                  part_id: part_id || ExAgent.Run.new_id("data"),
+                  name: name,
+                  data: data,
+                  transient: transient
+                })
             )
           )
       end

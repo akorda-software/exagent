@@ -8,7 +8,10 @@ defmodule ExAgent.Eval.Fixtures do
   @simulator_root "exagent.eval.simulator/"
 
   def message(%{type: "fixture_miss"}),
-    do: "fixture_miss (no recorded model request matched). Run mix exagent.eval --record-missing."
+    do:
+      "fixture_miss (no recorded model request matched). " <>
+        "Use mix exagent.eval --record-missing for gaps or --record with a fresh " <>
+        "--fixtures directory for full scripts. Recording can call providers."
 
   def message(%{type: "fixture_ambiguous"}),
     do:

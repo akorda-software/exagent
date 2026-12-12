@@ -286,14 +286,14 @@ defmodule ExAgent.Retention do
     %Response{
       parts: [],
       finish_reason: if(is_atom(response.finish_reason), do: response.finish_reason),
-      usage: elem(usage(response.usage), 0),
+      usage: elem(retain_usage(response.usage), 0),
       payload_omitted: marker(boundary, bytes(response), limit)
     }
   end
 
   @doc false
   def tool_outcome({part, retry?, reason}, limit) do
-    {usage, usage_error} = usage(part.usage)
+    {usage, usage_error} = retain_usage(part.usage)
     original_bytes = bytes(part)
     part = %{part | usage: usage}
 
@@ -403,10 +403,10 @@ defmodule ExAgent.Retention do
       projected = {:model_request_failed, %{e | partial_response: omitted}}
 
       if bytes(projected) <= @usage_bytes,
-        do: projected,
+        do: detach_slices(projected),
         else: bounded_reason(reason)
     else
-      reason
+      detach_slices(reason)
     end
   end
 
@@ -416,7 +416,7 @@ defmodule ExAgent.Retention do
 
   defp bounded_reason(reason) do
     case check(reason, @usage_bytes, :error) do
-      :ok -> reason
+      :ok -> detach_slices(reason)
       {:error, bounded} -> bounded
     end
   end

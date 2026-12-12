@@ -32,6 +32,9 @@ defmodule ExAgent.Conversations.Activation do
     :exit, _ -> @unconfirmed
   end
 
+  @impl GenServer
+  def format_status(status), do: ExAgent.Runtime.format_status(status, :redacted)
+
   @impl true
   def init({partitions, limits, gate, prepare}) do
     {:ok,

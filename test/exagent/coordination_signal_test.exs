@@ -138,6 +138,33 @@ defmodule ExAgent.Coordination.SignalTest do
       end
     end
 
+    test "timestamps must be complete and consistent before UTC normalization" do
+      utc = ~U[2026-02-01 10:00:00Z]
+
+      for time <- [
+            Map.delete(utc, :second),
+            %{utc | day: 30},
+            %{utc | hour: 24},
+            %{utc | month: :bad},
+            %{utc | microsecond: {1, 7}},
+            %{utc | time_zone: "Local", utc_offset: 86_400},
+            %{utc | time_zone: "Local", utc_offset: -86_399, std_offset: -1},
+            %{utc | utc_offset: 3600}
+          ] do
+        assert_raise ArgumentError, ~r/:time/, fn -> Signal.new("event", %{}, time: time) end
+      end
+
+      local = DateTime.shift_zone!(utc, "Europe/Madrid", Tz.TimeZoneDatabase)
+      assert {:ok, %{time: ^utc}} = Signal.new("event", %{}, time: local)
+
+      signal = Signal.new!("event", %{}, time: utc)
+
+      for key <- Map.keys(utc) do
+        refute Signal.valid?(%{signal | time: Map.delete(utc, key)})
+        refute Signal.valid?(%{signal | time: Map.put(utc, key, nil)})
+      end
+    end
+
     test "serializes cleanly with Jason" do
       sig = Signal.new!("order.paid", %{total: 42}, source: "/checkout")
       decoded = sig |> Jason.encode!() |> Jason.decode!()
@@ -218,6 +245,12 @@ defmodule ExAgent.Coordination.SignalTest do
         Signal.child(%{id: "fake"}, "order.paid")
       end
 
+      for missing <- [:id, :correlation_id, :metadata] do
+        assert_raise ArgumentError, ~r/parent/, fn ->
+          Signal.child(Map.delete(root, missing), "order.paid")
+        end
+      end
+
       assert_raise ArgumentError, ~r/unknown or duplicate/, fn ->
         Signal.child(root, "order.paid", %{}, causation_id: "forged")
       end
@@ -275,6 +308,13 @@ defmodule ExAgent.Coordination.SignalTest do
       stripped = Signal.strip_content(sig)
       assert stripped.data == %{}
       assert stripped.metadata == %{}
+    end
+
+    test "undeclared fields cannot retain payloads through stripping" do
+      signal = Signal.new!("order.done")
+      expanded = Map.put(signal, :debug_data, "private")
+      assert Signal.strip_content(expanded) == signal
+      refute Signal.valid?(expanded)
     end
 
     test "raises ArgumentError for non-signal input" do

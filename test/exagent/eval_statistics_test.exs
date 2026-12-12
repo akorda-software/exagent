@@ -217,6 +217,86 @@ defmodule ExAgent.EvalStatisticsTest do
     assert {:error, {:duplicate_attempt, {"answer", 1}}} = Report.from_map(message)
   end
 
+  test "typed storage and admission errors keep a portable v1 diagnostic" do
+    for reason <- [
+          {:store_migration_required, 7},
+          {:rate_limiter_migration_required, 1},
+          {:definition_incompatible, :tools},
+          {:format_level_required, :approval, 2, 1},
+          {:unsupported_store_format, :store, 1, 2}
+        ] do
+      report = Eval.run(fn _, _ -> {:error, reason} end, [Case.new("answer", "task")])
+      assert {:ok, %{"results" => [row]} = doc} = Report.to_map(report)
+      assert row["error"] == %{"type" => Atom.to_string(elem(reason, 0))}
+      assert {:ok, restored} = Report.from_map(doc)
+      assert restored.summary == report.summary
+      assert {:ok, ^doc} = Report.to_map(restored)
+    end
+  end
+
+  test "the reader rejects nonportable diagnostic values and absent counters reported as available" do
+    report = Eval.run(fn _, _ -> {:error, :unknown} end, [Case.new("answer", "task")])
+    assert {:ok, %{"results" => [row]} = doc} = Report.to_map(report)
+
+    for bad <- [
+          put_in(row, ["error", "provider"], %{"payload" => "private"}),
+          put_in(row, ["error", "status"], "private"),
+          put_in(row, ["error", "status"], 600),
+          put_in(row, ["error", "type"], <<255>>),
+          put_in(row, ["token_coverage", "input"], "complete"),
+          put_in(row, ["token_coverage", "output"], "partial")
+        ] do
+      assert {:error, :invalid_report} = Report.from_map(%{doc | "results" => [bad]})
+    end
+  end
+
+  test "a repeated or contradictory grade cannot change a restored report" do
+    entry = Case.new("answer", "task")
+    criterion = Eval.evaluator("criterion", fn _ -> true end)
+    report = Eval.run(fn _, _ -> {:ok, %{output: "ok"}} end, [entry], evaluators: [criterion])
+    assert {:ok, %{"results" => [%{"scores" => [grade]} = row]} = doc} = Report.to_map(report)
+
+    for scores <- [
+          [grade, grade],
+          [%{grade | "score" => 0.1}],
+          [%{grade | "error" => true}],
+          [%{grade | "reason" => String.duplicate("x", 2049)}],
+          [%{grade | "name" => "unknown"}],
+          [%{grade | "score" => nil}]
+        ] do
+      assert {:error, :invalid_report} =
+               Report.from_map(%{doc | "results" => [%{row | "scores" => scores}]})
+    end
+
+    # Different CLI plans can declare distinct thresholds for the same evaluator name.
+    [original] = doc["evaluators"]
+
+    combined = %{
+      doc
+      | "evaluators" => [original, %{original | "threshold" => 0.1}],
+        "results" => [%{row | "scores" => [%{grade | "score" => 0.1}]}]
+    }
+
+    assert {:ok, _} = Report.from_map(combined)
+  end
+
+  test "malformed lists are rejected and finite estimates can exceed the float sum range" do
+    assert {:ok, %{"results" => rows} = doc} = Report.to_map(report(%{"a" => [:pass, :fail]}))
+
+    for field <- ~w(results cases evaluators warnings) do
+      assert {:error, :invalid_report} = Report.from_map(Map.update!(doc, field, &(&1 ++ :tail)))
+    end
+
+    overflowing = Enum.map(rows, &%{&1 | "known_cost_cents" => 1.0e308, "cost_cents" => 1.0e308})
+    assert {:ok, report} = Report.from_map(%{doc | "results" => overflowing})
+    assert report.summary.known_cost_cents === 2 * trunc(1.0e308)
+    assert report.summary.cost_cents === report.summary.known_cost_cents
+
+    assert {:ok, encoded} = Report.to_map(report)
+    assert {:ok, restored} = Report.from_map(encoded)
+    assert restored.summary == report.summary
+  end
+
   test "a grading error leaves no evidence, including after a JSON round-trip" do
     entry = Case.new("answer", "task")
 

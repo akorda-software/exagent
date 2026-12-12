@@ -28,6 +28,9 @@ defmodule ExAgent.UsageLimits.Budget.Postgres.Admission do
     end
   end
 
+  @impl GenServer
+  def format_status(status), do: ExAgent.Runtime.format_status(status, :redacted)
+
   @impl true
   def init(:ok), do: {:ok, %{slots: %{}, tickets: %{}, monitors: %{}}}
 

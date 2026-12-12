@@ -1,5 +1,5 @@
 defmodule ExAgent.OutputSchemaContractTest do
-  # Code unloading and Req defaults affect the VM, so these tests are serial.
+  # Req defaults affect the VM, so these tests are serial.
   use ExUnit.Case, async: false
 
   alias ExAgent.OutputSchema
@@ -69,18 +69,24 @@ defmodule ExAgent.OutputSchemaContractTest do
 
   test "reflection loads schema callbacks on first use, including embeds" do
     expected = OutputSchema.json_schema(OptionalOutput)
-    unload_schema(OptionalOutput)
-    unload_schema(ReceiptItem)
+    peer = cold_peer()
 
-    assert OutputSchema.json_schema(OptionalOutput) == expected
-    assert function_exported?(OptionalOutput, :changeset, 2)
-    assert function_exported?(ReceiptItem, :changeset, 2)
+    assert :peer.call(peer, OutputSchema, :json_schema, [OptionalOutput]) == expected
+
+    for mod <- [OptionalOutput, ReceiptItem] do
+      assert :peer.call(peer, :erlang, :function_exported, [mod, :changeset, 2])
+    end
   end
 
   test "validation loads the changeset even before schema generation" do
-    unload_schema(OptionalOutput)
-    assert {:ok, %{__struct__: OptionalOutput}} = OutputSchema.validate(OptionalOutput, %{})
-    assert {:error, errors} = OutputSchema.validate(OptionalOutput, %{"score" => -1})
+    peer = cold_peer()
+
+    assert {:ok, %{__struct__: OptionalOutput}} =
+             :peer.call(peer, OutputSchema, :validate, [OptionalOutput, %{}])
+
+    assert {:error, errors} =
+             :peer.call(peer, OutputSchema, :validate, [OptionalOutput, %{"score" => -1}])
+
     assert Enum.any?(errors, &(&1.field == :score))
   end
 
@@ -205,12 +211,25 @@ defmodule ExAgent.OutputSchemaContractTest do
     end
   end
 
-  defp unload_schema(mod) do
-    Code.ensure_loaded!(mod)
-    on_exit(fn -> Code.ensure_loaded!(mod) end)
-    :code.purge(mod)
-    assert :code.delete(mod)
-    assert :code.is_loaded(mod) == false
-    refute function_exported?(mod, :changeset, 2)
+  # A fresh VM exercises the lazy load without purging modules used by
+  # other tests or discarding their coverage counters.
+  defp cold_peer do
+    opts = %{connection: :standard_io, args: [~c"+S", ~c"2:2"], wait_boot: 15_000}
+
+    assert {:ok, peer, _} =
+             start_supervised(%{
+               id: :cold_schema,
+               start: {:peer, :start_link, [opts]},
+               restart: :temporary
+             })
+
+    assert :ok = :peer.call(peer, :code, :add_paths, [:code.get_path()])
+
+    for mod <- [OptionalOutput, ReceiptItem] do
+      assert :peer.call(peer, :code, :is_loaded, [mod]) == false
+      refute :peer.call(peer, :erlang, :function_exported, [mod, :changeset, 2])
+    end
+
+    peer
   end
 end

@@ -32,7 +32,13 @@ defmodule ExAgent.Fixture do
   `{:fixture_ambiguous, %{fingerprint: fp}}`. Eval treats it as a replay error.
   `:record` calls every model and replaces the file on `close/1`;
   `:record_missing` calls models only for unmatched requests and drops unused
-  entries. A recording whose request fails is not written.
+  entries. A hit does not advance a model's state. With `ExAgent.Models.Test`,
+  supply only the missing replies in this mode. Use `:record` for a script
+  covering the entire conversation. A failed request prevents the recording
+  from being written.
+  A response with an omission marker can be read as diagnostic history.
+  Recording it fails and opening a cassette containing it returns
+  `{:error, :invalid_fixture}`.
 
   Close the fixture after the last request to commit a recording and release
   its process. Treat the fixture returned by `open/2` as a handle and use the
@@ -437,7 +443,8 @@ defmodule ExAgent.Fixture do
          true <- valid_identity?(entry),
          true <- not Map.has_key?(entry, "request") or is_map(entry["request"]),
          true <- Regex.match?(~r/\A[a-f0-9]{64}\z/, fp),
-         {:ok, [%Response{} = response]} <- Message.from_json(Jason.encode!([response])) do
+         {:ok, [%Response{} = response]} <- Message.from_json(Jason.encode!([response])),
+         true <- ExAgent.Retention.executable?([response]) do
       validate_events(entry, response)
     else
       _ -> {:error, :invalid_fixture}

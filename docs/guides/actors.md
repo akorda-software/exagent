@@ -234,9 +234,11 @@ How fencing and codecs work:
   with `[:safe, :used]` (all persisted atoms must already exist on the node).
   For JSON, pass `codec: {:json, &MyApp.ActorJSON.dump/1, &MyApp.ActorJSON.load/1}`
   where both callbacks map the full v1 envelope (`%{version: 1, data: ..., calendar: ...}`)
-  and return `{:ok, value}` or an error. PIDs, ports, references and functions
-  anywhere in checkpoint data are rejected before writing with
-  `{:error, :nonportable_checkpoint}`.
+  and return `{:ok, value}` or an error. JSON object keys must be distinct at
+  every depth — a collision such as `:count` and `"count"` fails with
+  `:checkpoint_codec_failed` before any write or host decoder call. PIDs,
+  ports, references and functions anywhere in checkpoint data are rejected
+  before writing with `{:error, :nonportable_checkpoint}`.
 
 ### Redis with host-owned checkpoint functions
 
@@ -598,7 +600,22 @@ Actors.Calendar.next_fire(calendar, "30 2 * * *", "Europe/Madrid")
 # => {:ok, ~U[2026-10-25 00:30:00Z]}
 ```
 
-With `fold: :second`, the same call returns `{:ok, ~U[2026-10-25 01:30:00Z]}`.
+With `fold: :second`, the same call returns `{:ok, ~U[2026-10-25 01:30:00Z]}`;
+if `:clock` raises, exits or throws, the calendar returns
+`{:error, :invalid_clock}`.
+
+Positive actor delays start from the next whole monotonic millisecond at or
+after the clock reading so fractional milliseconds never trigger an early
+wake-up that selects the same cron instant twice (a busy actor may still
+process the signal slightly later).
+
+Each actor can hold up to **128** timers (nonnegative integer ms for one-shot
+delays, positive integer ms for repeating intervals, and `{type, payload}` with
+an atom `type`). If a timer replacement supplies an invalid delay or signal,
+the actor keeps its previous timer and receives `:directive_failed` with
+`:invalid_timer`. Likewise, v1 calendars allow at most 128 entries with unique
+tags, and the runtime rejects malformed checkpoints before claiming them.
+
 Cron entries are persisted in v1 checkpoints; if `:next_fire` fails when
 restoring or re-arming, the entry stays in the calendar, notifies
 `:directive_failed` once, and retries with exponential backoff from `1 s` to

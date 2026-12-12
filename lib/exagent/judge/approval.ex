@@ -51,7 +51,9 @@ defmodule ExAgent.Judge.Approval do
   before sharing the request with the reviewer.
 
   The reviewer uses its own usage and timeout. The paused run's Store clock
-  also caps the review by its expiry and deadline. `{:error, :review_abstained}`
+  also caps the review by its expiry and deadline. The time spent reading
+  that clock counts against the remaining budget. A late reply can return
+  `{:error, :expired}` before disclosure. `{:error, :review_abstained}`
   asks the host to decide through its usual approval inbox. An inference error
   is returned as `{:error, {:review_failed, reason}}`.
   """
@@ -179,9 +181,15 @@ defmodule ExAgent.Judge.Approval do
         {:ok, :infinity}
 
       expires ->
+        # The Store sampled its clock after the request began. Anchor the
+        # grant at send, as for a lease, and allow for whole-ms rounding.
+        started = System.monotonic_time(:millisecond)
+
         with {:ok, now} <- Store.recovery_clock(store) do
-          if expires > now,
-            do: {:ok, CallTimeout.deadline(expires - now)},
+          deadline = started + (expires - now) - 1
+
+          if CallTimeout.remaining(deadline) > 0,
+            do: {:ok, deadline},
             else: {:error, :expired}
         end
     end

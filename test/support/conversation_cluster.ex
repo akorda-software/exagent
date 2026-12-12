@@ -144,10 +144,7 @@ defmodule ExAgent.Test.ConversationCluster do
       Tool.new(
         name: "effect",
         parameters_json_schema: %{"type" => "object"},
-        call: fn _, _ ->
-          count(:effect)
-          {:ok, "saved"}
-        end
+        call: &__MODULE__.effect/2
       )
 
     [
@@ -170,13 +167,23 @@ defmodule ExAgent.Test.ConversationCluster do
       model_codec: %{dump: fn _ -> {:ok, %{}} end, load: fn m, _ -> {:ok, m} end}
     }
 
+  # This agent and its codec cross nodes. External captures work when only
+  # the test coordinator has been instrumented by :cover.
+  def effect(_, _) do
+    count(:effect)
+    {:ok, "saved"}
+  end
+
+  def dump_index(model), do: {:ok, %{"index" => model.index}}
+  def load_index(model, %{"index" => index}), do: {:ok, %{model | index: index}}
+
   def argument_continuation(store) do
     Map.merge(continuation(), %{
       id: "argument-run",
       store: store,
       model_codec: %{
-        dump: fn model -> {:ok, %{"index" => model.index}} end,
-        load: fn model, %{"index" => index} -> {:ok, %{model | index: index}} end
+        dump: &__MODULE__.dump_index/1,
+        load: &__MODULE__.load_index/2
       }
     })
   end

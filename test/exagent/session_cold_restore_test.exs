@@ -34,18 +34,30 @@ defmodule ExAgent.SessionColdRestoreTest do
     )
   end
 
-  test "a trusted persisted custom policy is loaded from its BEAM on cold restore" do
-    assert {:module, ColdSessionPolicy} = Code.ensure_loaded(ColdSessionPolicy)
-    assert is_list(:code.which(ColdSessionPolicy))
-    on_exit(fn -> Code.ensure_loaded(ColdSessionPolicy) end)
-    :code.purge(ColdSessionPolicy)
+  @tag :tmp_dir
+  test "a trusted persisted custom policy is loaded from its BEAM on cold restore", %{
+    tmp_dir: dir
+  } do
+    source = Path.expand("../fixtures/cold_session_policy.ex.source", __DIR__)
+    [{ColdSessionPolicy, beam}] = Code.compile_file(source)
+    path = Path.join(dir, "#{ColdSessionPolicy}.beam")
+    File.write!(path, beam)
+    assert Code.prepend_path(dir)
+
+    on_exit(fn ->
+      Code.delete_path(dir)
+      :code.delete(ColdSessionPolicy)
+      :code.purge(ColdSessionPolicy)
+    end)
+
     assert :code.delete(ColdSessionPolicy)
     :code.purge(ColdSessionPolicy)
     assert :code.is_loaded(ColdSessionPolicy) == false
 
     assert {:ok, session} = start(ColdSessionPolicy)
     assert Session.current(session) == {:ok, "a"}
-    assert :code.is_loaded(ColdSessionPolicy) != false
+    assert {:file, loaded} = :code.is_loaded(ColdSessionPolicy)
+    assert to_string(loaded) == path
     GenServer.stop(session)
     refute_received :unexpected_save
   end

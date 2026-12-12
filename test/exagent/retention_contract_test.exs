@@ -79,6 +79,15 @@ defmodule ExAgent.RetentionContractTest do
       do: {:ok, %{r | parts: [%Part.Text{content: String.duplicate("x", 100_000)}]}}
   end
 
+  defmodule SliceModel do
+    use ExAgent.Capability
+
+    def after_model_request(_, r, _req, _ctx) do
+      value = binary_part(:binary.copy("s", 2_200_000), 60, 110)
+      {:ok, %{r | parts: [%Part.Text{content: value}]}}
+    end
+  end
+
   defmodule InflateTool do
     use ExAgent.Capability
 
@@ -172,6 +181,80 @@ defmodule ExAgent.RetentionContractTest do
       {:result, value} -> {:ok, value}
       {:error, error} -> {:error, error}
     end
+  end
+
+  defp slice, do: binary_part(:binary.copy("s", 2_200_000), 60, 110)
+
+  defp assert_detached(value) do
+    assert value == String.duplicate("s", 110)
+    assert :binary.referenced_byte_size(value) == byte_size(value)
+  end
+
+  test "model responses and rewritten answers keep only the visible bytes", %{journal: j} do
+    for mode <- [:sync, :stream_text, :stream],
+        a <- [
+          agent(j, [fn -> text(slice()) end], nil),
+          agent(j, [text("before")], nil, capabilities: [SliceModel])
+        ] do
+      assert {:ok, result} = terminal(a, mode, [])
+      assert_detached(result.output)
+
+      assert [%Response{parts: [%Part.Text{content: value}]}] =
+               Enum.filter(result.messages, &is_struct(&1, Response))
+
+      assert_detached(value)
+    end
+  end
+
+  test "retained tool arguments and failure reasons release the source buffers", %{journal: j} do
+    for mode <- [:sync, :stream_text, :stream] do
+      request = fn -> response([%{call("effect-1") | args: %{"n" => slice()}}]) end
+      a = agent(j, [request], fn -> {:error, slice()} end)
+
+      assert {:error, %RunError{reason: {:tool_execution_failed, "effect", reason}, partial: p}} =
+               terminal(a, mode, [])
+
+      assert [%Part.ToolCall{args: %{"n" => arg}}] =
+               Enum.filter(Message.parts(p.messages), &is_struct(&1, Part.ToolCall))
+
+      assert_detached(arg)
+      assert_detached(reason)
+    end
+  end
+
+  test "bounded adapter diagnostics release source buffers in both copies", %{journal: j} do
+    for mode <- [:sync, :stream_text, :stream] do
+      request = fn ->
+        {:error, %RequestError{provider: :test, reason: slice(), partial_response: text(slice())}}
+      end
+
+      assert {:error, %RunError{reason: {:model_request_failed, error}, partial: p}} =
+               terminal(agent(j, [request], nil), mode, [])
+
+      assert_detached(error.reason)
+      assert_detached(hd(error.partial_response.parts).content)
+      assert_detached(hd(p.pending_response.parts).content)
+    end
+  end
+
+  test "argument previews skip negative indices and detach short slices", %{journal: j} do
+    model = %Model{
+      journal: j,
+      script: [text("done")],
+      deltas: [
+        {:tool_call_delta, %{index: -1, fragment: "invalid"}},
+        {:tool_call_delta, %{index: 0, fragment: slice()}}
+      ]
+    }
+
+    events =
+      ExAgent.new(model: model)
+      |> ExAgent.run_stream("go", tool_call_deltas: true)
+      |> Enum.to_list()
+
+    assert {:result, %{output: "done"}} = List.last(events)
+    assert [%{index: 0, fragment: fragment}] = for({:tool_call_delta, data} <- events, do: data)
+    assert_detached(fragment)
   end
 
   test "Response exact serialized limit succeeds and one extra byte rejects before tools", %{
@@ -656,6 +739,46 @@ defmodule ExAgent.RetentionContractTest do
     refute inspect(%{error | partial: public(p)}) =~ "private"
     assert count(j, :effect) == 1
     assert count(j, :request) == 1
+  end
+
+  test "malformed partial responses cannot replace a provider error or permit a fallback",
+       %{journal: j} do
+    for mode <- [:sync, :stream_text, :stream],
+        bad <- [
+          Map.delete(text("private"), :parts),
+          %{text("private") | parts: [:foreign, call("never")]},
+          Map.delete(text("private"), :usage)
+        ] do
+      error = %RequestError{
+        provider: :test,
+        reason: :lost,
+        status: 503,
+        retry_after_ms: 20,
+        partial_response: bad
+      }
+
+      first = %Model{journal: j, script: [{:error, error}]}
+      spare = %Model{journal: j, script: [text("backup")]}
+      model = ExAgent.Models.Fallback.new(models: [first, spare], max_retries: 0)
+      a = agent(j, [], nil, model: model)
+
+      assert {:error,
+              %RunError{
+                reason:
+                  {:model_request_failed,
+                   %RequestError{provider: :test, reason: :lost, status: 503, retry_after_ms: 20} =
+                     retained},
+                partial: partial
+              }} = terminal(a, mode, [])
+
+      assert %Response{parts: [], finish_reason: :unknown} = retained.partial_response
+      refute inspect(retained) =~ "private"
+      if Map.has_key?(bad, :usage), do: assert(partial.usage.input_tokens == 2)
+    end
+
+    assert count(j, :request) == 9
+    assert count(j, :effect) == 0
+    assert count(j, :closed) == 6
   end
 
   test "Server preserves the provider error and usable model with malformed optional diagnostics",

@@ -15,7 +15,7 @@ contracts, invariants and schemas for coding agents.
 > 3. **[Tools and structured output](tools-and-output.md)** & **[Models, budgets and limits](models-and-limits.md)** — build real features and connect your cloud or local model.
 > 4. **[Runtime and events](runtime-and-events.md)** & **[Testing and evaluations](testing.md)** — stream into Phoenix LiveView and add offline ExUnit tests.
 
-Upgrading from 1.x, 2.x, 3.0 or 3.1? Start with [Migration](migration.md).
+Upgrading an existing application? Start with the [migration guide](migration.md).
 
 ## Start here (human track)
 
@@ -80,5 +80,5 @@ high-density, machine-oriented pages or sync them via `mix usage_rules.sync`:
 
 - [Supported features and limits](support.md) — verified provider profiles, runtimes and deployment requirements.
 - [Known limits](known-limits.md) — explicit production boundaries and guarantees.
-- [Migration](migration.md) — upgrading from ExAgent 1.x or 2.x to 3.0, 3.0 to 3.1 and 3.1 to 3.2.
+- [Migration](migration.md) — upgrade paths through 3.2.1, including changes since 3.2.0.
 - Browse the **Modules** tab or press **/** for the complete generated API documentation.

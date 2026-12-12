@@ -13,7 +13,7 @@ Validate the checkout locally before committing and pushing:
                     and compare the final package with one built from that snapshot.
 --chaos             Add one seeded run with three BEAM peers and a private PostgreSQL.
                     Set EXAGENT_CHAOS_PG_BIN if PostgreSQL tooling can't be found on PATH.
---chaos-long        Run eight consecutive chaos seeds and the 20-minute soak.
+--chaos-long        Run eight consecutive chaos seeds, the soak tests and the 20-minute soak.
                     Set EXAGENT_CHAOS_ROUNDS to override the seed count (1–12).
                     The soak uses EXAGENT_SOAK_PG_BIN or EXAGENT_CHAOS_PG_BIN.
 --integrations      Check the two candidate Mix projects in their own dependency graphs.
@@ -250,6 +250,7 @@ if [[ -n "$chaos_rounds" ]]; then
     --warnings-as-errors --seed 37556 --only cluster_chaos test/exagent/cluster_chaos_test.exs
 fi
 if "$soak"; then
+  PATH="$PATH:$caller_path" run soak-tests python3 -B -m unittest discover -s test/support/soak
   PATH="$PATH:$caller_path" EXAGENT_SOAK_PG_BIN="${EXAGENT_SOAK_PG_BIN:-${EXAGENT_CHAOS_PG_BIN:-}}" \
     run soak "$EXAGENT_CHECK_ROOT/bin/soak" --short --artifacts "$evidence/soak"
 fi

@@ -1053,13 +1053,11 @@ defmodule ExAgent.Session do
 
   @impl true
   def format_status(%{state: state} = status) do
-    keys = if is_map(state.shared_state), do: Map.keys(state.shared_state), else: :redacted
-
     ExAgent.Runtime.format_status(status, %{
       status: state.status,
       participants: map_size(state.participants),
-      metadata: Map.keys(state.metadata),
-      shared_state: keys
+      metadata: {:redacted, map_size(state.metadata)},
+      shared_state: :redacted
     })
   end
 

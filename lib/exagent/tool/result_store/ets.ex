@@ -78,6 +78,9 @@ defmodule ExAgent.Tool.ResultStore.ETS do
   # The entry cap bounds index overhead even with application-supplied scopes.
   defp key(scope, ref), do: {:crypto.hash(:sha256, scope), :crypto.hash(:sha256, ref)}
 
+  @impl GenServer
+  def format_status(status), do: ExAgent.Runtime.format_status(status, :redacted)
+
   @impl true
   def init(opts) do
     Process.send_after(self(), :sweep, opts[:ttl_ms])

@@ -6,6 +6,8 @@ defmodule ExAgent.Message.Usage do
   string-keyed JSON map, separate from additive token details. Reported means
   reported to the host by the Model contract, not audited provider presence.
   Cost is always an estimate in cents, never an invoice.
+  If a sum would overflow floating-point arithmetic, it is accumulated
+  in whole cents, rounding a fractional residue up.
 
   **Stability — Stable.**
 
@@ -33,6 +35,8 @@ defmodule ExAgent.Message.Usage do
   `"unknown"` quality. An omitted unit makes no claim and is neutral when
   combining reports. Cost and token limits continue to use their own evidence.
   """
+  alias ExAgent.UsageLimits.Money
+
   @derive [Jason.Encoder]
   @enforce_keys [:input_tokens, :output_tokens]
   defstruct [
@@ -62,13 +66,18 @@ defmodule ExAgent.Message.Usage do
   @units ~w(audio_input_milliseconds audio_output_milliseconds input_characters output_images
             output_pages rerank_search_units)
   @unit_qualities ~w(measured reported normalized mixed)
-  @additive_details [
-    {"total_tokens", ["total_tokens"]},
-    {"cached_tokens", ["cached_tokens", "cache_read_input_tokens", "cached_input"]},
-    {"cache_creation_input_tokens",
-     ["cache_creation_input_tokens", "cache_creation_tokens", "cache_creation"]},
-    {"reasoning_tokens", ["reasoning_tokens", "reasoning"]}
-  ]
+  # A single priority order for raw reports, cumulative updates and ratios.
+  @additive_details Map.new(
+                      [
+                        [:total_tokens],
+                        [:cached_tokens, :cache_read_input_tokens, :cached_input],
+                        [:cache_creation_input_tokens, :cache_creation_tokens, :cache_creation],
+                        [:reasoning_tokens, :reasoning]
+                      ],
+                      fn [first | _] = keys ->
+                        {Atom.to_string(first), Enum.flat_map(keys, &[Atom.to_string(&1), &1])}
+                      end
+                    )
 
   @doc false
   def qualify(nil), do: qualify(%__MODULE__{input_tokens: nil, output_tokens: nil})
@@ -139,7 +148,9 @@ defmodule ExAgent.Message.Usage do
 
     total = get(public, :total_cost)
     total = if total == nil, do: get(get(public, :cost), :total), else: total
-    cents = if currency == "USD" and is_number(total) and total >= 0, do: total * 100
+
+    cents =
+      if currency == "USD" and is_number(total) and total >= 0, do: Money.usd_to_cents(total)
 
     %{
       usage
@@ -198,8 +209,8 @@ defmodule ExAgent.Message.Usage do
         }
       })
       when is_map(details) and is_number(input) and input >= 0 do
-    read = Map.get(details, "cache_read_input_tokens", Map.get(details, "cached_tokens"))
-    creation = Map.get(details, "cache_creation_input_tokens")
+    read = first_detail(details, @additive_details["cached_tokens"])
+    creation = first_detail(details, @additive_details["cache_creation_input_tokens"])
 
     with true <- is_number(read) and read >= 0,
          true <- is_nil(creation) or (is_number(creation) and creation >= 0),
@@ -264,28 +275,32 @@ defmodule ExAgent.Message.Usage do
 
   defp measurements(_, _), do: %{}
 
-  defp detail_value(details, key),
-    do:
-      Map.get(
-        details,
-        key,
-        Enum.find_value(details, fn {k, v} ->
-          if is_atom(k) and Atom.to_string(k) == key, do: v
-        end)
-      )
+  defp detail_value(details, key) when is_map_key(@additive_details, key),
+    do: first_detail(details, @additive_details[key])
+
+  defp detail_value(details, key) do
+    Map.get_lazy(details, key, fn ->
+      Enum.find_value(details, fn {k, v} ->
+        if is_atom(k) and Atom.to_string(k) == key, do: v
+      end)
+    end)
+  end
 
   defp additive_details(details) do
     for {key, aliases} <- @additive_details,
-        value =
-          Enum.find_value(aliases, fn name ->
-            case detail_value(details, name) do
-              nil -> nil
-              value -> {:present, value}
-            end
-          end),
-        match?({:present, n} when is_integer(n) and n >= 0, value),
+        value = first_detail(details, aliases),
+        is_integer(value) and value >= 0,
         into: %{},
-        do: {key, elem(value, 1)}
+        do: {key, value}
+  end
+
+  defp first_detail(_, []), do: nil
+
+  defp first_detail(details, [key | rest]) do
+    case Map.get(details, key) do
+      nil -> first_detail(details, rest)
+      value -> value
+    end
   end
 
   defp available(n) when is_integer(n) and n >= 0, do: "available"
@@ -366,7 +381,7 @@ defmodule ExAgent.Message.Usage do
   def priceable?(%__MODULE__{input_tokens: input, output_tokens: output} = usage) do
     availability = qualify(usage).accounting["availability"]
 
-    is_integer(input) and is_integer(output) and
+    is_integer(input) and input >= 0 and is_integer(output) and output >= 0 and
       Enum.all?(~w(input output), &(availability[&1] in ~w(available partial)))
   end
 
@@ -411,10 +426,29 @@ defmodule ExAgent.Message.Usage do
     end
   end
 
-  defp snapshot_details(a, b),
+  # Resolve aliases before merging. Otherwise an older canonical key can
+  # shadow a newer spelling, or an atom and a string can collide on export.
+  defp snapshot_details(a, b), do: merge_details(snapshot_counts(a), snapshot_counts(b))
+
+  defp snapshot_counts(details) when map_size(details) == 0, do: details
+
+  defp snapshot_counts(details) do
+    for {key, [_ | aliases] = keys} <- @additive_details,
+        Enum.any?(aliases, &is_map_key(details, &1)),
+        n = first_detail(details, keys),
+        is_integer(n) and n >= 0,
+        reduce: details do
+      acc ->
+        # Nested provider metadata may share the name of a counter.
+        obsolete = Enum.filter(aliases, &counter?(Map.get(details, &1)))
+        acc |> Map.drop(obsolete) |> Map.put(key, n)
+    end
+  end
+
+  defp merge_details(a, b),
     do:
       Map.merge(a, b, fn _, x, y ->
-        if is_map(x) and is_map(y), do: snapshot_details(x, y), else: y
+        if is_map(x) and is_map(y), do: merge_details(x, y), else: y
       end)
 
   @doc false
@@ -473,7 +507,12 @@ defmodule ExAgent.Message.Usage do
       Map.new(@dimensions, &{&1, coverage(a["availability"][&1], b["availability"][&1])})
 
     cost_availability = coverage(a["cost"]["availability"], b["cost"]["availability"])
-    subtotal = add_number(a["cost"]["subtotal_cents"], b["cost"]["subtotal_cents"])
+
+    subtotal =
+      case {a["cost"]["subtotal_cents"], b["cost"]["subtotal_cents"]} do
+        {nil, nil} -> nil
+        {x, y} -> Money.add_cents(x || 0, y || 0)
+      end
 
     cost = %{
       "cents" => if(cost_availability == "available", do: subtotal),
@@ -548,7 +587,17 @@ defmodule ExAgent.Message.Usage do
     end
   end
 
-  defp invalid_field(%__MODULE__{} = usage) do
+  defp invalid_field(
+         %__MODULE__{
+           input_tokens: _,
+           output_tokens: _,
+           details: _,
+           units: _,
+           accounting: _,
+           payload_omitted: _
+         } = usage
+       )
+       when map_size(usage) == map_size(%__MODULE__{input_tokens: nil, output_tokens: nil}) do
     cond do
       not counter?(usage.input_tokens) ->
         {"usage.input_tokens", "nil or a non-negative integer"}
@@ -559,8 +608,8 @@ defmodule ExAgent.Message.Usage do
       not valid_omission?(usage.payload_omitted) ->
         {"usage.payload_omitted", "a valid omission marker"}
 
-      not is_map(usage.details) ->
-        {"usage.details", "a map"}
+      not is_map(usage.details) or is_struct(usage.details) ->
+        {"usage.details", "a plain map"}
 
       not valid_units?(usage.units) ->
         {"usage.units", "measurements for the documented non-token units"}

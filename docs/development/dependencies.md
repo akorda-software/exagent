@@ -13,17 +13,18 @@ paquetes Hex, sin dependencias Git o de path ni overrides.
 | Paquete | Requisito | Lock | Alcance | Motivo del mínimo publicado |
 |---|---|---|---|---|
 | req_llm | `~> 1.32.0` | 1.32.0 | runtime | Backend stock. Conserva `Retry-After` en errores de OpenAI Chat buffered y separa en Gemini los resultados de herramientas del siguiente turno de texto. |
-| ex_aws_auth | `~> 1.6`, opcional | 1.8.0 | test | Firma SigV4 en las pruebas de Bedrock. |
+| ex_aws_auth | `~> 1.6`, opcional | 1.9.0 | test | Firma SigV4 en las pruebas de Bedrock. |
 | req | `~> 0.7.4` | 0.7.5 | runtime | Opciones Finch que usa ReqLLM. Webhook usa el pipeline mínimo de Req y el transporte HTTP/1 existente sobre Mint para conservar las cabeceras privadas y conciliar el inicio del envío. |
 | finch | `~> 0.24` | 0.25.0 | runtime | Cierra la conexión HTTP/1 tras un error antes de devolverla al pool. |
-| mint / hpax | `~> 1.11` / `~> 1.1` | 1.11.0 / 1.1.0 | runtime | Tratamiento del receive timeout; se adoptan junto con Finch. El lock de una biblioteca no protege a sus consumidores. |
+| mint / hpax | `~> 1.11` / `~> 1.1 and >= 1.1.1` | 1.11.0 / 1.1.1 | runtime | Mint aún admite HPAX 1.1.0. El mínimo cubre CVE-2026-129527, CVE-2026-139970 y CVE-2026-144493. |
+| decimal | `~> 3.1.2 or ~> 3.2 and >= 3.2.1` | 3.2.1 | runtime | Uso directo en Tool.JSON y UsageLimits.Money. Sin Ecto, Zoi admite 2.x. El rango cubre [CVE-2026-32686](https://cna.erlef.org/cves/CVE-2026-32686.html), [CVE-2026-97853](https://cna.erlef.org/cves/CVE-2026-97853.html) y [CVE-2026-137152](https://cna.erlef.org/cves/CVE-2026-137152.html). |
 | jason | `~> 1.4` | 1.4.5 | runtime | — |
 | jsv | `~> 0.28.0` | 0.28.3 | runtime | Incluye la corrección GHSA-cvmg-hgv6-jqcp, admite IDNA 8 y ya cuenta la longitud en codepoints. |
 | idna | `~> 8.0`, opcional | 8.0.0 | transitiva vía JSV | CVE-2026-117678. JSV acepta versiones anteriores; el requisito opcional fija la resolución del consumidor cuando IDNA está en el grafo. |
 | ecto | `~> 3.14 and >= 3.14.3`, opcional | 3.15.0 | host | Reflexión, changesets y serialización de schemas de salida. Excluye las versiones afectadas por GHSA-cxjx-vmm2-qr8r. |
 | nx | `~> 0.5 or ~> 1.0`, opcional | 1.1.0 | host | Nx 0.5 incorpora los destinos explícitos `{:local, name}` y `{:distributed, name}` de `Nx.Serving.batched_run/2`. |
 | telemetry | `~> 1.0` | 1.4.3 | runtime | — |
-| plug | `~> 1.18`, opcional | 1.20.4 | host | Servidor MCP como Plug (Streamable HTTP); sólo compila si la aplicación trae Plug. |
+| plug | `~> 1.20 and >= 1.20.6`, opcional | 1.20.6 | host | MCP y SSE. Conserva los límites de CVE-2026-130409 y CVE-2026-135639. [1.20.6](https://github.com/elixir-plug/plug/blob/v1.20.6/CHANGELOG.md) mantiene el peso tras una comilla escapada. |
 | telemetry_metrics | `~> 1.1`, opcional | 1.2.0 | host | Definiciones de `ExAgent.Telemetry.metrics/0`; sólo compila si la aplicación lo trae. |
 | opentelemetry_api | `~> 1.5`, opcional | 1.5.1 | host | Instrumentación opt-in. |
 | opentelemetry | `~> 1.7`, opcional, `runtime: false` | 1.7.0 | host | Orden de compilación cuando el host aporta el SDK. |
@@ -31,7 +32,7 @@ paquetes Hex, sin dependencias Git o de path ni overrides.
 | opentelemetry_experimental | `~> 0.6.0` | 0.6.0 | test | SDK de métricas para las pruebas. |
 | opentelemetry_exporter | `~> 1.11.0` | 1.11.0 | test | OTLP nativo local; 1.11 corrige booleanos de spans/resources. |
 | oban | `~> 2.24`, opcional | 2.24.2 | host | Cola PostgreSQL para `Jobs.Durable`. |
-| igniter | `~> 0.8`, opcional, `runtime: false` | 0.9.0 | generadores | Instalador y generadores de chat, agentes y aprobaciones. |
+| igniter | `== 0.8.0 or ~> 0.8 and >= 0.8.4`, opcional, `runtime: false` | 0.9.0 | generadores | El núcleo y Ash excluyen 0.8.1 a 0.8.3 por [CVE-2026-82584](https://cna.erlef.org/cves/CVE-2026-82584.html). |
 | ecto_sql / postgrex | `~> 3.12` opcional / `~> 0.23.0` | 3.15.0 / 0.23.0 | host / test | Oban depende de Ecto SQL. El host aporta el Repo y su driver. |
 | stream_data | `~> 1.4` | 1.4.0 | test | Generación y reducción de secuencias de comandos para las propiedades de C7. |
 | ex_doc | `~> 0.40.4` | 0.40.5 | dev | Tooling de documentación. |
@@ -43,7 +44,7 @@ ReqLLM 1.32.0 exige `llm_db ~> 2026.11.4` y `zoi ~> 0.19.0`. Hex resuelve
 que upstream amplíe esos rangos. grpcbox 0.18.0 exige `gproc ~> 1.2.0` y
 excluye 1.3.0 en el grafo del exporter de test. Nx admite complex 1.1.0.
 El lock también incluye nimble_options 1.2.0, splode 0.3.3, toml 0.7.0,
-websockex 0.5.1 y tls_certificate_check 1.37.0.
+websockex 0.5.2 y tls_certificate_check 1.37.0.
 
 Con las dependencias de test ya compiladas, ejecuta desde la raíz
 `elixir test/support/without_ecto.exs`. En una VM nueva, la sonda compila
@@ -71,15 +72,26 @@ nombrando la dependencia optativa.
 
 Aplicaciones del repositorio con su propio grafo:
 
-- Dashboard fija JSV 0.28.3, llm_db 2026.11.6 y lazy_html 0.1.16 en pruebas.
-- Ash requiere 3.39.1 por las correcciones de autorización. Su lock resuelve
-  yaml_elixir 2.13.0.
-- `examples/approval_demo/start.exs` pide `phoenix_live_view ~> 1.2.14`, que
-  incluye la corrección de autorización
-  [GHSA-v4p7-3pm2-wq6c](https://github.com/phoenixframework/phoenix_live_view/security/advisories/GHSA-v4p7-3pm2-wq6c).
+- Dashboard y la demo de aprobación usan Phoenix 1.8.18 y LiveView 1.2.16.
+  Dashboard admite también las ramas corregidas de
+  [Phoenix](https://cna.erlef.org/cves/CVE-2026-121807.html) y
+  [LiveView](https://cna.erlef.org/cves/CVE-2026-144442.html). LiveView
+  admite también versiones de [Phoenix HTML](https://cna.erlef.org/cves/CVE-2026-117645.html)
+  con avisos. El requisito opcional del dashboard mantiene las ramas 3.3.5+
+  y 4.4.0+ corregidas. Las pruebas usan
+  [LazyHTML](https://cna.erlef.org/cves/CVE-2026-92106.html) desde 0.1.13.
+- La integración de Ash requiere 3.41.0 por las correcciones de autorización
+  en políticas de lectura, comprobaciones en ejecución y aislamiento por tenant.
+  Su lock resuelve Spark 2.7.12.
 - El consumidor de `gen-live` congela el grafo de Phoenix y Oban en
-  `test/fixtures/phx_skeleton/mix.lock.source`; comprueba el lock al preparar
-  el proyecto y registra su hash en el informe de ejecución.
+  `test/fixtures/phx_skeleton/mix.lock.source`. Comprueba el lock al preparar
+  el proyecto y registra su hash en el informe de ejecución. La plantilla
+  parte de Phoenix 1.8.18 con autenticación. Actualiza explícitamente
+  bcrypt_elixir a 4.0.0 y dns_cluster a 0.3.1 frente a los rangos que
+  generan `phx.gen.auth` y `phx.new`. También exige versiones corregidas
+  de [Swoosh](https://cna.erlef.org/cves/CVE-2026-54893.html),
+  [Postgrex](https://cna.erlef.org/cves/CVE-2026-66838.html), Phoenix HTML,
+  Igniter y LazyHTML. Estos cambios pertenecen al host de prueba.
 
 ## Política
 
@@ -99,6 +111,10 @@ Aplicaciones del repositorio con su propio grafo:
 - **Separación.** No mezclar una actualización con bump, tag o publicación. Las
   aplicaciones consumidoras tienen su propio lock (`mix deps.update exagent
   <paquetes>`); no se modifican desde este checkout.
+- Tras actualizar desde una copia sin `deps/`, ejecutar `mix deps.get`
+  antes de `mix deps.get --check-locked`. En el salto de 3.2.0 a 3.2.1
+  el primer comando completa los metadatos de compilación de WebSockex
+  0.5.2. Las versiones y las huellas ya estaban fijadas por la resolución.
 - «Versión actual» no significa «sin avisos»: el diagnóstico estricto se evalúa
   aparte (ver [verificación](verification.md)).
 
@@ -146,7 +162,7 @@ versión/commit).
 | **W-01a** | `jsv` · Tools | `0.28.1` (2026-11-30) | Se delegan `minLength` y `maxLength` a JSV. | `tool_validation_test.exs` prueba directamente JSV stock y el error público de la tool en draft-07 y 2020-12 con un acento combinante y un emoji. El mínimo publicado 0.28.0 ya cumple ambas cotas. | Retirada en 3.1.0 |
 | **W-01b** | `jsv` · Tools | `0.28.1` (2026-11-30) | Override de `uniqueItems` con equivalencia numérica en `lib/exagent/tool/validation_vocabulary.ex`. | En ambos drafts stock acepta `[1, 1.0]`, `[{"n":1}, {"n":1.0}]`, listas anidadas equivalentes y `[0, -0.0]`. Retirar `number_key/1` cuando JSV rechace los duplicados y conserve los enteros grandes distintos de la regresión. | Retenida |
 | **W-02** | Elixir `#14576` · Toolchain | Elixir `1.20` / OTP `29` | 18 filtros `MapSet` en `.dialyzer_ignore.exs` + 1 en `dashboard/.dialyzer_ignore.exs` | Automático: `bin/check-dialyzer` falla si un filtro queda sin uso al subir Elixir/OTP. | Vigilada |
-| **W-03** | OTP 28 · Toolchain | Elixir `1.18.4` / OTP `28` | 6 filtros exclusivos de `System.otp_release() == "28"` en `.dialyzer_ignore.exs` | Borrar el bloque `if` entero en cuanto `1.18`/OTP `28` salga de la matriz soportada. | Abierta |
+| **W-03** | OTP 28 · Toolchain | Elixir `1.18.4`, `1.19.7` y `1.20.0` con OTP 28 | Con Elixir 1.18 se aplican tres filtros de `MapSet` y cuatro de `Task.ref()` para tareas entregadas intactas por el supervisor (`RuntimeTask`, reconciler y Bus). En 1.19 solo quedan dos de `MapSet` y a partir de 1.20 ninguno. | Cada filtro exige una coincidencia de archivo, aviso y línea en `bin/check-dialyzer`. Borrar el bloque al retirar OTP 28 de la matriz soportada. | Abierta |
 | **W-04** | Propio · Toolchain | `3.1.0` | 9 filtros de ramas defensivas (`eval/scenario.ex`, `eval/simulator.ex`, `run/model_request.ex`, etc.) en `.dialyzer_ignore.exs` | Decidir una vez por filtro: eliminar rama inalcanzable o documentar como defensa deliberada. *(Los 3 `unknown_function` de `pubsub.ex` son diseño de dep opcional, no workaround.)* | Abierta |
 | **W-05** | `req_llm` · Modelos | `1.32.0` | El limitador conserva la captura de `Retry-After` para operaciones cuyo decoder pierde la cabecera, entre ellas Anthropic buffered. | `req_llm_timeout_test.exs` verifica la cabecera en Chat buffered (429 y 503) y streaming. Retirar la captura cuando la conserven también los decoders específicos. | Retirada la salvedad de OpenAI Chat |
 | **W-06** | `req_llm` + OTel `0.6` · Obs | `1.31.0` / `0.6.0` | `Observability.ReqLLM.Metrics` (adaptador de aridades y dimensiones acotadas) | Cuando el detector stock acepte el API OTel publicado, verificar `req_llm_metrics_test.exs` (con/sin SDK, cardinalidad, desconocidos) y retirar emisión duplicada con migración de candidata. | Abierta |
@@ -158,8 +174,9 @@ versión/commit).
 | **W-12** | `req_llm` · Modelos | `1.31.0` | Gemini: firma placeholder y borrado de `additionalProperties` (`models/req_llm/history_codec.ex:284,504`) | Cuando stock reenvíe IDs de llamada y conserve `additionalProperties` en Gemini, verificar loopback y live antes de retirar la salvedad. | Abierta |
 | **W-13** | `req_llm` · Modelos | `1.31.0` | Bedrock Converse limitado a `:text_v1` (colapsa claves y llamadas paralelas duplicadas); `:vllm` rechaza `:response_format` | Cuando stock conserve claves/llamadas distintas en Converse o admita `response_format` en `:vllm`, pasar loopback + P1/P2/P3 live antes de habilitar. | Abierta |
 | **W-14** | `opentelemetry_exporter` · Obs | `1.11.0` | `max_exporter_restarts`, recetas aisladas y `examples/otlp_transport/*` (retención de perfiles `httpc`/sockets) | Tras cambios de lifecycle upstream, repetir POST bloqueado + deadline + muerte del owner y medir perfiles/sockets/átomos; simplificar recetas si cierra limpio. | Abierta |
-| **W-15** | `jsv`/`finch` · Deps | `mix.exs` | Suelos defensivos directos en `mix.exs`: `idna ~> 8.0` (opcional), `mint ~> 1.11`, `hpax ~> 1.1` | Retirar cada suelo cuando el paquete intermedio (`jsv` o `finch`) declare ya ese mínimo seguro en Hex. | Vigilada |
-| **W-16** | `toml`, `websockex`, `gproc`, `jido_*` · Avisos/compat | `0.7.0` / `0.5.1` / `1.2.0` | Solo vigilancia (sin parches ni overrides en código; `grpcbox 0.18.0` fija `gproc ~> 1.2.0`; `jido_action 2.4.0` fija `zoi ~> 0.18.11`) | Adoptar release compatible en Hex cuando salga, pasar consumidores del TAR y borrar la nota resuelta. | Vigilada |
+| **W-15** | `jsv`/`finch`/`mint` · Deps | `mix.exs` | Requisitos defensivos de IDNA 8 (opcional), Mint 1.11 y HPAX 1.1.1 | Retirar cada requisito cuando el paquete intermedio declare ya ese mínimo seguro en Hex. | Vigilada |
+| **W-16** | `toml`, `websockex`, `gproc`, `jido_*` · Avisos/compat | `0.7.0` / `0.5.2` / `1.2.0` | WebSockex verifica TLS por defecto. `grpcbox 0.18.0` fija `gproc ~> 1.2.0` y `jido_action 2.4.0` fija `zoi ~> 0.18.11`. | Adoptar release compatible en Hex cuando salga, pasar consumidores del TAR y borrar la nota resuelta. | Vigilada |
+| **W-17** | `plug` · MCP | `1.20.6` | `Server.Plug` separa los rangos de `Accept` sin dividir parámetros entrecomillados; Plug procesa cada tipo y sus parámetros. | Cuando `Plug.Conn.Utils.list/1` respete las comas entre comillas y los escapes, usarlo directamente y repetir `mcp/server_plug_test.exs`. | Retenida |
 
 Los contratos propios de ExAgent (puerta R1.2 de sobre de argumentos,
 validación local JSV/Ecto, límites de retención posdecodificación y

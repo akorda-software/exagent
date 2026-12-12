@@ -4,7 +4,7 @@ defmodule ExAgent.MixProject do
   use Mix.Project
 
   @source_url "https://github.com/akorda-software/exagent"
-  @version "3.2.0"
+  @version "3.2.1"
 
   def project do
     [
@@ -104,7 +104,8 @@ defmodule ExAgent.MixProject do
 
   defp deps do
     [
-      {:igniter, "~> 0.8", optional: true, runtime: false},
+      # CVE-2026-82584 affects only Igniter 0.8.1 through 0.8.3.
+      {:igniter, "== 0.8.0 or ~> 0.8 and >= 0.8.4", optional: true, runtime: false},
       {:req_llm, "~> 1.32.0"},
       # Sign the offline Bedrock qualification requests with ReqLLM's IAM backend.
       {:ex_aws_auth, "~> 1.6", only: :test, optional: true},
@@ -113,7 +114,10 @@ defmodule ExAgent.MixProject do
       # Decoder floors protect library consumers too; dependency lockfiles do
       # not constrain the applications that depend on a published Hex package.
       {:mint, "~> 1.11"},
-      {:hpax, "~> 1.1"},
+      {:hpax, "~> 1.1 and >= 1.1.1"},
+      # Without Ecto, Zoi also admits Decimal 2.x. Keep the 3.1.2 fixes
+      # and exclude 3.2.0, which has a separate advisory.
+      {:decimal, "~> 3.1.2 or ~> 3.2 and >= 3.2.1"},
       {:jason, "~> 1.4"},
       {:jsv, "~> 0.28.0"},
       # JSV also accepts older IDNA versions. Constrain consumer resolution
@@ -127,7 +131,8 @@ defmodule ExAgent.MixProject do
       {:telemetry, "~> 1.0"},
       # Optional host integrations: the MCP server Plug and Telemetry.Metrics
       # definitions compile only when the application brings these packages.
-      {:plug, "~> 1.18", optional: true},
+      # MCP needs media_type/1 to preserve q after escaped quotes in parameters.
+      {:plug, "~> 1.20 and >= 1.20.6", optional: true},
       {:telemetry_metrics, "~> 1.1", optional: true},
       # Instrumentation is opt-in; the application owns its SDK and exporter.
       {:opentelemetry_api, "~> 1.5", optional: true},

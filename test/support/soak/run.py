@@ -102,7 +102,15 @@ def configure_host(work):
     anchor = "name: ChatHost.Agents.Conversations,"
     if source.count(anchor) != 1:
         raise RuntimeError("Cannot find the generated Conversations child.")
-    application.write_text(source.replace(anchor, anchor + " registry: :global, idle_timeout: 20_000,"))
+    source = source.replace(anchor, anchor + " registry: :global, idle_timeout: 20_000,")
+    # The controller owns the scripted model receipts. Let it reconcile
+    # them before a generated chat's default policy can cancel the run.
+    recovery = "actor: :system,"
+    if source.count(recovery) != 1:
+        raise RuntimeError("Cannot find the generated chat recovery child.")
+    application.write_text(source.replace(
+        recovery, recovery + " policy: ExAgent.Continuation.Recovery.Policy.default(model: :leave),"
+    ))
     worker = host / "lib/chat_host/agents/billing/refunds/worker.ex"
     source = worker.read_text()
     start, end = "  defp record_receipt(key, reference) do", "  defp dump_model("
@@ -115,6 +123,10 @@ def configure_host(work):
     before = before.replace("&record_receipt/2", "&Soak.Effect.write/2").replace(
         "&lookup_receipt/1", "&Soak.Effect.lookup/1"
     )
+    model = "Background.agent(reconcile: &Soak.Effect.lookup/1)"
+    if before.count(model) != 1:
+        raise RuntimeError("Cannot find the generated job's scripted model.")
+    before = before.replace(model, model + " |> Soak.Model.track()")
     worker.write_text(before + end + after)
     shutil.copyfile(work / "soak/host.exs", host / "lib/soak_host.ex")
 

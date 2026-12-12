@@ -3,6 +3,17 @@ defmodule ExAgent.UsageCacheHitRatioTest do
 
   alias ExAgent.Message.Usage
 
+  test "ratios use the same aliases and priority as the ledger" do
+    for details <- [
+          %{cached_tokens: 10, cache_creation_tokens: 15},
+          %{"cached_input" => 10, "cache_creation" => 15},
+          %{"cached_tokens" => 10, "cache_read_input_tokens" => 70, "cache_creation_tokens" => 15}
+        ] do
+      report = %{usage("exclusive_cache", 75, 0, 0) | details: details}
+      assert Usage.cache_hit_ratio(report) == {:ok, 0.1}
+    end
+  end
+
   test "ratios use the reported inclusive or exclusive input denominator" do
     assert Usage.cache_hit_ratio(usage("inclusive", 100, 40, 10)) == {:ok, 0.4}
     assert Usage.cache_hit_ratio(usage("exclusive_cache", 50, 40, 10)) == {:ok, 0.4}

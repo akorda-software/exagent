@@ -122,7 +122,12 @@ defmodule ExAgent.Classifier do
 
   @doc "Classify one input with the classifier's deadline and rate limiter."
   @spec classify(t(), input()) :: outcome()
-  def classify(%__MODULE__{} = classifier, input), do: execute(classifier, input, nil, :direct)
+  def classify(%__MODULE__{} = classifier, input),
+    do: classify_until(classifier, input, :infinity)
+
+  @doc false
+  def classify_until(%__MODULE__{} = classifier, input, deadline),
+    do: execute(classifier, input, nil, :direct, nil, deadline)
 
   @doc """
   Build a blocking input, stream, output, tool-input or tool-output guard. Set
@@ -298,9 +303,9 @@ defmodule ExAgent.Classifier do
   def classify_guard(_, _, %ExecutionScope{}), do: error(:cassette_unsupported)
   def classify_guard(_, _, _), do: error(:execution_scope_required)
 
-  defp execute(classifier, input, scope, mode, agent \\ nil) do
-    deadline =
-      min((scope && scope.deadline) || :infinity, CallTimeout.deadline(classifier.timeout))
+  defp execute(classifier, input, scope, mode, agent \\ nil, deadline \\ :infinity) do
+    deadline = min(deadline, (scope && scope.deadline) || :infinity)
+    deadline = min(deadline, CallTimeout.deadline(classifier.timeout))
 
     with {:ok, input} <- normalize_input(input, classifier.max_input_bytes),
          :ok <- ready(scope, deadline),
@@ -389,7 +394,7 @@ defmodule ExAgent.Classifier do
         Budget.finish(spend, usage, match?({:ok, _}, outcome), nil)
 
         case record_usage(scope, id, usage) do
-          :ok -> settled(outcome, quota)
+          :ok -> settled(outcome, quota, deadline)
           {:error, reason} -> error(reason, usage)
         end
       else
@@ -414,24 +419,21 @@ defmodule ExAgent.Classifier do
 
   defp token_total(nil), do: nil
 
-  defp settled({:ok, result}, {:error, :deadline_exceeded}),
-    do: error(:deadline_exceeded, result.usage)
+  # A completed task can already be in the caller's mailbox when it gets
+  # scheduled again. Settle its usage, but never act on an expired decision.
+  defp settled({:ok, result} = outcome, quota, deadline) do
+    if quota == {:error, :deadline_exceeded} or CallTimeout.remaining(deadline) == 0,
+      do: error(:deadline_exceeded, result.usage),
+      else: outcome
+  end
 
-  defp settled(outcome, _), do: outcome
+  defp settled(outcome, _, _), do: outcome
 
   defp invoke(classifier, input, deadline) do
-    task = RuntimeTask.start(fn -> call_adapter(classifier, input, deadline) end)
-
-    case Task.yield(task, CallTimeout.remaining(deadline)) do
-      {:ok, outcome} ->
-        outcome
-
-      {:exit, _} ->
-        unconfirmed()
-
-      nil ->
-        Task.shutdown(task, :brutal_kill)
-        unconfirmed()
+    case RuntimeTask.run_until(deadline, fn -> call_adapter(classifier, input, deadline) end) do
+      {:ok, outcome} -> outcome
+      {:exit, _} -> unconfirmed()
+      :timeout -> unconfirmed()
     end
   end
 
@@ -454,11 +456,12 @@ defmodule ExAgent.Classifier do
     _, _ -> unconfirmed()
   end
 
-  defp normalize_outcome({:ok, %Result{} = result}, labels) do
-    {usage, error} = normalize_usage(result.usage)
+  defp normalize_outcome({:ok, %Result{usage: report} = result}, labels) do
+    {usage, error} = normalize_usage(report)
 
     cond do
       error -> error(error, usage)
+      not result_fields?(result) -> error(:invalid_response, usage)
       not Map.has_key?(labels, result.label) -> error(:invalid_response, usage)
       not confidence?(result.confidence) -> error(:invalid_response, usage)
       true -> {:ok, %{result | label: Retention.detach_slices(result.label), usage: usage}}
@@ -485,6 +488,11 @@ defmodule ExAgent.Classifier do
   end
 
   defp normalize_outcome(_, _), do: error(:invalid_response, Usage.qualify(nil))
+
+  defp result_fields?(result) do
+    map_size(result) == map_size(%Result{label: nil, usage: nil}) and
+      Map.has_key?(result, :label) and Map.has_key?(result, :confidence)
+  end
 
   defp normalize_usage(nil), do: {Usage.qualify(nil), nil}
 

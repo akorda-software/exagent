@@ -14,6 +14,9 @@ defmodule ExAgent.Runtime do
 
   Version 1 maps evolve by adding keys. Start timestamps in index entries and
   current runs use Unix milliseconds. Byte counts use Erlang external size.
+  Use these queries for diagnostics. OTP status summaries omit application
+  metadata keys and shared state. Raw process inspection and host-provided
+  logs remain privileged operations.
   """
   alias ExAgent.{Event, Options}
   alias ExAgent.Runtime.Index

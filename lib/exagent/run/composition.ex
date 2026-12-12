@@ -250,7 +250,7 @@ defmodule ExAgent.Run.Composition do
   def run_composition_step(writer, definition, step_id, opts) do
     alias ExAgent.Continuation.Writer
 
-    case Writer.step_descriptor(writer, definition, step_id) do
+    case Writer.step_descriptor(writer, definition, step_id, opts[:deadline]) do
       {:ok, descriptor} ->
         try do
           opts =

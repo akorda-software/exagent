@@ -885,11 +885,7 @@ defmodule ExAgent.Observability.OpenTelemetry do
     available = Usage.available_measurements(usage)
     attrs = Map.put(attrs, "exagent.accounting.quality", metadata.usage_quality)
 
-    input =
-      if Map.has_key?(available, :input_tokens) and
-           (usage_input_semantics(usage, model) != "exclusive_cache" or
-              match?(%{cache_read_tokens: _, cache_write_tokens: _}, available)),
-         do: input_tokens(usage, model)
+    input = input_tokens(available, usage_input_semantics(usage, model))
 
     Metrics.record(:exagent, :"gen_ai.client.inference.operation.input_tokens", input, attrs)
 
@@ -916,7 +912,7 @@ defmodule ExAgent.Observability.OpenTelemetry do
 
     case operation.kind do
       :embeddings ->
-        input = if is_map_key(counts, :input_tokens), do: input_tokens(usage, nil)
+        input = input_tokens(counts, usage_input_semantics(usage, nil))
 
         attributes(operation, Map.put(attrs, "gen_ai.usage.input_tokens", input))
 
@@ -968,24 +964,23 @@ defmodule ExAgent.Observability.OpenTelemetry do
   end
 
   defp model_usage_attributes(usage, model) do
-    details = if match?(%Usage{}, usage), do: usage.details, else: %{}
+    # Spans retain qualified partial counts. Metrics use only fully available
+    # measurements. Both use the same aliases and cache semantics as the ledger.
+    counts = Usage.known_measurements(usage)
+    semantics = usage_input_semantics(usage, model)
+    quality = Usage.qualify(usage).accounting["quality"]
 
     %{
-      "gen_ai.usage.input_tokens" => input_tokens(usage, model),
+      "gen_ai.usage.input_tokens" => input_tokens(counts, semantics),
       "exagent.usage.reported_input_tokens" =>
-        if(usage && Usage.qualify(usage).accounting["quality"] == "reported",
-          do: token(usage.input_tokens)
-        ),
+        if(quality == "reported", do: counts[:input_tokens]),
       "exagent.usage.normalized_input_tokens" =>
-        if(usage && Usage.qualify(usage).accounting["quality"] == "normalized",
-          do: token(usage.input_tokens)
-        ),
-      "exagent.usage.input_tokens_semantics" => usage_input_semantics(usage, model),
-      "gen_ai.usage.output_tokens" => if(usage, do: token(usage.output_tokens)),
-      "gen_ai.usage.cache_read.input_tokens" =>
-        detail(details, [:cached_tokens, :cache_read_input_tokens]),
-      "gen_ai.usage.cache_write.input_tokens" => detail(details, [:cache_creation_input_tokens]),
-      "gen_ai.usage.reasoning.output_tokens" => detail(details, [:reasoning_tokens])
+        if(quality == "normalized", do: counts[:input_tokens]),
+      "exagent.usage.input_tokens_semantics" => semantics,
+      "gen_ai.usage.output_tokens" => counts[:output_tokens],
+      "gen_ai.usage.cache_read.input_tokens" => counts[:cache_read_tokens],
+      "gen_ai.usage.cache_write.input_tokens" => counts[:cache_write_tokens],
+      "gen_ai.usage.reasoning.output_tokens" => counts[:reasoning_tokens]
     }
   end
 
@@ -1013,7 +1008,7 @@ defmodule ExAgent.Observability.OpenTelemetry do
          %Usage{accounting: %{"source" => source, "input_semantics" => semantics}},
          _
        )
-       when source != "model", do: semantics
+       when source != "model" or semantics != "unknown", do: semantics
 
   defp usage_input_semantics(_, model), do: input_semantics(model)
 
@@ -1021,26 +1016,13 @@ defmodule ExAgent.Observability.OpenTelemetry do
 
   defp input_semantics(_), do: "provider_reported"
 
-  defp input_tokens(%Usage{input_tokens: input, details: details} = usage, model)
-       when is_integer(input) do
-    case usage_input_semantics(usage, model) do
-      "exclusive_cache" ->
-        read = detail(details, [:cache_read_input_tokens, :cached_tokens])
-        write = detail(details, [:cache_creation_input_tokens])
+  defp input_tokens(%{input_tokens: input}, "inclusive"), do: input
 
-        if usage.accounting && usage.accounting["source"] != "model" do
-          if is_integer(read) and is_integer(write), do: input + read + write
-        else
-          input + (read || 0) + (write || 0)
-        end
-
-      "inclusive" ->
-        input
-
-      _ ->
-        nil
-    end
-  end
+  defp input_tokens(
+         %{input_tokens: input, cache_read_tokens: read, cache_write_tokens: write},
+         "exclusive_cache"
+       ),
+       do: input + read + write
 
   defp input_tokens(_, _), do: nil
 
@@ -1399,13 +1381,6 @@ defmodule ExAgent.Observability.OpenTelemetry do
     })
   end
 
-  defp detail(details, keys) when is_map(details) do
-    Enum.find_value(keys, fn key ->
-      token(Map.get(details, key, Map.get(details, Atom.to_string(key))))
-    end)
-  end
-
-  defp detail(_, _), do: nil
   defp token(value) when is_integer(value) and value >= 0, do: value
   defp token(_), do: nil
   defp number(value) when is_number(value) and value >= 0, do: value

@@ -486,6 +486,55 @@ defmodule ExAgent.JobsTest do
     assert {:ok, [%{id: ^c}]} = Jobs.list(jobs)
   end
 
+  test "an evicted job's ID stays reserved until its notifier exits" do
+    store = jobs(max_running: 1, max_finished: 1)
+    test = self()
+    id = "still-notifying"
+
+    notify = fn %Job{id: ^id} ->
+      send(test, {:notifying, self()})
+      receive do: (:release -> :ok)
+    end
+
+    assert {:ok, _} = Jobs.start(store, "previous", fn -> "old" end, id: id, notify: notify)
+    assert_receive {:notifying, notifier}, 1_000
+
+    assert {:ok, %{id: other}} = Jobs.start(store, "other", fn -> "other" end)
+    assert {:ok, %{status: :succeeded}} = Jobs.wait(store, other, 1_000)
+    assert {:error, :not_found} = Jobs.status(store, id)
+    assert {:retained, :job_delivery_unconfirmed} = Jobs.erase_job(store, id)
+
+    work = fn ->
+      send(test, :started)
+      "new"
+    end
+
+    try do
+      assert {:error, :job_id_in_use} = Jobs.start(store, "new", work, id: id)
+      token = make_ref()
+
+      assert {:error, :job_id_in_use} =
+               Jobs.start_watched(store, "new", work, self(), token, [id: id], 1_000, nil)
+
+      assert_received {:exagent_job_rejected, ^token, :job_id_in_use}
+      refute_received :started
+    after
+      send(notifier, :release)
+    end
+
+    assert {:ok, %{id: ^id}} =
+             await_value(fn ->
+               case Jobs.start(store, "new", work, id: id) do
+                 {:error, :job_id_in_use} -> nil
+                 result -> result
+               end
+             end)
+
+    assert {:ok, %{result: "new"}} = Jobs.wait(store, id, 1_000)
+    assert_received :started
+    refute_received :started
+  end
+
   test "blocked notifications limit only jobs that request notification" do
     jobs = jobs(max_running: 1, max_finished: 1)
     owner = self()

@@ -116,9 +116,9 @@ before retrying.
 
 ### Recover a turn admission after losing the reply
 
-When a browser or worker retries after a timeout, pass an idempotency key from
-`Server.new_admission_key/1` so the exact same logical turn is never submitted
-twice:
+Before a browser or worker submits a turn, persist its input together with an
+idempotency key from `Server.new_admission_key/1`, and reuse both on every
+retry while the receipt remains valid:
 
 ```elixir
 turn = %{
@@ -128,9 +128,9 @@ turn = %{
 }
 ```
 
-Submit with `idempotency_key: turn.key`, and if you receive
+Submit with `idempotency_key: turn.key`; if you receive
 `{:error, {:delivery_unconfirmed, _}}`, look up the stored receipt with
-`Server.receipt/2` instead of minting a fresh key:
+`Server.receipt/2` rather than minting a fresh key:
 
 ```elixir
 alias ExAgent.{Conversations, Server}
@@ -148,6 +148,18 @@ case Conversations.call(manager, conversation, submit) do
     reply
 end
 ```
+
+An `:admitted` receipt reserves both the request and run IDs. If a
+continuation-backed Server loses its owner after committing that receipt but
+before creating the run record, retrying with the same key, input and mode
+against the same scoped Store returns the existing receipt without starting a
+second run or backfilling the gap — correlate the run ID against your events
+and continuation journal, as a missing run may still be in flight.
+
+Without continuations, admission receipts live only in the Server process
+(even when snapshots are persisted). After an owner crash, reconcile the
+original turn before resubmitting, since a new owner can execute the same input
+again. See [admission recovery by Store type](migration.md#recover-a-turn-admission).
 
 ### Read conversation events on demand
 
@@ -465,7 +477,10 @@ when starting the store:
 - **Status & submission tools:** opted-in hosts must handle `:queued` in
   `%ExAgent.Jobs.Job{}` snapshots (and `"queued"` in `Jobs.background/2` /
   `Jobs.agent_tool/1` results). Notification slots are reserved at admission, so
-  an exhausted notification pool still returns `:busy`.
+  an exhausted notification pool still returns `:busy`. Because a notification
+  callback can outlive the finished result, reusing that job's explicit ID
+  while its callback is still running returns `{:error, :job_id_in_use}`, even
+  if the result has already been evicted from history.
 - **Single deadline from admission:** the job timeout and `started_at` begin at
   admission and cover both FIFO wait and execution. Waiting jobs retain their
   closures until dispatch, cancellation, or timeout.

@@ -706,6 +706,8 @@ defmodule ExAgent.ReqLLMProfilesTest do
 
       initial = input("previous question", "original instructions")
       assert {:ok, response, _} = direct(model, [initial])
+      refute Map.has_key?(response.continuation["message_metadata"], "anthropic_content_blocks")
+      refute Map.has_key?(response.continuation["message_metadata"], "anthropic_content_snapshot")
       assert {:ok, [initial, response]} = Message.from_json(Message.to_json([initial, response]))
 
       followup = input("next question")

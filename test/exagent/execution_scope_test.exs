@@ -724,6 +724,37 @@ defmodule ExAgent.ExecutionScopeTest do
     assert_raise ArgumentError, fn -> CostGuard.estimator(%{input_per_1k_cents: -1}) end
   end
 
+  test "qualified counts still need to be nonnegative for flat pricing" do
+    price = CostGuard.estimator(%{input_per_1k_cents: 250, output_per_1k_cents: 250})
+    reported = Usage.qualify(usage(1, 1))
+    assert price.(%{reported | input_tokens: -1}) == :unknown
+    assert price.(%{reported | output_tokens: -1}) == :unknown
+  end
+
+  test "a pricing overflow keeps a subtotal and blocks tools over budget" do
+    owner = self()
+    tool = Tool.new(name: "effect", takes_ctx: false, call: fn _ -> send(owner, :effect) end)
+    call = %Part.ToolCall{tool_name: "effect", tool_call_id: "wide", args: %{}}
+    limits = %UsageLimits{accounting: :estimated, request_limit: 2, max_budget_cents: 1}
+    estimate = CostGuard.estimator(%{input_per_1k_cents: 1.0e308, output_per_1k_cents: 1.0e308})
+
+    for tokens <- [1, 1_000] do
+      assert {:partial, price} = estimate.(usage(tokens, tokens))
+      assert price > limits.max_budget_cents
+
+      model = %TestModel{script: [{:tool_calls, [call]}, "done"], usage: usage(tokens, tokens)}
+      agent = ExAgent.new(model: model, tools: [tool], usage_limits: limits)
+
+      assert {:error,
+              %RunError{
+                reason: {:usage_limit_exceeded, :budget_cents, ^price},
+                partial: %{request_count: 1, tool_calls: 0}
+              }} = ExAgent.run(agent, "go", estimate_cost: estimate)
+
+      refute_received :effect
+    end
+  end
+
   test "a flat tariff quotes the priced tokens when the other direction has no rate" do
     input = CostGuard.estimator(%{input_per_1k_cents: 250})
     output = CostGuard.estimator(%{output_per_1k_cents: 250})

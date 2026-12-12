@@ -360,6 +360,28 @@ defmodule ExAgent.ContinuationModelRecoveryTest do
       refute_received :receipt
     end
 
+    for rejected <- [
+          %{response | payload_omitted: ExAgent.Retention.marker(:response, 5000, 1000)},
+          %{response | parts: [%{call | metadata: nil}]},
+          %{response | parts: [Map.delete(call, :tool_call_id)]},
+          %{response | parts: [call | :improper]},
+          Map.delete(response, :finish_reason)
+        ] do
+      assert {:error, :invalid_model_reconciliation} =
+               Continuation.reconcile_model(
+                 store,
+                 config.id,
+                 effect_id,
+                 %{evidence | response: rejected},
+                 opts
+               )
+
+      assert {:ok, %{status: :uncertain, record: ^record}} =
+               Continuation.get(store, config.id, diagnostics: true)
+
+      refute_received :receipt
+    end
+
     for ids <- [[nil], ["duplicate", "duplicate"], [String.duplicate("a", 513)], [:atom]] do
       parts = Enum.map(ids, &%{call | tool_call_id: &1})
       invalid = %{evidence | response: %{response | parts: parts}}

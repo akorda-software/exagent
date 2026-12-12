@@ -160,6 +160,25 @@ defmodule ExAgent.SequenceRunTest do
     refute_receive {:writer, _}
   end
 
+  test "mapped step inputs are detached from mapper and record buffers", c do
+    sequence =
+      map_second(c.definition, fn _, _ ->
+        {:ok, binary_part(:binary.copy("a", 2_200_000), 100, 110)}
+      end)
+
+    assert {:ok, result} = Composition.run(sequence, "initial", continuation: c.config)
+
+    assert {:ok, inspected} =
+             Composition.resume(sequence, result.continuation, continuation: c.config)
+
+    assert inspected == result
+
+    for %{steps: [_, mapped, _]} <- [result, inspected] do
+      assert mapped.input == String.duplicate("a", 110)
+      assert :binary.referenced_byte_size(mapped.input) == byte_size(mapped.input)
+    end
+  end
+
   @tag :tmp_dir
   test "completed public result equals fresh VM inspection from JSON with all callbacks forbidden",
        c do
@@ -697,14 +716,20 @@ defmodule ExAgent.SequenceRunTest do
       ExAgent.Tool.new(
         name: "deploy",
         takes_ctx: false,
-        call: fn _ -> send(owner, :deployed) && "ok" end
+        call: fn _ ->
+          send(owner, :deployed)
+          "ok"
+        end
       )
 
     call = fn name, id, args ->
       {:tool_calls, [%Part.ToolCall{tool_name: name, tool_call_id: id, args: args}]}
     end
 
-    projected = fn _, _ -> send(owner, :projected_io) && "A output" end
+    projected = fn _, _ ->
+      send(owner, :projected_io)
+      "A output"
+    end
 
     cases = [
       {"projection",
@@ -767,7 +792,176 @@ defmodule ExAgent.SequenceRunTest do
     refute_receive {:io, "B", _}
   end
 
-  test "late nonpreemptible mapping cannot reset the root deadline or attach B", c do
+  defp map_second(definition, mapper) do
+    steps =
+      List.update_at(definition.steps, 1, &Map.merge(&1, %{input_version: "1", input: mapper}))
+
+    Composition.new(id: definition.id, version: definition.version, steps: steps)
+  end
+
+  test "an expired step cannot call its input mapper", c do
+    owner = self()
+
+    sequence =
+      map_second(c.definition, fn _, _ ->
+        send(owner, :mapped_after_expiry)
+        {:ok, "late"}
+      end)
+
+    assert {:error, %RunError{reason: :deadline_exceeded, partial: result}} =
+             Composition.run(sequence, "initial",
+               continuation: c.config,
+               step_options: %{"B" => [deadline: System.monotonic_time(:millisecond) - 1]}
+             )
+
+    assert Enum.map(result.steps, & &1.status) == [:succeeded, :not_started, :not_started]
+    refute_received :mapped_after_expiry
+    refute_received {:io, "B", _}
+  end
+
+  test "a late mapper cannot issue a ticket for a different revision or a closed claim" do
+    alias ExAgent.Continuation.Writer.Workflow
+
+    for {revision, status} <- [{8, "claimed"}, {7, "cancelled"}] do
+      ref = make_ref()
+      target = %{revision: 7, deadline: nil}
+      callback = %{from: {self(), ref}, target: target, timer: nil}
+      record = %{"revision" => revision, "execution" => %{"state" => status}}
+      state = %{record: record, lease: nil, step_ticket: nil, workflow_callback: callback}
+
+      assert Workflow.finish_callback(state, {:ok, "old input"}) == %{
+               state
+               | workflow_callback: nil
+             }
+
+      assert_received {^ref, {:error, :composition_step_unavailable}}
+    end
+  end
+
+  @tag :wall_clock
+  test "the Writer keeps renewing its lease while a pure mapper is working", c do
+    owner = self()
+
+    sequence =
+      map_second(c.definition, fn _, outputs ->
+        send(owner, {:hold, self()})
+        receive do: (:proceed -> {:ok, outputs["A"]})
+      end)
+
+    config = %{c.config | lease_ms: 1_000}
+    task = Task.async(fn -> Composition.run(sequence, "initial", continuation: config) end)
+    assert_receive {:writer, writer}, 2_000
+    assert_receive {:hold, mapper}, 2_000
+    {:ok, before} = Store.load_record(c.store, :agent, "run")
+
+    try do
+      # A cancelled timer from an earlier step may still be in the mailbox.
+      send(writer, {:timeout, make_ref(), :workflow_callback})
+      assert {:ok, _} = GenServer.call(writer, :attempt_deadline, 500)
+      assert Process.alive?(mapper)
+
+      assert Enum.any?(1..150, fn _ ->
+               Process.sleep(10)
+               {:ok, after_renewal} = Store.load_record(c.store, :agent, "run")
+               assert after_renewal["revision"] == before["revision"]
+               after_renewal["execution"]["lease_until"] > before["execution"]["lease_until"]
+             end)
+    after
+      send(mapper, :proceed)
+    end
+
+    assert {:ok, %{status: :succeeded}} = Task.await(task)
+    assert_received {:io, "B", _}
+    refute_received {:io, "B", _}
+  end
+
+  @tag :wall_clock
+  test "a blocked mapper stops on the step deadline and keeps the confirmed prefix", c do
+    owner = self()
+
+    sequence =
+      map_second(c.definition, fn _, _ ->
+        send(owner, {:hold, self()})
+        receive do: (:proceed -> {:ok, "too late"})
+      end)
+
+    deadline = System.monotonic_time(:millisecond) + 600
+
+    task =
+      Task.async(fn ->
+        Composition.run(sequence, "initial",
+          continuation: c.config,
+          step_options: %{"B" => [deadline: deadline]}
+        )
+      end)
+
+    assert_receive {:hold, mapper}, 1_000
+    ref = Process.monitor(mapper)
+
+    try do
+      assert_receive {:DOWN, ^ref, :process, ^mapper, _}, 2_000
+      assert {:error, %RunError{reason: :deadline_exceeded, partial: result}} = Task.await(task)
+      assert result.error_step_id == "B" and result.error_phase == :prepare
+      assert Enum.map(result.steps, & &1.status) == [:succeeded, :not_started, :not_started]
+      assert result.request_count == 1
+      refute_received {:io, "B", _}
+    after
+      send(mapper, :proceed)
+    end
+  end
+
+  test "losing a mapper leaves the previous result intact without admitting B", c do
+    sequence = map_second(c.definition, fn _, _ -> Process.exit(self(), :kill) end)
+
+    assert {:error,
+            %RunError{reason: {:callback_failed, :mapping, :worker_exit}, partial: result}} =
+             Composition.run(sequence, "initial", continuation: c.config)
+
+    assert result.error_phase == :mapping
+    assert result.request_count == 1
+    assert Enum.map(result.steps, & &1.status) == [:succeeded, :not_started, :not_started]
+    refute_received {:io, "B", _}
+  end
+
+  @tag :wall_clock
+  test "a cancelled sequence stops its mapper when the lease is lost", c do
+    owner = self()
+
+    sequence =
+      map_second(c.definition, fn _, _ ->
+        send(owner, {:hold, self()})
+        receive do: (:proceed -> {:ok, "cancelled"})
+      end)
+
+    config = %{c.config | lease_ms: 1_000}
+    task = Task.async(fn -> Composition.run(sequence, "initial", continuation: config) end)
+    assert_receive {:hold, mapper}, 2_000
+    ref = Process.monitor(mapper)
+
+    try do
+      {:ok, before} = Store.load_record(c.store, :agent, "run")
+
+      assert {:ok, %{status: :cancelled, revision: revision}} =
+               Continuation.decide(c.store, "run", :cancel,
+                 record_id: before["record_id"],
+                 revision: before["revision"],
+                 operation_id: "cancel-mapper",
+                 actor: "host",
+                 authorize: fn actor, _, _ -> {:ok, actor} end
+               )
+
+      assert_receive {:DOWN, ^ref, :process, ^mapper, _}, 2_000
+      assert {:error, %RunError{reason: :cancelled, partial: result}} = Task.await(task)
+      assert result.continuation.revision == revision
+      assert Enum.map(result.steps, & &1.status) == [:succeeded, :not_started, :not_started]
+      assert result.request_count == 1
+      refute_received {:io, "B", _}
+    after
+      send(mapper, :proceed)
+    end
+  end
+
+  test "late mapping cannot reset the root deadline or attach B", c do
     owner = self()
     deadline = System.monotonic_time(:millisecond) + 1_500
 
@@ -1507,11 +1701,12 @@ defmodule ExAgent.SequenceRunTest do
       scope = scope_owned_by(runner)
       scope_ref = Process.monitor(scope)
 
-      model =
+      worker =
         case c.stage do
           :after_a ->
-            assert_receive {:held_mapping, ^writer}, 2_000
-            nil
+            assert_receive {:held_mapping, pid}, 2_000
+            refute pid == writer
+            {pid, Process.monitor(pid)}
 
           :input_b ->
             assert_receive {:held_input, ^writer}, 2_000
@@ -1528,8 +1723,8 @@ defmodule ExAgent.SequenceRunTest do
       assert_receive {:DOWN, ^writer_ref, :process, ^writer, _}
       assert_receive {:DOWN, ^scope_ref, :process, ^scope, _}
 
-      if model do
-        {pid, ref} = model
+      if worker do
+        {pid, ref} = worker
         assert_receive {:DOWN, ^ref, :process, ^pid, _}
       end
 

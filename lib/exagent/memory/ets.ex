@@ -47,6 +47,9 @@ defmodule ExAgent.Memory.ETS do
   end
 
   @impl GenServer
+  def format_status(status), do: ExAgent.Runtime.format_status(status, :redacted)
+
+  @impl GenServer
   def init(name) do
     table = :ets.new(name, [:set, :protected, :named_table, read_concurrency: true])
     {:ok, table}

@@ -9,7 +9,7 @@ defmodule ExAgent.Coordination.Result do
   """
   alias ExAgent.Continuation.{Retry, ScopeLedger, ToolEvidence}
   alias ExAgent.Message.Usage
-  alias ExAgent.UsageCoverage
+  alias ExAgent.{Retention, UsageCoverage}
   alias ExAgent.Message.Part.ToolReturn
 
   defstruct [
@@ -203,7 +203,9 @@ defmodule ExAgent.Coordination.Result do
       error_phase: phase
     }
 
-    result = struct!(result, UsageCoverage.project(usage))
+    # A step can be a small slice of a callback's buffer or the entire
+    # serialized journal. Share equal slices across the projected steps.
+    result = result |> struct!(UsageCoverage.project(usage)) |> Retention.detach_slices()
 
     result =
       if phase == :execute ||

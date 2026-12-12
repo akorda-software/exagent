@@ -65,6 +65,11 @@ defmodule ExAgent.Coordination.Actor do
   receives `:directive_failed` once and the runtime retries the entry with a
   backoff from 1 s up to 60 s. `{:cancel_timer, tag}` removes it.
 
+  An actor can have 128 live timers. A malformed timer directive reports
+  `:directive_failed` with reason `:invalid_timer`. An existing timer under
+  the same tag stays armed. A checkpoint must contain at most 128 calendar
+  entries with distinct tags.
+
       defmodule MyApp.CounterActor do
         @behaviour ExAgent.Coordination.Actor
         @impl true
@@ -147,7 +152,6 @@ defmodule ExAgent.Coordination.Actor do
   @callback terminate(term(), term()) :: term()
   @optional_callbacks validate: 1, terminate: 2
 
-  @max_timers 128
   @cron_retry_ms 1_000
   @cron_retry_max_ms 60_000
 
@@ -661,9 +665,9 @@ defmodule ExAgent.Coordination.Actor do
   def handle_info(:actor_jobs_drained, %{idle_timer: nil} = state),
     do: {:noreply, renew_idle(state)}
 
-  def handle_info({:timer_retry, tag, token}, state) do
+  def handle_info({:timeout, ref, {:timer_retry, tag}}, state) do
     case state.timers do
-      %{^tag => %{token: ^token, repeat: {:cron, expression, timezone} = repeat} = timer} ->
+      %{^tag => %{ref: ^ref, repeat: {:cron, expression, timezone} = repeat} = timer} ->
         case Actors.next_fire(state.runtime, expression, timezone) do
           {:ok, delay} ->
             {:noreply, put_timer(state, tag, delay, repeat, timer.signal)}
@@ -753,9 +757,9 @@ defmodule ExAgent.Coordination.Actor do
     end
   end
 
-  def handle_info({:timer, tag, token}, state) do
+  def handle_info({:timeout, ref, {:timer, tag}}, state) do
     case state.timers do
-      %{^tag => %{token: ^token, signal: {type, payload}, repeat: repeat}} ->
+      %{^tag => %{ref: ^ref, signal: {type, payload}, repeat: repeat}} ->
         state = %{state | timers: Map.delete(state.timers, tag)}
         state = renew_timer(state, tag, repeat, {type, payload})
         next(apply_signal(state, type, payload))
@@ -838,18 +842,27 @@ defmodule ExAgent.Coordination.Actor do
 
   defp execute({:parent, _}, state), do: state
 
-  defp execute({:schedule, tag, delay, signal}, state),
-    do: put_timer(state, tag, delay, nil, signal)
+  defp execute({:schedule, tag, delay, {type, _} = signal}, state)
+       when is_integer(delay) and delay >= 0 and is_atom(type),
+       do: put_timer(state, tag, delay, nil, signal)
 
-  defp execute({:repeat, tag, interval, signal}, state) when interval > 0,
-    do: put_timer(state, tag, interval, interval, signal)
+  defp execute({:repeat, tag, interval, {type, _} = signal}, state)
+       when is_integer(interval) and interval > 0 and is_atom(type),
+       do: put_timer(state, tag, interval, interval, signal)
 
-  defp execute({:cron, tag, expression, timezone, signal}, state) do
+  defp execute({kind, tag, _, _}, state) when kind in [:schedule, :repeat],
+    do: report_error(state, {:timer, tag}, :invalid_timer)
+
+  defp execute({:cron, tag, expression, timezone, {type, _} = signal}, state)
+       when is_binary(expression) and is_binary(timezone) and is_atom(type) do
     case Actors.next_fire(state.runtime, expression, timezone) do
       {:ok, delay} -> put_timer(state, tag, delay, {:cron, expression, timezone}, signal)
       {:error, reason} -> report_error(state, {:timer, tag}, reason)
     end
   end
+
+  defp execute({:cron, tag, _, _, _}, state),
+    do: report_error(state, {:timer, tag}, :invalid_timer)
 
   defp execute({:cancel_timer, tag}, state), do: cancel_timer(state, tag)
 
@@ -1430,11 +1443,10 @@ defmodule ExAgent.Coordination.Actor do
   end
 
   defp retain_cron(state, tag, repeat, signal, retry_ms) do
-    if Map.has_key?(state.timers, tag) or map_size(state.timers) < @max_timers do
+    if Lifecycle.timer_slot?(state.timers, tag) do
       state = cancel_timer(state, tag)
-      token = make_ref()
-      ref = Process.send_after(self(), {:timer_retry, tag, token}, retry_ms)
-      timer = %{ref: ref, token: token, repeat: repeat, signal: signal, retry_ms: retry_ms}
+      ref = Lifecycle.start_timer(retry_ms, {:timer_retry, tag})
+      timer = %{ref: ref, repeat: repeat, signal: signal, retry_ms: retry_ms}
       put_in(state.timers[tag], timer)
     else
       report_error(state, {:timer, tag}, :timer_capacity)
@@ -1442,12 +1454,11 @@ defmodule ExAgent.Coordination.Actor do
   end
 
   defp put_timer(state, tag, delay, repeat, signal) do
-    if Map.has_key?(state.timers, tag) or map_size(state.timers) < @max_timers do
+    if Lifecycle.timer_slot?(state.timers, tag) do
       state = cancel_timer(state, tag)
-      token = make_ref()
-      ref = Process.send_after(self(), {:timer, tag, token}, delay)
+      ref = Lifecycle.start_timer(delay, {:timer, tag})
 
-      put_in(state.timers[tag], %{ref: ref, token: token, repeat: repeat, signal: signal})
+      put_in(state.timers[tag], %{ref: ref, repeat: repeat, signal: signal})
     else
       report_error(state, {:timer, tag}, :timer_capacity)
     end

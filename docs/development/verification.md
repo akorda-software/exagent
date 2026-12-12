@@ -108,6 +108,21 @@ con `ERL_FLAGS='+S 2:2' ./bin/check --partitions 9`. Registra los tres
 `exits.txt`, los schedulers en `runtime.txt` y las huellas de la suite.
 Un fallo reinicia la secuencia.
 
+### Cobertura de líneas
+
+Para obtener los datos de una ejecución completa con una semilla reproducible,
+ejecuta `EXAGENT_OFFLINE=1 MIX_ENV=test mix test --cover --export-coverage patch --warnings-as-errors --seed 321984`.
+El archivo `cover/patch.coverdata` se puede consultar con `:cover` o combinar
+con otras exportaciones mediante `mix test.coverage`.
+
+La instrumentación sustituye el BEAM en memoria. Las comprobaciones de
+arquitectura leen el objeto original, la política de restauración en frío
+se compila en un directorio temporal, la reflexión de esquemas se comprueba
+en una VM nueva y los callbacks que viajan entre nodos usan capturas
+externas. Así se ejercitan las mismas aserciones en ambas
+ejecuciones. La cobertura por línea no distingue todas las ramas de una
+expresión ni incluye los perfiles que se hayan excluido.
+
 ### Pruebas con reloj real
 
 Usa barreras de mensajes, monitores o un reloj controlado cuando se comprueben
@@ -130,7 +145,8 @@ base efímera por socket Unix privado y la borra al terminar. Usa un
 `TMPDIR` corto si la ruta por defecto excede el límite del socket.
 
 Con `--chaos-long` se ejecutan ocho semillas consecutivas a partir de
-37556 y un soak de 20 minutos. `EXAGENT_CHAOS_ROUNDS` permite elegir entre
+37556, las pruebas del arnés y un soak de 20 minutos.
+`EXAGENT_CHAOS_ROUNDS` permite elegir entre
 una y doce semillas del primer ensayo. Para reproducir una semilla de ese
 ensayo, pasa la que figura en el historial a ExUnit.
 
@@ -148,6 +164,12 @@ segmentados. Los tres peers comparten PostgreSQL y se comprueba que las
 reservas de Budget y RateLimiter siguen contando durante el corte y
 después de reemplazar al peer que las obtuvo.
 
+Otras dos pruebas delegan una escritura a un hijo. Una mata la tarea
+y comprueba el recibo `tool_interrupted` del Writer. La otra detiene la
+VM completa con la escritura en curso y exige que venza la reserva para
+recuperar la ejecución. Ambas concilian el resultado y comprueban en SQL
+que cada efecto se observó una sola vez.
+
 Cada semilla conserva un JSONL con el plan, llamadas, acuses y evidencia
 SQL de escrituras y lápidas. `bin/check` lo guarda en `chaos-history/`
 dentro de sus logs. La ejecución directa usa `.exagent-local/chaos-history/`.
@@ -159,9 +181,33 @@ comprobador introducen una violación de cada invariante.
 
 El soak usa una app generada con `Models.Test`, tres VMs y un PostgreSQL
 privado con retención activa. Un libro externo conserva las escrituras
-durante las muertes y los cortes de base de datos. Cada minuto se registran
-la memoria por tipo, el censo de procesos, las tablas ETS y el número y
-tamaño de las filas SQL. La misma fase se ejecuta con
+durante las muertes y los cortes de base de datos. Un trabajo de fondo y
+una revisión de chat pierden el acuse de la primera petición. El host de
+prueba deja las respuestas inciertas en la bandeja con `model: :leave`.
+El controlador conserva la respuesta del modelo simulado y el índice de
+su guion durante cinco minutos. El informe comprueba los identificadores
+de ejecución, registro y petición, la huella y la ausencia de duplicados.
+Si un corte ajeno interrumpe la respuesta final de un trabajo después
+de su escritura, el informe exige la revisión y el efecto confirmados,
+la caída de ese nodo y un trabajo aún pendiente de recuperación.
+La lista `open_job_models` lo distingue de las escrituras inciertas.
+Las dos interrupciones dirigidas siguen exigiendo conciliación.
+Los cortes de VM y PostgreSQL esperan al primer registro C7 de cada
+turno admitido, incluidos los jobs. El auditor enlaza el ID admitido
+del job con el registro y la ejecución de su revisión. Dos pruebas
+interrumpen el paso anterior. En
+[ServerAdmissionTest](../../test/exagent/server_admission_test.exs)
+se pierde el acuse antes de crear el registro en ETS y en PostgreSQL.
+En [DurableJobsTest](../../test/exagent/durable_jobs_test.exs) muere el
+trabajador tras reservar la entrega en PostgreSQL. Reentregar ese ID
+mantiene la reserva y, una vez vencida, exige una decisión del operador.
+Cada VM del ensayo carga los módulos de ExAgent y de la app generada
+antes de aceptar tráfico. El coste de la precarga forma parte de la
+memoria inicial del ensayo. La primera muestra de una VM de reemplazo
+cuenta para su pendiente una vez pasado el calentamiento global.
+Cada minuto se registran la memoria por tipo, el censo de procesos,
+las tablas ETS y el número y tamaño de las filas SQL.
+La misma fase se ejecuta con
 `bin/soak --short --seed 41008`. El resumen fechado, sus datos y el
 manifiesto quedan en `soak/` dentro de los logs de `bin/check`.
 
@@ -219,10 +265,10 @@ Cada ejecución deja su evidencia en `.exagent-local/checks/<timestamp>-<pid>/`:
 
 - **Códigos:** 64 es uso o runtime incorrecto. 70 indica que Mix volvió con 0
   sin escribir su `.done` (VM interrumpida). Otro código de Mix se conserva.
-- **Exclusiones:** con `EXAGENT_OFFLINE=1` se excluyen `integration` (45 casos
-  de `real_providers_test.exs`) y `postgres` (14 casos de Store, Session, Memory
-  y portabilidad ETS/Postgres); sin `python3`, también `mcp_e2e`. La cifra de
-  ExUnit es la referencia; hoy, 59. Una exclusión no es un pase.
+- **Exclusiones.** Con `EXAGENT_OFFLINE=1` se excluyen `integration`, `postgres`,
+  `docker`, `cluster_chaos` y `wall_clock: :opt_in`. Si falta `python3`, también
+  se excluye `mcp_e2e`. Consulta el recuento de ExUnit en cada partición y
+  contabiliza las exclusiones por separado.
 - **Transporte OTLP aislado:** la prueba dispara el vencimiento después del
   acuse del receptor local. La evidencia incluye cierre del socket, del proceso
   lanzador y del grupo de la VM.
@@ -233,7 +279,7 @@ Cada ejecución deja su evidencia en `.exagent-local/checks/<timestamp>-<pid>/`:
   `package-isolation.log` indica en `Evidence:` dónde quedaron sus proyectos.
 - **Consumidores:** `summary.term` separa runtime del diagnóstico estricto;
   `graph.term` contiene el grafo y `phase-graph.term` su diagnóstico. Los avisos
-  stock TOML/WebSockex/gproc mantienen exit 1 estricto aunque los contratos
+  de TOML y gproc mantienen exit 1 estricto aunque los contratos
   pasen; ver [límites conocidos](known-limits.md). No se suprimen.
 
 ## Comandos base y focales
@@ -437,6 +483,23 @@ node test/support/chat_ai_sdk/verify.mjs "$fixtures"
 propio con socket privado y TCP desactivado; `--list` no arranca nada.
 `--execute --project <checkout-aislado> --pg-bin <bin>` ejecuta las fases; su
 README describe los modos acotados y los escenarios pendientes.
+
+Las [sondas de carga](../guides/observability.md#performance-and-load-envelopes)
+usan modelos sintéticos. La sonda ETS comprueba el inventario de snapshots y
+ejecuciones. La de PostgreSQL instala el esquema unificado v2 en un esquema
+temporal y cuenta recibos indexados tras cada tanda. Admite socket Unix y
+loopback en un puerto dedicado. La comparación de cabeceras usa PostgreSQL
+17 o posterior.
+
+Para ExUnit, `EXAGENT_PG_HOST` admite el directorio absoluto de un socket Unix.
+Usa una base desechable `exagent_test` en un clúster privado con el usuario
+`postgres`. El comando siguiente requiere que `PGHOST` apunte al directorio
+del socket y `PGPORT` al puerto de ese clúster. La selección excluye integraciones.
+
+```bash
+EXAGENT_OFFLINE=0 EXAGENT_PG_HOST="${PGHOST:?}" EXAGENT_PG_PORT="${PGPORT:?}" \
+  MIX_ENV=test mix test --only postgres --exclude integration --warnings-as-errors
+```
 
 **Consumidor Phoenix.** Ver [E2E del consumidor](real-consumer-e2e.md).
 

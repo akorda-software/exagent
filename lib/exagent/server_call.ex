@@ -2,6 +2,7 @@ defmodule ExAgent.ServerCall do
   @moduledoc false
 
   alias ExAgent.{CallTimeout, RuntimeTask}
+  import ExAgent.CallTimeout, only: [remaining: 1]
 
   def read(server, request, timeout), do: call(server, request, timeout, :unavailable)
 
@@ -128,10 +129,10 @@ defmodule ExAgent.ServerCall do
     :exit, _ -> nil
   end
 
-  defp whereis({:via, module, _} = server, deadline) when module != Registry,
+  def whereis({:via, module, _} = server, deadline) when module != Registry,
     do: bounded_lookup(fn -> GenServer.whereis(server) end, deadline)
 
-  defp whereis(server, _deadline), do: GenServer.whereis(server)
+  def whereis(server, _deadline), do: GenServer.whereis(server)
 
   def bounded_lookup(lookup, :infinity), do: lookup.()
 
@@ -139,30 +140,21 @@ defmodule ExAgent.ServerCall do
   # so cancelling it cannot hide a dispatched command or repeat one.
   def bounded_lookup(lookup, deadline) do
     if remaining(deadline) > 0 do
-      task =
-        RuntimeTask.start(fn ->
-          try do
-            {:reply, lookup.()}
-          rescue
-            error -> {:raise, error, __STACKTRACE__}
-          catch
-            :exit, _ -> {:reply, nil}
-          end
-        end)
+      safe_lookup = fn ->
+        try do
+          {:reply, lookup.()}
+        rescue
+          error -> {:raise, error, __STACKTRACE__}
+        catch
+          :exit, _ -> {:reply, nil}
+        end
+      end
 
-      case Task.yield(task, remaining(deadline)) do
-        {:ok, {:reply, pid}} ->
-          pid
-
-        {:ok, {:raise, error, stacktrace}} ->
-          reraise error, stacktrace
-
-        nil ->
-          Task.shutdown(task, :brutal_kill)
-          nil
-
-        {:exit, _} ->
-          nil
+      case RuntimeTask.run_until(deadline, safe_lookup) do
+        {:ok, {:reply, pid}} -> pid
+        {:ok, {:raise, error, stacktrace}} -> reraise error, stacktrace
+        {:exit, _} -> nil
+        :timeout -> nil
       end
     end
   catch
@@ -180,7 +172,4 @@ defmodule ExAgent.ServerCall do
   catch
     :error, {:erpc, _} -> nil
   end
-
-  defp remaining(clock) when is_function(clock, 0), do: clock.()
-  defp remaining(deadline), do: CallTimeout.remaining(deadline)
 end

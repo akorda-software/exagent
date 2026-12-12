@@ -140,6 +140,49 @@ defmodule ExAgent.CriticalAccounting027Test do
     end
   end
 
+  test "unavailable numeric placeholders cannot reprice retained counts and reopen a budget" do
+    journal = start_supervised!({Agent, fn -> %{requests: 0, effects: 0, closed: 0} end})
+    owner = self()
+
+    terminal =
+      Usage.normalized(%{input_tokens: 0, output_tokens: 0})
+      |> put_in([Access.key(:accounting), "availability", "input"], "unavailable")
+      |> put_in([Access.key(:accounting), "availability", "output"], "unavailable")
+
+    estimate = fn usage ->
+      send(owner, {:price, Usage.complete?(usage)})
+      if Usage.complete?(usage), do: price(usage), else: 0
+    end
+
+    assert {:error,
+            %RunError{reason: {:usage_limit_exceeded, :budget_cents, 11.0}, partial: result}} =
+             ExAgent.run(agent(journal, terminal), "go",
+               stream_text: true,
+               estimate_cost: estimate
+             )
+
+    assert_received {:price, true}
+    refute_received {:price, _}
+    assert result.cost_status == :unknown
+    assert result.usage.accounting["cost"]["subtotal_cents"] == 11.0
+    assert Agent.get(journal, & &1) == %{requests: 1, effects: 0, closed: 1}
+  end
+
+  test "a reported zero still replaces a positive cumulative estimate" do
+    journal = start_supervised!({Agent, fn -> %{requests: 0, effects: 0, closed: 0} end})
+    terminal = Usage.normalized(%{input_tokens: 0, output_tokens: 0})
+
+    assert {:ok, result} =
+             ExAgent.run(agent(journal, terminal), "go",
+               stream_text: true,
+               estimate_cost: &price/1
+             )
+
+    assert result.cost_cents == 0.0
+    assert result.usage.accounting["cost"]["availability"] == "available"
+    assert Agent.get(journal, & &1) == %{requests: 2, effects: 1, closed: 2}
+  end
+
   test "public stream sparse terminal cannot erase known budget usage and authorize an effect" do
     journal = start_supervised!({Agent, fn -> %{requests: 0, effects: 0, closed: 0} end})
     agent = agent(journal, %Usage{input_tokens: nil, output_tokens: nil})

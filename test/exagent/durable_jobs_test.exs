@@ -216,8 +216,15 @@ defmodule ExAgent.DurableJobsTest do
 
       codec = %{
         dump: fn
-          %Fallback{models: models} -> {:ok, %{"indices" => Enum.map(models, & &1.index)}}
-          m -> {:ok, %{"index" => m.index}}
+          _ when mode == :crash_initial_dump ->
+            send(owner, {:initial_dump, self()})
+            Process.exit(self(), :kill)
+
+          %Fallback{models: models} ->
+            {:ok, %{"indices" => Enum.map(models, & &1.index)}}
+
+          m ->
+            {:ok, %{"index" => m.index}}
         end,
         load: fn
           %Fallback{models: models} = group, %{"indices" => indices} ->
@@ -1430,16 +1437,30 @@ defmodule ExAgent.DurableJobsTest do
     end
 
     test "lost initial checkpoint and lost Server ACK remain fenced", c do
+      # The first model dump runs after reserving delivery and before the
+      # first C7 checkpoint. Interrupt the actual worker at that boundary.
+      mode(c, :crash_initial_dump)
       id = Durable.new_id()
-      {:ok, ^id} = Durable.start(c.h, id, @ref, "start")
-      # Crash after reserving first delivery and before C7 creates its record.
-      TestRepo.query!(
-        "UPDATE exagent_jobs SET phase='started', starting_until=0 WHERE scope=$1 AND id=$2",
-        [c.h.scope, id]
-      )
+      opts = [lease_ms: 1_500]
+      {:ok, ^id} = Durable.start(c.h, id, @ref, "start", opts)
+      {pid, monitor} = spawn_monitor(fn -> perform(c, id) end)
+      assert_receive {:initial_dump, ^pid}, 3_000
+      assert_receive {:DOWN, ^monitor, :process, ^pid, :killed}, 2_000
+      assert_received :resolved
+      assert {:ok, %{phase: "started", starting_until: until_ms}} = Storage.read(c.h, id)
+      assert {:error, :not_found} = Continuation.get(Durable.store(c.h), id)
+      assert {:ok, %{status: :starting}} = Durable.status(c.h, id)
+      assert {:error, :conflict} = Durable.retire_start(c.h, id)
+      assert {:snooze, 5} = perform(c, id)
+      wait_until(until_ms)
+      mode(c, :ok)
+      assert {:ok, ^id} = Durable.start(c.h, id, @ref, "start", opts)
+      assert {:error, :conflict} = Durable.start(c.h, id, @ref, "other", opts)
 
       assert %{success: 1} = drain()
       assert {:ok, %{status: :recovery_required}} = Durable.status(c.h, id)
+      assert {:error, :not_found} = Continuation.get(Durable.store(c.h), id)
+      refute_received :resolved
       refute_received :effect
       assert :ok = Durable.retire_start(c.h, id)
       owner = self()

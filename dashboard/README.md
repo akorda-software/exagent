@@ -29,6 +29,10 @@ correlate a turn after an unconfirmed admission or result.
 
 ## Installation
 
+Make sure your host runs a patched release in its series: Phoenix `>= 1.6.19`,
+`>= 1.7.26` or `>= 1.8.18`, and LiveView `>= 1.0.21`, `>= 1.1.35` or
+`>= 1.2.16`.
+
 For the Hex release of 0.1.0, add the dashboard to your application's dependencies:
 
 ```elixir

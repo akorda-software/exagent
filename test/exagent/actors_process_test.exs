@@ -110,7 +110,10 @@ defmodule ExAgent.ActorsProcessTest do
 
     store = %{
       load: fn _ -> :not_found end,
-      save: fn key, cp -> send(observer, {:saved, key, cp}) && :ok end
+      save: fn key, cp ->
+        send(observer, {:saved, key, cp})
+        :ok
+      end
     }
 
     rt =

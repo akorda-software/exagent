@@ -528,6 +528,8 @@ and honest effect receipts without invoking an LLM:
 - **Timeouts & retries:** The default tool timeout is 30 s. Pass `:timeout` to
   cap the declared timeout, `:deadline` for absolute monotonic ms, and
   `:attempts` to retry a declared `:read` tool after a failed or unknown result.
+  If admission refuses a retry, the receipt preserves the previous outcome,
+  reason and usage while counting the refused attempt.
 
 **2. Run batches (`execute_many/2`) or linear chains (`chain/3`) with compensation:**
 
@@ -543,10 +545,13 @@ end
   `confirmed`, `failed`, `unknown` and `not_started` list zero-based indices.
 - **Automatic reverse compensation:** Attach `compensate: {undo_tool, args_fun}`
   to a batch entry `{tool, args, compensate: ...}` or a chain step
-  `{tool, args_fun, compensate: ...}` (keep mappers pure and put effects in
-  tools). On failure, ExAgent compensates each confirmed effect once in reverse
-  confirmation order and records undo receipts in `report.compensations` (an
-  uncertain undo stays uncertain).
+  `{tool, args_fun, compensate: ...}` (keep mappers pure and put side effects
+  in tools; mappers execute in separate tasks). On failure, ExAgent considers
+  each confirmed effect once in reverse confirmation order and records undo
+  receipts in `report.compensations`. Because the shared deadline bounds both
+  mapping and compensation, inspect receipts for `:not_executed` with
+  `:deadline_exceeded` before assuming an undo ran, and reconcile any uncertain
+  undo before retrying.
 - **Failure policy:** `:collect` (default) runs every entry; `:fail_fast`
   drains the current wave and skips later waves. If a result was omitted for
   retention reasons, its receipt still tells you whether the effect confirmed.

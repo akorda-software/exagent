@@ -306,8 +306,26 @@ production SLAs):
 
 ```sh
 EXAGENT_OFFLINE=1 MIX_ENV=test ERL_FLAGS="+S 4:4" mix run test/support/load_probe.exs
-EXAGENT_OFFLINE=1 MIX_ENV=test mix run test/support/postgres_load_probe.exs --segments
 ```
+
+For the PostgreSQL probes, point to a disposable local `exagent_test` database
+owned by `postgres` (each probe creates and drops its own temporary schema),
+setting `PGHOST` to an absolute Unix socket directory or `127.0.0.1` and
+`PGPORT` to your private instance's port (`1024–65535`, excluding `5432` and
+`55433`). The commands below compare inline vs. segmented storage on the same
+unified schema and measure continuation header paging:
+
+```sh
+export EXAGENT_OFFLINE=1 MIX_ENV=test
+export EXAGENT_PG_HOST="${PGHOST:?}" EXAGENT_PG_PORT="${PGPORT:?}"
+mix run test/support/postgres_load_probe.exs
+mix run test/support/postgres_load_probe.exs --segments
+mix run test/support/continuation_header_probe.exs
+```
+
+The ETS probe reports document and header bytes separately, the SQL load probe
+counts one indexed receipt per conversation turn in `admission_entries`, and
+the header comparison requires PostgreSQL 17+ for `EXPLAIN SERIALIZE`.
 
 Reference figures below were measured offline on a 4-scheduler OTP 29 / Elixir
 1.20 fixture (`TestModel` + PostgreSQL 17.4):

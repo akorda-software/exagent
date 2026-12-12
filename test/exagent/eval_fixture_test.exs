@@ -284,6 +284,52 @@ defmodule ExAgent.EvalFixtureTest do
   end
 
   @tag :tmp_dir
+  test "a missing judge retry can be recorded without calling the first reviewer again",
+       %{tmp_dir: dir} do
+    target = ExAgent.new(model: %Test{label: "answer"})
+    script = ["PASS / FAIL", "FAIL: missing total"]
+
+    run = fn mode, replies ->
+      judge = Eval.judge(model: %Test{script: replies}, criteria: "Total", reasoning: false)
+
+      Eval.run(target, [Case.new("one", "go")],
+        evaluators: [judge],
+        fixtures: [dir: dir, mode: mode]
+      )
+    end
+
+    recorded = run.(:record, script)
+    assert [%{grading: %{requests: 2}, scores: grades}] = recorded.results
+    assert [%{passed: false, reason: "missing total"}] = grades
+
+    # A 3.2.0 cassette could have stopped after the ambiguous response.
+    [file] = Path.wildcard(Path.join(dir, "*.json"))
+    doc = Jason.decode!(File.read!(file))
+    [attempt] = doc["attempts"]
+
+    [first] =
+      Enum.filter(
+        attempt["grading"],
+        &match?([%{"content" => "PASS / FAIL"}], &1["response"]["parts"])
+      )
+
+    prior = Jason.encode!(%{doc | "attempts" => [%{attempt | "grading" => [first]}]})
+    File.write!(file, prior)
+
+    assert [miss] = run.(:replay, script).results
+    assert %{type: "fixture_miss"} = diagnostic = Eval.Fixtures.diagnostic(miss)
+    assert File.read!(file) == prior
+
+    assert [%{scores: ^grades}] = run.(:record_missing, ["FAIL: missing total"]).results
+    replay = run.(:replay, script)
+    assert [%{scores: ^grades, grading: %{requests: 2}}] = replay.results
+    assert %{comparable_case_count: 1} = Report.compare(recorded, replay)
+    message = Eval.Fixtures.message(diagnostic)
+    assert message =~ "--record-missing"
+    assert message =~ "--record "
+  end
+
+  @tag :tmp_dir
   test "Mix runner discovers a suite, persists a baseline and enforces both gates", %{
     tmp_dir: dir
   } do
@@ -1122,7 +1168,18 @@ defmodule ExAgent.EvalFixtureTest do
   @tag :tmp_dir
   test "a custom model-backed evaluator replays through the outcome fixture", %{tmp_dir: dir} do
     owner = self()
-    grader = ExAgent.new(model: %Test{script: [fn _, _ -> send(owner, :graded) && "PASS" end]})
+
+    grader =
+      ExAgent.new(
+        model: %Test{
+          script: [
+            fn _, _ ->
+              send(owner, :graded)
+              "PASS"
+            end
+          ]
+        }
+      )
 
     evaluator =
       Eval.evaluator("grader", fn o ->
@@ -1174,7 +1231,14 @@ defmodule ExAgent.EvalFixtureTest do
 
     steps =
       for id <- ~w(A B) do
-        model = %Test{script: [fn _, _ -> send(owner, {:step, id}) && "out " <> id end]}
+        model = %Test{
+          script: [
+            fn _, _ ->
+              send(owner, {:step, id})
+              "out " <> id
+            end
+          ]
+        }
 
         %{
           id: id,
@@ -1235,7 +1299,16 @@ defmodule ExAgent.EvalFixtureTest do
   test "approver reviews record and replay through the run's fixture and fail closed on a miss",
        %{tmp_dir: dir} do
     owner = self()
-    reviewer = %Test{script: [fn _, _ -> send(owner, :reviewed) && "ALLOW fine" end]}
+
+    reviewer = %Test{
+      script: [
+        fn _, _ ->
+          send(owner, :reviewed)
+          "ALLOW fine"
+        end
+      ]
+    }
+
     approve = ExAgent.Judge.approver(model: reviewer, policy: "Writes are fine.")
 
     write =
@@ -1284,7 +1357,16 @@ defmodule ExAgent.EvalFixtureTest do
     owner = self()
 
     summarizer =
-      ExAgent.new(model: %Test{script: [fn _, _ -> send(owner, :summarized) && "S" end]})
+      ExAgent.new(
+        model: %Test{
+          script: [
+            fn _, _ ->
+              send(owner, :summarized)
+              "S"
+            end
+          ]
+        }
+      )
 
     compaction =
       ExAgent.Compaction.capability(Summary,
@@ -1466,12 +1548,17 @@ defmodule ExAgent.EvalFixtureTest do
 
     for reply <- [
           "Looks right.\n**VERDICT: PASS**",
+          "Looks right.\n**Verdict: pass.**",
           "Fine.\nVERDICT: PASS.",
           "Fine.\nVerdict: pass"
         ],
         do: assert(%{passed: true} = run.(reply), reply)
 
-    for reply <- ["Fine.\nPass rate is fine", "Fine.\nVERDICT: PASS because it is right"],
+    for reply <- [
+          "Fine.\nPass rate is fine",
+          "Fine.\nVERDICT: PASS because it is right",
+          "Fine.\n**Verdict: pass.** FAIL"
+        ],
         do: assert(%{error: true} = run.(reply), reply)
   end
 

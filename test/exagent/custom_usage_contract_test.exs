@@ -3,6 +3,25 @@ defmodule ExAgent.CustomUsageContractTest do
   alias ExAgent.{Message, RunError, Tool, UsageLimits}
   alias ExAgent.Message.{Part, Usage}
 
+  test "incomplete usage structs and undeclared fields yield typed errors" do
+    usage = %Usage{input_tokens: 7, output_tokens: 3}
+
+    for malformed <- [
+          Map.delete(usage, :details),
+          Map.put(usage, :raw, "private"),
+          usage |> Map.delete(:output_tokens) |> Map.put(:raw, "private"),
+          %{usage | details: Date.utc_today()}
+        ] do
+      assert {:error, :invalid_model_usage} = Usage.validate(malformed)
+
+      assert {%Usage{input_tokens: nil, output_tokens: nil}, :invalid_model_usage} =
+               ExAgent.Retention.retain_usage(malformed)
+
+      error = assert_raise ArgumentError, fn -> Message.new_response([], usage: malformed) end
+      refute Exception.message(error) =~ "private"
+    end
+  end
+
   test "response construction pinpoints invalid usage fields without echoing their values" do
     usage = Message.new_response([], usage: %Usage{input_tokens: 7, output_tokens: 3}).usage
 

@@ -30,6 +30,27 @@ defmodule ExAgent.QualifiedAccountingTest do
     end
   end
 
+  test "finite cost estimates outside the float sum range preserve the ledger" do
+    usage = Usage.with_estimated_cost(%Usage{input_tokens: 3, output_tokens: 2}, 1.0e308)
+    expected = 2 * trunc(1.0e308)
+
+    agent =
+      ExAgent.new(
+        model: %ReportModel{usage: usage, owner: self()},
+        tools: [ExAgent.Tool.new(name: "effect", takes_ctx: false, call: fn _ -> "ok" end)]
+      )
+
+    assert {:ok, result} = ExAgent.run(agent, "go")
+    assert result.request_count == 2
+    assert result.tool_calls == 1
+    assert result.cost_cents === expected
+    assert result.usage.input_tokens == 6
+    assert Usage.estimated_cost(Usage.sum([usage, usage])) === expected
+    assert Usage.estimated_cost(Usage.normalized(%{total_cost: 1.0e308})) === 100 * trunc(1.0e308)
+    tiny = Usage.with_estimated_cost(usage, 0.1)
+    assert Usage.estimated_cost(Usage.sum([usage, usage, tiny])) === expected + 1
+  end
+
   test "custom missing and sparse reports fail strict before effects while explicit zero and host-only execute" do
     owner = self()
 
@@ -323,6 +344,19 @@ defmodule ExAgent.QualifiedAccountingTest do
     )
   end
 
+  test "custom detail counters remain readable without becoming additive dimensions" do
+    usage = %Usage{
+      input_tokens: nil,
+      output_tokens: nil,
+      details: %{"pages" => 0, pages: 9, segments: 12, cached_input: 5}
+    }
+
+    assert Usage.detail(usage, "pages") == 0
+    assert Usage.detail(usage, "segments") == 12
+    assert Usage.detail(usage, "images") == nil
+    assert Usage.canonical_details(usage) == %{"cached_tokens" => 5}
+  end
+
   test "public stock normalization projects known counts and keeps missing counters unknown" do
     for wire <- [
           :missing,
@@ -605,5 +639,49 @@ defmodule ExAgent.QualifiedAccountingTest do
 
     assert Usage.add(duplicate, b).details == %{"cached_tokens" => 5}
     assert Usage.sum([a]).details == a.details
+  end
+
+  test "a cumulative report replaces counters across aliases, including an explicit zero" do
+    for {canonical, alternate, measurement} <- [
+          {"cached_tokens", "cache_read_input_tokens", :cache_read_tokens},
+          {"cached_tokens", :cached_input, :cache_read_tokens},
+          {"cached_tokens", :cached_tokens, :cache_read_tokens},
+          {"cache_creation_input_tokens", "cache_creation_tokens", :cache_write_tokens},
+          {"cache_creation_input_tokens", :cache_creation, :cache_write_tokens},
+          {"reasoning_tokens", :reasoning, :reasoning_tokens}
+        ],
+        {a, b} <- [{canonical, alternate}, {alternate, canonical}],
+        count <- [0, 11] do
+      first = %Usage{
+        input_tokens: 100,
+        output_tokens: 20,
+        details: %{a => 5, "provider" => %{"before" => 1}}
+      }
+
+      next = %{first | details: %{b => count, "provider" => %{"after" => 2}}}
+      merged = ExAgent.UsageCoverage.merge_reports(first, next)
+      assert Usage.available_measurements(merged)[measurement] == count
+      assert merged.details["provider"] == %{"before" => 1, "after" => 2}
+      assert Usage.add(merged, first).details == %{canonical => count + 5}
+      assert :ok = Usage.validate(merged)
+
+      sparse = ExAgent.UsageCoverage.merge_reports(merged, %{first | details: %{}})
+      assert Usage.known_measurements(sparse)[measurement] == count
+      refute Map.has_key?(Usage.available_measurements(sparse), measurement)
+      assert {:ok, _} = Jason.encode(Usage.to_map(sparse), maps: :strict)
+    end
+  end
+
+  test "the request ledger uses the latest aliased counts in a stream" do
+    model = %ExAgent.Models.Test{}
+    {:ok, scope} = ExecutionScope.start("counter-aliases", model, [])
+    on_exit(fn -> ExecutionScope.stop(scope) end)
+    :ok = ExecutionScope.admit_request(scope, "one", model)
+    first = %Usage{input_tokens: 100, output_tokens: 20, details: %{"cached_tokens" => 5}}
+    last = %{first | details: %{cache_read_input_tokens: 11}}
+    :ok = ExecutionScope.record_usage(scope, "one", first)
+    :ok = ExecutionScope.record_usage(scope, "one", last, true)
+    assert {:ok, %{usage: usage, request_count: 1}} = ExecutionScope.snapshot(scope)
+    assert Usage.available_measurements(usage).cache_read_tokens == 11
   end
 end

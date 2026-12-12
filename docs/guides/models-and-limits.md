@@ -321,6 +321,15 @@ mistaken for a complete answer. Note that stock ReqLLM 1.32 maps Anthropic
 provider refusal categories (such as `reasoning_extraction`) are not exposed to
 the host.
 
+Custom adapters must return complete `Message.Response` structs containing
+valid `Part.Text`, `Part.Thinking` and `Part.ToolCall` structs, using UTF-8
+strings and placing custom extensions in each part's `metadata` map. If any
+part of a completed response is malformed, ExAgent rejects the entire batch
+before dispatching any tool: live runs fail with `:invalid_model_result` in
+`%ExAgent.RequestError{}`, while persisted runs record
+`:invalid_checkpoint_response` alongside the omission marker. Malformed tool
+arguments continue through the normal correction path.
+
 ## Route OpenRouter Chat tools explicitly
 
 Pin a specific upstream provider on OpenRouter with `openrouter_provider:` when
@@ -504,6 +513,11 @@ classifier =
 {:ok, decision} = Classifier.classify(classifier, "Can you refund my last payment?")
 decision.label
 ```
+
+Act only on an `{:ok, decision}` result: a reply arriving after the deadline
+returns `:deadline_exceeded` (preserving any measured usage), while a worker
+timeout with no reply returns `:result_unconfirmed` to signal that the provider
+may still have processed the input.
 
 ## Read citations from a response
 
@@ -837,6 +851,15 @@ agent = ExAgent.new(model: %ExAgent.Models.Test{script: [reply]})
   known_subtotal_cents: cost["subtotal_cents"]
 }
 ```
+
+Keep `details` as a plain map. During streaming, each usage update carries
+cumulative totals for that request and reconciles aliased counter names — for
+example, `%{"cached_tokens" => 5}` followed by `%{"cache_read_input_tokens" => 11}`
+records `11` cache reads, a later measured `0` replaces the count, and a
+missing measurement preserves the previous subtotal as partial. When both input
+and output are marked `"unavailable"`, numeric placeholders will not re-invoke
+your cost estimator (the existing estimate stays intact for budget checks),
+whereas an explicitly measured zero can update it.
 
 ## Configuration errors and run failures
 

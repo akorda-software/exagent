@@ -204,37 +204,68 @@ defmodule ExAgent.Coordination.Bus do
     bus = GenServer.whereis(bus) || exit({:noproc, :bus})
     monitor = Process.monitor(bus)
     target = {:pid, self(), 1}
+    {predicate, failure} = await_predicate(where)
 
     with {:ok, _} <-
            register(
              bus,
              pattern,
              target,
-             [where: where, priority: 0],
+             [where: predicate, priority: 0],
              CallTimeout.remaining(deadline)
-           ) do
-      case if(check, do: check.(), else: :pending) do
-        :pending ->
-          receive do
-            {:signal, %Signal{} = signal} -> {:ok, signal}
-            {:DOWN, ^monitor, :process, _, _} -> {:error, :not_running}
-          after
-            CallTimeout.remaining(deadline) -> {:error, :timeout}
-          end
-
-        {:ok, %Signal{} = signal} ->
-          if Signal.valid?(signal) and Router.matches?(signal.type, pattern) and
-               (is_nil(where) or where.(signal) == true),
-             do: {:ok, signal},
-             else: {:error, :invalid_check_result}
-
-        _ ->
-          {:error, :invalid_check_result}
+           ),
+         :pending <- check_milestone(check, pattern, where) do
+      receive do
+        {:signal, %Signal{} = signal} -> {:ok, signal}
+        {:predicate_failed, ^failure} -> {:error, :check_failed}
+        {:DOWN, ^monitor, :process, _, _} -> {:error, :not_running}
+      after
+        CallTimeout.remaining(deadline) -> {:error, :timeout}
       end
     end
   catch
     :exit, {:timeout, _} -> {:error, :timeout}
     :exit, {:noproc, _} -> {:error, :not_running}
+    _, _ -> {:error, :check_failed}
+  end
+
+  defp await_predicate(nil), do: {nil, nil}
+
+  defp await_predicate(where) do
+    # A publisher evaluates the predicate in a different process. Notify the
+    # waiter at most once, then let Router handle the error as for any route.
+    failure = :erlang.alias([:reply])
+
+    predicate = fn signal ->
+      try do
+        where.(signal)
+      catch
+        kind, reason ->
+          send(failure, {:predicate_failed, failure})
+          :erlang.raise(kind, reason, __STACKTRACE__)
+      end
+    end
+
+    {predicate, failure}
+  end
+
+  defp check_milestone(nil, _, _), do: :pending
+
+  defp check_milestone(check, pattern, where) do
+    case check.() do
+      :pending ->
+        :pending
+
+      {:ok, %Signal{} = signal} ->
+        if Signal.valid?(signal) and Router.matches?(signal.type, pattern) and
+             (is_nil(where) or where.(signal) == true),
+           do: {:ok, signal},
+           else: {:error, :invalid_check_result}
+
+      _ ->
+        {:error, :invalid_check_result}
+    end
+  catch
     _, _ -> {:error, :check_failed}
   end
 

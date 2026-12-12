@@ -200,10 +200,14 @@ defmodule ExAgent.ErrorProjection do
   defp provider(value) when is_atom(value), do: value |> Atom.to_string() |> provider()
 
   defp provider(value) when is_binary(value) do
-    if byte_size(value) <= 64 and Regex.match?(~r/\A[A-Za-z0-9_.:-]+\z/, value),
-      do: value,
-      else: nil
+    if valid_provider?(value), do: value
   end
 
   defp provider(_), do: nil
+
+  @doc false
+  def valid_provider?(value),
+    do:
+      is_binary(value) and byte_size(value) <= 64 and
+        Regex.match?(~r/\A[A-Za-z0-9_.:-]+\z/, value)
 end

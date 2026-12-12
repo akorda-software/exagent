@@ -183,12 +183,22 @@ defmodule ExAgent.Message.Citation do
   defp decode_range!(_), do: raise(ArgumentError, "invalid citation range")
   defp known_atom(value, atoms), do: Enum.find(atoms, &(Atom.to_string(&1) == value))
 
-  defp valid?(%__MODULE__{} = citation) when map_size(citation) == 7 do
-    source?(citation.kind, citation.source) and
-      (is_nil(citation.title) or text?(citation.title, @title_bytes)) and
-      (is_nil(citation.quote) or text?(citation.quote, @quote_bytes)) and
-      (is_nil(citation.source_range) or range?(citation.source_range, @units)) and
-      (is_nil(citation.answer_range) or range?(citation.answer_range, [:byte]))
+  defp valid?(
+         %__MODULE__{
+           kind: kind,
+           source: source,
+           title: title,
+           quote: quote,
+           source_range: source_range,
+           answer_range: answer_range
+         } = citation
+       )
+       when map_size(citation) == 7 do
+    source?(kind, source) and
+      (is_nil(title) or text?(title, @title_bytes)) and
+      (is_nil(quote) or text?(quote, @quote_bytes)) and
+      (is_nil(source_range) or range?(source_range, @units)) and
+      (is_nil(answer_range) or range?(answer_range, [:byte]))
   end
 
   defp valid?(_), do: false

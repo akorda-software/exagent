@@ -1,7 +1,61 @@
 # Migration guide
 
-Upgrade one major version at a time. Each section lists the changes an
-application makes; the task guides describe the resulting behavior.
+Upgrade one major version at a time. Each section lists changes to make in
+your application and links to the relevant guides.
+
+## Upgrade from 3.2.0 to 3.2.1
+
+If your `mix.exs` uses `{:exagent, "~> 3.2.0"}`, it already admits `3.2.1`;
+update only if you pinned `3.2.0` exactly. Keep stock ReqLLM on `~> 1.32.0`.
+
+1. Update ExAgent and the patched runtime floors together:
+
+   ```sh
+   mix deps.update exagent hpax decimal
+   ```
+
+   Include `plug` in the same command if your application installs it.
+2. Run `mix deps.get`. On a fresh checkout without `deps/`, the update step can
+   leave WebSockex's build-tool metadata empty until Mix fetches the package.
+3. Verify the lock with `mix deps.get --check-locked` and `mix hex.audit`
+   before committing.
+
+No database migration is needed: `ExAgent.Store` stays at format level `1`, the
+unified schema and persisted continuation formats are unchanged, and existing
+approvals and uncertain effects keep their state. As before,
+[reconcile any uncertain effect](durability-and-approvals.md#recover-uncertainty-explicitly)
+before considering another attempt.
+
+### Behavioral and dependency checklist
+
+| Area | What to check in your application |
+|---|---|
+| Dependencies | Require HPAX `>= 1.1.1` (1.x), Decimal `>= 3.1.2` (3.1.x) or `>= 3.2.1` (3.x, even without Ecto — replace any explicit `2.x` pin), and optional Plug `>= 1.20.6` (1.x) when installed. |
+| Installer (`Igniter`) | Versions `0.8.1` through `0.8.3` are excluded. Update your Igniter pin and run `mix deps.update igniter` if needed; ExAgent continues to work without Igniter. |
+| MCP over HTTP | Send both `application/json` and `text/event-stream` as media ranges with positive weights in `Accept`. A quoted parameter mentioning a media type, or a range with `q=0`, no longer counts as offering it. |
+| Approval reviews | Prompt reviewers for a single-line verdict with one label (for example `ALLOW — within policy`), avoiding alternative labels or opening the explanation with `DENY` or `ASK`. Audit past approvals separately if your reviewers emitted ambiguous replies. |
+| Output reviews & grading | Keep label-first `PASS` replies on one line without conflicting labels, and set `on_error: :fail` whenever an output review is mandatory. Regenerate baselines that use `Eval.judge/1` for scoring revision `2` (older verified cases appear under `changed_cases`). |
+| Reviewer limits & classifiers | Pass state explicitly to custom approval models, which now run in a monitored task sharing a single timeout across both attempts. Set `:estimated_tokens` on classifiers subject to token quotas and align spending policies — admission failures now stop output validation even under `on_error: :accept`. |
+| Cost estimates | Keep token coverage accurate: a stream update with neither input nor output measured preserves the previous subtotal, while a measured zero can update the price. Handle `{:partial, cents}` when flat token pricing overflows. |
+| Eval reports | Report JSON remains v1. If your application generates reports directly, include each grade once per attempt, emit `null` for both score and pass flag on abstention, and provide counts for every measured token total. |
+| OTP diagnostics | Server and Session status summaries omit user-defined metadata keys; use `ExAgent.Runtime.info/2` for operational inspection and restrict raw process inspection to trusted operators. |
+| Permissions | Tool name globs match the entire name, including newlines. Double-check rules for any host-defined tool names containing whitespace. |
+| Volatile jobs | Keep explicit job IDs unique until their notification callbacks finish — an active callback reserves its ID even after the result is evicted from history. |
+| Workflow callbacks | Input mappers, selectors, merges and standalone tool argument mappers now run in separate tasks. Pass inputs explicitly, keep mappers pure, and set deadlines on long-running work. |
+| Omitted responses | Leave `payload_omitted` unset in adapter, hook and redactor replies, keeping marked responses for diagnostics only. Replace recorded fixtures containing omitted responses with complete evidence before replay. |
+| Custom adapters | Return complete `Classifier.Result`, `Message.Usage`, `Message.Response` and response part structs with valid `DateTime` timestamps, UTF-8 text, a plain `details` map on usage, map `metadata` on parts, and zero-based indices on argument previews. |
+| Capability hooks | Update existing structs, return proper lists, and keep request and response parts in their respective roles. Select tools directly from the inventory (whose prepared validators take precedence) and preserve numeric types on read-only fields and inventory tools. |
+| Signals & actor checkpoints | Build signals with `Signal.new/3` and store custom extensions under `:metadata`. Ensure JSON keys and calendar tags are unique when importing actor state. |
+
+If an older cassette ends on an ambiguous verdict, replay may now expect one
+extra reply for the format retry. See
+[Replay an evaluation suite in CI](testing.md#replay-an-evaluation-suite-in-ci)
+for refreshing scripted cassettes without overwriting existing recordings.
+
+**Companion packages in the source checkout:** `exagent_dashboard` now requires
+a patched Phoenix (`1.6.19`, `1.7.26` or `1.8.18+`) and LiveView (`1.0.21`,
+`1.1.35` or `1.2.16+`) with Phoenix HTML `>= 3.3.5` (3.x) or `>= 4.4.0` (4.x),
+and `exagent_ash` requires Ash `~> 3.41`.
 
 ## Upgrade from 3.1 to 3.2
 
@@ -13,7 +67,7 @@ applications need almost no code changes — all stable APIs, defaults, and
 
 - **Update ExAgent and stock ReqLLM `~> 1.32.0` together:** if your `mix.exs`
   pins `{:exagent, "~> 3.1.0"}` (which admits only `3.1.x` patches), bump your
-  `:exagent` requirement to `~> 3.2.0` (or `~> 3.1`) and run
+  `:exagent` requirement to `~> 3.2.1` (or `~> 3.1`) and run
   `mix deps.update exagent req_llm`. Buffered OpenAI Chat errors now populate
   `RequestError.retry_after_ms` from valid `Retry-After` headers, so
   `ExAgent.Models.Fallback` skips a retry when the provider's requested delay
@@ -161,7 +215,7 @@ until the next confirmed turn or subject erasure.
 
 ### Offer Ash actions with durable approval
 
-Install the candidate `exagent_ash` 0.1.0 in an Ash 3.39.1+ app.
+Install the candidate `exagent_ash` 0.1.0 in an Ash 3.41.0+ app.
 In an AshPostgres host, `mix igniter.install exagent_ash` generates
 the ExAgent Store migration. Apply it with `mix ecto.migrate`
 and configure `ExAgent.Store.Postgres` for C7.

@@ -113,6 +113,8 @@ defmodule ExAgent.Tool do
   Options are `:deps`, `:permissions`, `:approve`, an absolute `:deadline`, a
   positive millisecond `:timeout` and (only for reads) a positive `:attempts`.
   Reads retry only failed or uncertain calls. The default is one attempt.
+  If a retry never starts the tool, the receipt retains the last dispatched
+  attempt's outcome and counts the refused run in `:attempts`.
   """
   @spec execute(t(), term(), keyword()) :: {:ok, ExAgent.Tool.Receipt.t()}
   defdelegate execute(tool, args, opts \\ []), to: ExAgent.Tool.Execution
@@ -132,7 +134,9 @@ defmodule ExAgent.Tool do
   other outcome. The report holds ordered `:receipts` and zero-based index
   lists `:confirmed`, `:failed`, `:unknown` and `:not_started`. After a
   failure, `:compensations` lists `{index, undo_receipt}` in reverse order
-  of confirmation. Each declared compensation is attempted once.
+  of confirmation. Each declared compensation is considered once. The shared
+  deadline also applies to the compensation mapper and undo tool. A mapper
+  that runs out of time gets a `:not_executed` receipt with `:deadline_exceeded`.
   """
   @spec execute_many(list(), keyword()) :: {:ok | :error, map()}
   defdelegate execute_many(entries, opts \\ []), to: ExAgent.Tool.Composition, as: :many
@@ -144,6 +148,8 @@ defmodule ExAgent.Tool do
   list as in `execute_many/2`. The mapper takes the initial input and the
   ordered list of earlier receipts and returns tool arguments. Options are
   those of `execute/3`. Reports and compensation follow `execute_many/2`.
+  Argument and compensation mappers run in separate tasks. Keep them pure
+  and pass data explicitly. Use `:deadline` to bound the entire chain.
   """
   @spec chain(list(), term(), keyword()) :: {:ok | :error, map()}
   defdelegate chain(steps, input, opts \\ []), to: ExAgent.Tool.Composition
@@ -314,7 +320,7 @@ defmodule ExAgent.Tool do
     do: %{tool | prepared_validator: nil, prepared_result_validator: nil}
 
   @doc false
-  def same_tool?(%__MODULE__{} = a, %__MODULE__{} = b), do: identity(a) == identity(b)
+  def same_tool?(%__MODULE__{} = a, %__MODULE__{} = b), do: identity(a) === identity(b)
 
   @doc false
   # Reuse a prepared validator only for its exact schema. The private build

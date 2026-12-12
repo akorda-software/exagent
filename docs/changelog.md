@@ -6,6 +6,104 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [3.2.1] - 2026-12-12
+
+ExAgent 3.2.1 is a maintenance release over 3.2.0 that hardens approval
+decisions, durable workflow recovery, streaming, usage accounting and
+dependency security. All stable 3.2 APIs, `ExAgent.Store` format level `1` and
+existing continuation records remain compatible with no database migration. See
+the [upgrade guide](guides/migration.md#upgrade-from-320-to-321) for dependency
+updates, custom adapter checks and evaluation baselines.
+
+### Approvals and evaluation
+
+- **Strict verdict parsing:** Contradictory or hedged verdicts such as
+  `ALLOW→DENY`, `**ALLOW**?` or `PASS / FAIL` now trigger the format retry
+  instead of passing through. Prompt reviewers for a single-line verdict with
+  one clear label; a second invalid tool verdict escalates or leaves a
+  persisted review pending. Previously stored decisions are untouched (audit
+  past approvals separately if your reviewer emitted ambiguous text).
+- **Shared deadlines and task isolation for reviewers:** Initial tool reviews
+  and format retries share a single deadline, and a blocked reviewer stops when
+  time expires. Because custom approval models run in a monitored task, pass
+  state explicitly. Delayed Store clock replies can no longer extend an expired
+  approval grant.
+- **Fail-closed classifiers and admission checks:** A late classifier reply can
+  no longer authorize an action. Missing token estimates for quotas,
+  unconfirmed admissions and incompatible budget policies now halt output
+  validation even when `on_error: :accept` is configured; use `on_error: :fail`
+  whenever an output review is mandatory.
+- **Eval judge revision 2 and stricter report loading:** Refresh `Eval.judge/1`
+  baselines for scoring revision `2` (saved JSON reports stay on v1 and earlier
+  reports remain readable). Scripted cassettes that previously ended on an
+  ambiguous verdict may need an extra reply for the format retry; see
+  [replay in CI](guides/testing.md#replay-an-evaluation-suite-in-ci). The
+  report reader now rejects duplicate grades and inconsistent token
+  measurements.
+
+### Execution and recovery
+
+- **Exact UTC deadlines on workflow resume:** Resumed `Composition` and `Flow`
+  steps now preserve the saved UTC deadlines of active ancestors (capped by any
+  tighter host deadline), fixing millisecond rounding that could previously
+  cause `invalid_record` after an approval.
+- **Honest pre- and post-dispatch tool outcomes:** A tool stopped before
+  dispatch now reports `:not_executed`, while interrupted writes after dispatch
+  stay `:uncertain` even without a heap limit and preserve known usage. Always
+  inspect `Continuation.get/2` first,
+  [reconcile uncertain effects](guides/durability-and-approvals.md#recover-uncertainty-explicitly),
+  and reserve `Continuation.recover/3` for expired claims.
+- **Task-isolated workflow callbacks:** Candidate workflow mappers, selectors,
+  merges and standalone tool argument mappers now run in separate tasks so the
+  Writer can renew its lease and enforce deadlines while callbacks execute.
+  Pass data explicitly and keep mappers pure. When admission refuses a retry on
+  a standalone read, the receipt retains the previous actual outcome.
+- **Whole-name permission globs, capability integrity and response validation:**
+  Tool permission globs now match the entire name, including line breaks.
+  Capability hooks must select tools from the inventory and preserve read-only
+  fields. Malformed responses or responses marked `payload_omitted` cannot
+  trigger tool calls (replace any recorded fixtures containing omitted
+  responses before replay).
+- **Streaming completion and Anthropic reasoning metadata:** A queued tool
+  event no longer masks a completed stream's terminal result. The Anthropic
+  Messages profile preserves signed and redacted reasoning when stock ReqLLM
+  attaches native replay metadata.
+- **Usage accounting, budgets and pricing overflow:** Unavailable token
+  placeholders can no longer reset an estimated budget subtotal. Cache hit
+  ratios and OpenTelemetry follow the latest measured counter (including zero)
+  across aliased field names. If flat token pricing overflows floating-point
+  arithmetic, the estimator returns a `{:partial, cents}` subtotal so budget
+  checks keep working.
+- **Bounded memory retention and continuation command checks:** Small binary
+  slices retained after decoding now detach from large source buffers.
+  Continuation commands verify the 8 MiB size cap without performing a second
+  sorted JSON encoding (idempotency digests still use canonical JSON).
+- **Jobs, signals, Bus and actor timers:** Volatile `Jobs` keep explicit IDs
+  reserved until notification delivery completes, and registry lookups respect
+  job and quota deadlines. Failing `Bus.await/3` predicates return
+  `{:error, :check_failed}`, invalid signals and timer replacements leave
+  existing state intact, and positive actor delays wait the full interval so
+  the same cron instant is never scheduled twice.
+- **Redacted OTP status summaries:** Server, Session and worker OTP status
+  summaries omit private execution state and host metadata keys; use
+  `ExAgent.Runtime.info/2` for operational diagnostics.
+- **MCP HTTP `Accept` negotiation:** The MCP HTTP Plug preserves quoted
+  `Accept` parameters; POST clients must offer both `application/json` and
+  `text/event-stream` with positive weights.
+
+### Dependencies
+
+- **Consumer floors:** Run `mix deps.update exagent hpax decimal` (plus `plug`
+  if installed), followed by `mix deps.get`. ExAgent now requires HPAX
+  `>= 1.1.1` (1.x), Decimal `>= 3.1.2` (3.1.x) or `>= 3.2.1` (3.x, required
+  even without Ecto), and optional Plug `>= 1.20.6` (1.x). WebSockex `0.5.2`
+  verifies TLS peers by default and clears its Elixir 1.20 bitstring warnings.
+- **Igniter and companion packages:** ExAgent and candidate `exagent_ash`
+  exclude Igniter `0.8.1` through `0.8.3` (`CVE-2026-82584`), and `exagent_ash`
+  requires Ash `3.41+` in 3.x. See the
+  [upgrade guide](guides/migration.md#upgrade-from-320-to-321) for
+  `exagent_dashboard`'s Phoenix and LiveView floors.
+
 ## [3.2.0] - 2026-12-07
 
 ExAgent 3.2.0 is a strictly additive minor release over 3.1.0: all stable 3.0

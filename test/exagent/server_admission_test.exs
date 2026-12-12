@@ -7,27 +7,20 @@ defmodule ExAgent.ServerAdmissionTest do
 
   @wait 8_000
 
-  defmodule LostCommitAck do
-    defdelegate capabilities(table), to: Store.ETS
-    defdelegate load_record(table, key), to: Store.ETS
-    defdelegate transition(table, key, expected, cmd), to: Store.ETS
-    defdelegate scan_records(table, ns, q), to: Store.ETS
-
-    def turn_admission(table, scope, key, action) do
-      case Store.ETS.turn_admission(table, scope, key, action) do
-        {:ok, {:new, _}} -> exit(:lost_reply)
-        other -> other
-      end
-    end
-  end
-
-  defmodule LostCancellationAck do
+  defmodule LostAdmissionAck do
     def capabilities({{mod, config}, _, _}), do: mod.capabilities(config)
     def load_record({{mod, config}, _, _}, key), do: mod.load_record(config, key)
     def scan_records({{mod, config}, _, _}, ns, query), do: mod.scan_records(config, ns, query)
 
     def transition({{mod, config}, _, _}, key, expected, cmd),
       do: mod.transition(config, key, expected, cmd)
+
+    def turn_admission({{mod, config}, _, :claimed}, scope, key, action) do
+      case mod.turn_admission(config, scope, key, action) do
+        {:ok, {:new, _}} -> exit(:lost_reply)
+        other -> other
+      end
+    end
 
     def turn_admission({{mod, config}, _, :committed}, scope, key, {:cancel, _, _} = action) do
       {:ok, _} = mod.turn_admission(config, scope, key, action)
@@ -202,6 +195,9 @@ defmodule ExAgent.ServerAdmissionTest do
     end
   end
 
+  # This is 130 serial durable turns in a single test. Keep the individual
+  # completion deadlines even on an instrumented VM under scheduler load.
+  @tag timeout: 180_000
   test "a default conversation admits 65 recent prompts and their Jobs notices" do
     agent = ExAgent.new(model: %ExAgent.Models.Test{label: "done"})
     opts = Keyword.replace!(opts(self()), :agent, agent)
@@ -379,30 +375,44 @@ defmodule ExAgent.ServerAdmissionTest do
     assert Server.receipt(server, key) == receipt
   end
 
-  test "commit without an ACK preserves intent before any C7 or model dispatch" do
-    opts = opts(self()) ++ [continuation: config(:ephemeral), store: {LostCommitAck, Store.ETS}]
-    key = Server.new_admission_key()
-    {:ok, first} = Server.start_link(opts)
+  for {mode, store} <- [
+        ephemeral: {Store.ETS, Store.ETS},
+        durable: {Store.Postgres, ExAgent.TestRepo}
+      ] do
+    if mode == :durable, do: @tag(:postgres)
+    @mode mode
+    @store store
+    test "#{mode} commit without an ACK preserves intent before any C7 or model dispatch" do
+      opts = opts(self()) ++ [continuation: config(@mode), store: @store]
+      adapter = {LostAdmissionAck, {@store, self(), :claimed}}
+      key = Server.new_admission_key()
+      {:ok, first} = Server.start_link(Keyword.put(opts, :store, adapter))
 
-    assert {:error, {:delivery_unconfirmed, "original-request"}} =
-             Server.send_message(first, "once",
-               idempotency_key: key,
-               request_id: "original-request"
-             )
+      assert {:error, {:delivery_unconfirmed, "original-request"}} =
+               Server.send_message(first, "once",
+                 idempotency_key: key,
+                 request_id: "original-request"
+               )
 
-    GenServer.stop(first)
-    {:ok, restored} = Server.start_link(opts)
+      GenServer.stop(first)
+      {:ok, restored} = Server.start_link(opts)
 
-    assert {:ok, %{status: :admitted, request_id: "original-request"}} =
-             ack = Server.receipt(restored, key)
+      assert {:ok, %{status: :admitted, request_id: "original-request"}} =
+               ack = Server.receipt(restored, key)
 
-    assert Server.send_message(restored, "once", idempotency_key: key) == ack
+      assert Server.send_message(restored, "once", idempotency_key: key) == ack
 
-    assert {:error, :not_found} =
-             Store.load_record(Store.scoped(:ets, opts[:namespace]), :agent, opts[:agent_id])
+      assert {:error, :idempotency_conflict} =
+               Server.send_message(restored, "other", idempotency_key: key)
 
-    refute_received {:effect, _}
-    GenServer.stop(restored)
+      assert {:ok, []} = Server.turns(restored)
+
+      assert {:error, :not_found} =
+               Store.load_record(Store.scoped(@store, opts[:namespace]), :agent, opts[:agent_id])
+
+      refute_received {:effect, _}
+      GenServer.stop(restored)
+    end
   end
 
   test "a persisted keyed chat retries with idle-only admission and its original expiry" do
@@ -449,7 +459,8 @@ defmodule ExAgent.ServerAdmissionTest do
 
   test "the guide recovers the saved request and run IDs after a lost admission acknowledgement" do
     manager = __MODULE__.Chats
-    opts = opts(self()) ++ [continuation: config(:ephemeral), store: {LostCommitAck, Store.ETS}]
+    adapter = {LostAdmissionAck, {{Store.ETS, Store.ETS}, self(), :claimed}}
+    opts = opts(self()) ++ [continuation: config(:ephemeral), store: adapter]
     conversation = {opts[:namespace], opts[:agent_id]}
     start_supervised!({Conversations, name: manager, server: fn ^conversation -> opts end})
 
@@ -703,7 +714,7 @@ defmodule ExAgent.ServerAdmissionTest do
   end
 
   test "an admitted read cannot release a queued turn after a potentially late cancellation CAS" do
-    store = {LostCancellationAck, {{Store.ETS, Store.ETS}, self(), :delayed}}
+    store = {LostAdmissionAck, {{Store.ETS, Store.ETS}, self(), :delayed}}
     opts = opts(self()) ++ [continuation: config(:ephemeral), store: store]
     server = start_supervised!({Server, opts})
     subscribe(opts)
@@ -904,7 +915,7 @@ defmodule ExAgent.ServerAdmissionTest do
 
     test "#{mode} Store recovers a committed cancellation with a lost acknowledgement before removal" do
       store = if @store == :ets, do: {Store.ETS, Store.ETS}, else: @store
-      adapter = {LostCancellationAck, {store, self(), :committed}}
+      adapter = {LostAdmissionAck, {store, self(), :committed}}
       opts = opts(self()) ++ [continuation: config(@mode), store: adapter]
       server = start_supervised!({Server, opts})
       subscribe(opts)
@@ -927,7 +938,7 @@ defmodule ExAgent.ServerAdmissionTest do
 
     test "#{mode} Store retains the cancellation of keyed work during an orderly stop" do
       store = if @store == :ets, do: {Store.ETS, Store.ETS}, else: @store
-      adapter = {LostCancellationAck, {store, self(), :committed}}
+      adapter = {LostAdmissionAck, {store, self(), :committed}}
       opts = opts(self()) ++ [continuation: config(@mode), store: adapter]
       subscribe(opts)
       {manager, conversation, server} = managed_owner(opts)
@@ -956,7 +967,7 @@ defmodule ExAgent.ServerAdmissionTest do
 
     test "#{mode} orderly stop reports an unconfirmed keyed cancellation and keeps the receipt readable" do
       store = if @store == :ets, do: {Store.ETS, Store.ETS}, else: @store
-      adapter = {LostCancellationAck, {store, self(), :delayed}}
+      adapter = {LostAdmissionAck, {store, self(), :delayed}}
       opts = opts(self()) ++ [continuation: config(@mode), store: adapter]
       subscribe(opts)
       {manager, conversation, server} = managed_owner(opts)
