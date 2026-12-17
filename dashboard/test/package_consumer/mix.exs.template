@@ -13,7 +13,7 @@ defmodule ExAgent.Dashboard.PackageConsumer.MixProject do
         {:exagent, "~> 3.0", path: "vendor/exagent", override: true},
         {:lazy_html, "~> 0.1", only: :test},
         {:ecto_sql, "~> 3.12", only: :test},
-        {:postgrex, "~> 0.23.0", only: :test}
+        {:postgrex, "~> 0.23.1", only: :test}
       ]
     ]
   end

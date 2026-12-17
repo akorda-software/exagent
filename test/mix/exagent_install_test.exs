@@ -543,7 +543,7 @@ defmodule ExAgent.InstallTest do
     files =
       skeleton()
       |> Map.delete("lib/chat_host/accounts/scope.ex")
-      |> Map.update!("mix.exs", &String.replace(&1, ~s(      {:oban, "2.24.2"},\n), ""))
+      |> Map.update!("mix.exs", &Regex.replace(~r/      \{:oban, "[^"]+"\},\n/, &1, ""))
       |> Map.update!(
         "config/config.exs",
         &Regex.replace(~r/config :chat_host, Oban,\n(?:  .+\n)+\n/, &1, "")

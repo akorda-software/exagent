@@ -170,7 +170,7 @@ module docs before using a member, option, field, variant or Mix switch.
   and deliver single-attempt HMAC-SHA256 webhooks with
   `ExAgent.Coordination.Webhook` (candidate) (run in a job and reconcile
   `:unconfirmed` by signal ID).
-- **Models & ReqLLM 1.32:** check the profile's `forced_tool_choice` field
+- **Models & ReqLLM 1.33:** check the profile's `forced_tool_choice` field
   (candidate, struct default `false`; ReqLLM resolves it per model) on
   `Model.profile/1`. Tool-based structured output on Claude Sonnet 5.5, Opus
   5.5, Fable 5.1/5.2 and Mythos 5.1/5.2 (direct Anthropic,
@@ -179,10 +179,11 @@ module docs before using a member, option, field, variant or Mix switch.
   choice and `:output_retries` (Mythos 5.1/5.2 require a catalogue with tools
   enabled or an inline `LLMDB.Model` spec declaring tools, else bare string
   IDs return `{:unsupported, :tools}` before HTTP; inline specs can also set
-  `capabilities.tools.forced_choice`). ReqLLM `~> 1.32.0` preserves valid
+  `capabilities.tools.forced_choice`). ReqLLM `~> 1.33.0` preserves valid
   `Retry-After` headers on buffered OpenAI Chat errors in `RequestError`'s
-  `:retry_after_ms` field and maps Anthropic `stop_reason: "refusal"` to
-  `:content_filter` without `stop_details`.
+  `:retry_after_ms` field, maps Anthropic `stop_reason: "refusal"` to
+  `:content_filter` without `stop_details`, and emits `usage_reported`
+  cache-count flags across built-in providers.
 - **Telemetry & debug logging:** `ExAgent.Telemetry.metrics/0` now also defines
   Jobs queue series (`:store_label` on `exagent.job.queue_depth.depth` (candidate
   gauge)), `exagent.tool.standalone.count`, and candidate actor, topology, router,

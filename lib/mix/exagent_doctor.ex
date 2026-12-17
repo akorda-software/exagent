@@ -118,11 +118,7 @@ defmodule ExAgent.Mix.Doctor do
     _ = Application.load(:llm_db)
     version = Application.spec(:llm_db, :vsn)
 
-    generated_at =
-      case LLMDB.Store.snapshot() do
-        %{meta: meta} -> meta[:source_generated_at]
-        nil -> (LLMDB.Packaged.snapshot() || %{})["generated_at"]
-      end
+    generated_at = LLMDB.loaded_catalog_revision().generated_at
 
     age = catalogue_age(generated_at)
 

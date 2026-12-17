@@ -1,7 +1,7 @@
 # Diseño de ExAgent
 
-Contratos vigentes por subsistema tras la publicación de 3.2.0, con el
-parche de mantenimiento 3.2.1 preparado en `main`. Es un documento vivo:
+Contratos vigentes por subsistema tras la publicación de 3.2.1, con el
+parche de mantenimiento 3.2.2 preparado en `main`. Es un documento vivo:
 describe lo que el código hace hoy, sus invariantes y las decisiones que siguen
 en pie. Cuando cambie un contrato, actualiza la sección del subsistema y añade
 una entrada breve al [registro de decisiones](#12-registro-de-decisiones).

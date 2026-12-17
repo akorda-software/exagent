@@ -44,16 +44,16 @@ call — every OTP, persistence and coordination layer is opt-in.
 
 ```elixir
 def deps do
-  [{:exagent, "~> 3.2.1"}]
+  [{:exagent, "~> 3.2.2"}]
 end
 ```
 
 Verified on Elixir 1.18.4 / OTP 28 and Elixir 1.20.0 / OTP 29. A one-shot run
 needs no database. [Credentials and `.env` loading](docs/guides/getting-started.md)
 
-Upgrading from 3.2.0? See the
-[3.2.1 upgrade guide](docs/guides/migration.md) for dependency floors,
-approval verdict rules and workflow callback changes.
+Upgrading from an earlier 3.2 release? See the
+[upgrade guide](docs/guides/migration.md) for the ReqLLM `1.33` / Mint `1.12.1`
+dependency updates, approval verdict rules and workflow callback changes.
 
 ## Quick start
 

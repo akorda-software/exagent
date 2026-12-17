@@ -2330,8 +2330,9 @@ defmodule ExAgent.Models.ReqLLM do
 
   # Stock fills counters a provider omitted with zero, so a dimension is
   # available only with evidence: the `usage_reported` flag stock sets
-  # (input and output on every built-in wire, cache read and write on
-  # Anthropic), else a positive cache count, which stock never invents.
+  # (input and output on every built-in wire, plus cache read and write across
+  # built-in providers since ReqLLM 1.33.0), else a positive cache count, which
+  # stock never invents.
   # Reasoning needs the provider's own detail: stock may infer a Chat count
   # from reasoning text as the whole completion count, and Anthropic reports
   # no thinking count. Each 3.0 profile also states its input semantics (cached

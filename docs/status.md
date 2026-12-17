@@ -1,9 +1,36 @@
 # Support and release status
 
-ExAgent 3.2.1 is a maintenance release for 3.2.0. All stable APIs and
+ExAgent 3.2.2 is a maintenance release for 3.2.x. All stable APIs and
 `ExAgent.Store` format level `1` remain compatible, so existing databases need
 no migration. See the [changelog](changelog.md) and
-[upgrade guide](guides/migration.md#upgrade-from-320-to-321).
+[upgrade guide](guides/migration.md#upgrade-from-321-to-322).
+
+## 3.2.2 verification
+
+The live provider qualifications below belong to their dated releases; this
+patch was verified offline using scripted models, local HTTP/SSE fixtures, ETS
+and a private PostgreSQL 17.4 cluster (no paid provider calls).
+
+- **Full validation gate (`bin/check --partitions 9 --integrations`).** Passed
+  all 21 stages on Elixir 1.20.0 / OTP 29: **5,081** core offline cases across
+  9 isolated partitions, **37** Dashboard, **10** Ash and **15** Kino tests,
+  clean Dialyzer across all four Mix projects (zero unfiltered warnings, zero
+  unnecessary skips), strict ExDoc and HTML/Markdown/EPUB link verification,
+  optional-dependency probes (`without_ecto`, `without_nx`, `without_crontab`),
+  and byte-identical Hex TAR isolation checks.
+- **PostgreSQL 17.4.** Private PostgreSQL 17.4 passed **457** core SQL tests
+  (453 tests + 4 properties) and **4** Dashboard SQL tests on `postgrex 0.23.1`
+  and `oban 2.24.3`.
+- **Clean TAR consumer profiles & dependency audit.** All five repository
+  lockfiles passed `mix hex.audit` with zero advisories and zero retired
+  packages, and `toml` is removed from every lockfile via LLMDB `2026.12.2` /
+  ReqLLM `1.33.0`. On Elixir 1.18.4 / OTP 28, all four clean TAR consumer
+  profiles (`none`, `api`, `sdk`, `exporter`) passed **8/8** runtime contracts
+  with **zero** dependency compiler warnings (`exit 0`). On Elixir 1.20.0 /
+  OTP 29, `none`, `api` and `sdk` passed **8/8** contracts with **zero**
+  compiler warnings, and `exporter` passed **8/8** contracts with only the 9
+  upstream `gproc 1.2.0` OTP 29 diagnostics (held back by `grpcbox 0.18.0`,
+  test-only in ExAgent).
 
 ## 3.2.1 verification
 

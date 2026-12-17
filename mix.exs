@@ -4,7 +4,7 @@ defmodule ExAgent.MixProject do
   use Mix.Project
 
   @source_url "https://github.com/akorda-software/exagent"
-  @version "3.2.1"
+  @version "3.2.2"
 
   def project do
     [
@@ -106,14 +106,14 @@ defmodule ExAgent.MixProject do
     [
       # CVE-2026-82584 affects only Igniter 0.8.1 through 0.8.3.
       {:igniter, "== 0.8.0 or ~> 0.8 and >= 0.8.4", optional: true, runtime: false},
-      {:req_llm, "~> 1.32.0"},
+      {:req_llm, "~> 1.33.0"},
       # Sign the offline Bedrock qualification requests with ReqLLM's IAM backend.
       {:ex_aws_auth, "~> 1.6", only: :test, optional: true},
       {:req, "~> 0.7.4"},
       {:finch, "~> 0.24"},
       # Decoder floors protect library consumers too; dependency lockfiles do
       # not constrain the applications that depend on a published Hex package.
-      {:mint, "~> 1.11"},
+      {:mint, "~> 1.12 and >= 1.12.1"},
       {:hpax, "~> 1.1 and >= 1.1.1"},
       # Without Ecto, Zoi also admits Decimal 2.x. Keep the 3.1.2 fixes
       # and exclude 3.2.0, which has a separate advisory.
@@ -145,7 +145,7 @@ defmodule ExAgent.MixProject do
       # Oban uses ecto_sql in every environment where the host includes it.
       # The host provides its PostgreSQL Repo and driver.
       {:ecto_sql, "~> 3.12", optional: true},
-      {:postgrex, "~> 0.23.0", only: :test},
+      {:postgrex, "~> 0.23.1", only: :test},
       {:stream_data, "~> 1.4", only: :test, runtime: false},
       # IANA zone database for the calendar adapter's DST vectors.
       {:tz, "~> 0.28.4", only: :test},

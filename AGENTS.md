@@ -12,8 +12,8 @@ one independent review per objective, no re-review chains or routine parent reru
 Give the owner causal edit scope, not per-file permission loops. Dispatched workers
 do not delegate or expand their task merely from reading another document.
 
-Current phase: maintenance release **3.2.1** prepared on `main` over `3.2.0`
-(published on Hex from `main` / tag `v3.2.0`), with future additive features
+Current phase: maintenance release **3.2.2** prepared on `main` over `3.2.1`
+(published on Hex from `main` / tag `v3.2.1`), with future additive features
 reserved for `3.3.0`.
 
 Branching model (2026-11-29):

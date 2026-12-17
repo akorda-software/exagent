@@ -1,8 +1,8 @@
 # Supported features and limits
 
-This guide describes ExAgent 3.2.1.
+This guide describes ExAgent 3.2.2.
 Its runtime targets are Elixir 1.18 / OTP 28 and Elixir 1.20 / OTP 29.
-The general model backend uses official ReqLLM 1.32. Applications can implement
+The general model backend uses official ReqLLM 1.33. Applications can implement
 `ExAgent.Model` for a different adapter.
 
 ## API stability
@@ -313,7 +313,10 @@ See [Observability](observability.md) for authentication, privacy and lifecycle.
 
 ## Dependency diagnostics
 
-Some stock TOML, WebSockex and gproc dependencies emit compiler diagnostics.
-Functional operation and a warning-free dependency graph are different properties.
-ExAgent uses official dependency releases; applications should review their
-chosen graph and avoid treating suppression as a repair.
+The default ExAgent dependency graph compiles cleanly after LLMDB `2026.12.2`
+removed `toml` and WebSockex `0.5.2` resolved its bitstring warnings. Optional
+test/host dependencies such as `gproc 1.2.0` (pulled in via `grpcbox 0.18.0`
+for `opentelemetry_exporter`) can still emit upstream compiler diagnostics on
+OTP 29. Functional operation and a warning-free dependency graph are different
+properties: ExAgent uses official dependency releases; applications should
+review their chosen graph and avoid treating suppression as a repair.

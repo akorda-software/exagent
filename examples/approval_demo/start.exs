@@ -5,11 +5,11 @@ Mix.install(
   [
     {:exagent, path: root},
     {:ecto_sql, "~> 3.14"},
-    {:postgrex, "~> 0.22"},
-    {:phoenix, "~> 1.8.18"},
-    {:phoenix_live_view, "~> 1.2.16"},
+    {:postgrex, "~> 0.23.1"},
+    {:phoenix, "~> 1.8.19"},
+    {:phoenix_live_view, "~> 1.2.17"},
     {:bandit, "~> 1.12"},
-    {:oban, "~> 2.24.0"}
+    {:oban, "~> 2.24.3"}
   ],
   lockfile: if(File.exists?(Path.join(root, "mix.lock")), do: Path.join(root, "mix.lock")),
   config: [req_llm: [load_dotenv: false]]

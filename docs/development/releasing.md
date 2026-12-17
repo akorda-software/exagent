@@ -1,7 +1,7 @@
 # Publicar ExAgent en Hex
 
-La versión de referencia es [ExAgent 3.2.0 en Hex](https://hex.pm/packages/exagent/3.2.0).
-El parche 3.2.1 se prepara localmente sobre esa versión. La publicación
+La versión de referencia es [ExAgent 3.2.1 en Hex](https://hex.pm/packages/exagent/3.2.1).
+El parche 3.2.2 se prepara localmente sobre esa versión. La publicación
 anterior de 3.0.0 conserva su [recibo](https://github.com/akorda-software/exagent/actions/runs/46252278105).
 (La primera publicación automatizada `2.0.0` conserva su
 [recibo histórico](../archive/orchestration/2026-10-01-v2-codex/RELEASE-PUBLICATION.md).)
@@ -109,7 +109,7 @@ moduledocs sin alterar el comportamiento publicado. Nunca se usa `--replace`.
 
    ```bash
    python3 test/support/release_workflow_test.py
-   python3 bin/release-check v3.2.1 --prepare
+   python3 bin/release-check v3.2.2 --prepare
    ```
 
    `--prepare` lee el checkout y construye el TAR offline antes de crear el

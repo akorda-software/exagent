@@ -109,7 +109,7 @@ defmodule G3.Coord32 do
     :ok = File.chmod(dir, 0o700)
     Logger.configure(level: :none)
     source = G3.Source.fingerprint()
-    "1.32.0" = version = to_string(Application.spec(:req_llm, :vsn))
+    "1.33.0" = version = to_string(Application.spec(:req_llm, :vsn))
 
     Transport.write(dir, "manifest.json", %{
       source: source,

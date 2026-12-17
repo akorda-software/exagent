@@ -6,6 +6,51 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [3.2.2] - 2026-12-17
+
+ExAgent 3.2.2 is a maintenance release over 3.2.1 that upgrades the runtime
+stack to stock ReqLLM `1.33.0`, LLMDB `2026.12.2`, Zoi `0.20.0` and Mint
+`1.12.1`, drops the transitive `toml` dependency and its compiler warnings, and
+raises security floors across the core and companion packages. All stable 3.2
+APIs, `ExAgent.Store` format level `1` and existing continuation records remain
+compatible with no database migration. See the
+[upgrade guide](guides/migration.md#upgrade-from-321-to-322).
+
+### Dependencies and security
+
+- **Stock ReqLLM `~> 1.33.0`, LLMDB `2026.12.2` and Zoi `0.20.0`:** Raises the
+  root package's ReqLLM requirement to `~> 1.33.0`, resolving LLMDB `2026.12.2`
+  (CDB catalog) and Zoi `0.20.0`. Because LLMDB `2026.12.2` drops `toml`, the
+  unmaintained `toml 0.7.0` package and all of its compiler warnings disappear
+  from clean ExAgent consumer builds. ReqLLM `1.33.0` also provides truthful
+  `usage_reported` cache-count flags across built-in providers (automatically
+  honored by `ExAgent.Models.ReqLLM`), Anthropic SSE stream error surfacing,
+  thinking-block replay ordering, tools preserved during structured text
+  generation and the refreshed December 2026 catalog.
+- **Mint `~> 1.12 and >= 1.12.1` runtime floor:** Raises the Mint requirement
+  for six HTTP/1, HTTP/2 and TLS `partial_chain` advisories fixed in Mint
+  `1.12.0` (`CVE-2026-144982`, `CVE-2026-140329`, `CVE-2026-134902`,
+  `CVE-2026-142018`, `CVE-2026-143856`, `CVE-2026-144881`) plus the OS trust
+  store and per-connection memory fix in `1.12.1`.
+- **Test and lockfile refreshes:** Raises the test-only Postgrex floor to
+  `~> 0.23.1` (`CVE-2026-151446`, `CVE-2026-139965`; `0.23.0` is retired) and
+  updates locked dependencies across all five repository graphs (`oban 2.24.3`,
+  `ex_aws_auth 1.10.0`, `earmark_parser 1.4.48`, `sourceror 1.13.1`,
+  `yaml_elixir 2.13.1`), with `mix hex.audit` clean everywhere.
+- **Companion packages (source checkout):** `exagent_dashboard` raises its
+  LiveView floor to `>= 1.0.22` / `>= 1.1.36` / `>= 1.2.17` (`CVE-2026-134907`,
+  `CVE-2026-147458`, `CVE-2026-144882`, locked to `1.2.18`) and updates locked
+  Phoenix to `1.8.19`. `exagent_ash` raises its Ash floor to
+  `~> 3.42 and >= 3.42.1` (`CVE-2026-141257`, `CVE-2026-137151`,
+  `CVE-2026-149518`, `CVE-2026-149755`, `CVE-2026-137158`).
+
+### Tooling
+
+- **`ExAgent.Mix.Doctor` CDB catalog inspection:** Reads the local catalog
+  timestamp from the public `LLMDB.loaded_catalog_revision/0` API instead of
+  the removed internal `LLMDB.Packaged` module, keeping `mix exagent.doctor`
+  compatible with LLMDB `2026.12.2+`.
+
 ## [3.2.1] - 2026-12-12
 
 ExAgent 3.2.1 is a maintenance release over 3.2.0 that hardens approval

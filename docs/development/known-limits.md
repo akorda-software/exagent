@@ -18,22 +18,22 @@ prolongar la espera indefinidamente.
 
 | Ruta | Aviso | Por qué sigue abierto |
 |---|---|---|
-| ReqLLM → llm_db → TOML 0.7.0 | 15 deprecaciones de charlists en 1.18; en 1.20, además, 4 ramas inalcanzables del decoder datetime | La [corrección de charlists](https://github.com/bitwalker/toml-elixir/pull/43) está mergeada, sin release en Hex; no cubre los avisos de tipos. |
-| Exporter de test → grpcbox 0.18.0 → gproc 1.2.0 | 8 bindings exportados desde subexpresiones y 1 `lists:zf` (OTP 29) | La [corrección](https://github.com/uwiger/gproc/pull/206) está en gproc 1.3, pero grpcbox exige `~> 1.2.0`. |
+| Exporter de test → grpcbox 0.18.0 → gproc 1.2.0 | 8 bindings exportados desde subexpresiones y 1 `lists:zf` (OTP 29) | La [corrección](https://github.com/uwiger/gproc/pull/206) está en gproc 1.3 y mergeada en `grpcbox` `main` (`#124`), pendiente de release en Hex (`grpcbox 0.18.0` exige `~> 1.2.0`). |
 
-WebSockex 0.5.2 elimina los 19 avisos de tamaño de bitstring de 0.5.1
-en los consumidores de Elixir 1.20. ExAgent no usa sus sesiones WebSocket.
+LLMDB 2026.12.2 (vía ReqLLM 1.33.0) elimina por completo `toml` del grafo de
+dependencias, y WebSockex 0.5.2 elimina los 19 avisos de tamaño de bitstring
+de 0.5.1 en Elixir 1.20. Con ello, los perfiles de consumidor sin OTLP exporter
+(`none`, `api`, `sdk`) compilan con cero avisos en Elixir 1.18 y 1.20.
 
-**Causa:** código upstream; no hay warnings de compilación de ExAgent.
-**Tratamiento:** el diagnóstico estricto de los consumidores del TAR sale 1 y se
-registra aparte de los contratos funcionales, que pasan. Sin fork, parche,
+**Causa:** código upstream en `gproc 1.2.0`; no hay warnings de compilación de
+ExAgent ni en su grafo runtime por defecto.
+**Tratamiento:** el diagnóstico estricto del perfil `exporter` en OTP 29 sale 1
+y se registra aparte de los contratos funcionales, que pasan. Sin fork, parche,
 override ni supresión. Los avisos de gproc son también deuda frente a futuras
 versiones de OTP.
-**Siguiente acción:** al publicarse una release compatible (TOML con los
-arreglos o grpcbox que admita gproc 1.3), adoptarla según
-[dependencias](dependencies.md) y repetir `./bin/check --package-consumers`;
-comprobar catálogo/resolución de modelos, fronteras HTTP/SSE o el grafo
-exporter y OTLP local, según el paquete.
+**Siguiente acción:** al publicarse una release de `grpcbox` que admita `gproc
+1.3`, adoptarla según [dependencias](dependencies.md) y repetir
+`./bin/check --package-consumers` comprobando el grafo exporter y OTLP local.
 
 ## Informes OTP del stream de ReqLLM
 

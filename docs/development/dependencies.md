@@ -7,16 +7,16 @@ publicación anteriores están en el
 
 ## Conjunto actual
 
-Elixir `~> 1.18` (llm_db, obligatorio vía ReqLLM, exige 1.18). El lock tiene 65
+Elixir `~> 1.18` (llm_db, obligatorio vía ReqLLM, exige 1.18). El lock tiene 64
 paquetes Hex, sin dependencias Git o de path ni overrides.
 
 | Paquete | Requisito | Lock | Alcance | Motivo del mínimo publicado |
 |---|---|---|---|---|
-| req_llm | `~> 1.32.0` | 1.32.0 | runtime | Backend stock. Conserva `Retry-After` en errores de OpenAI Chat buffered y separa en Gemini los resultados de herramientas del siguiente turno de texto. |
-| ex_aws_auth | `~> 1.6`, opcional | 1.9.0 | test | Firma SigV4 en las pruebas de Bedrock. |
+| req_llm | `~> 1.33.0` | 1.33.0 | runtime | Backend stock. Exige `llm_db >= 2026.12.2` (catálogo CDB sin `toml`), `mint >= 1.12.1` y admite `zoi 0.20.0`; añade `usage_reported` para contadores de caché y mejoras de streaming/Anthropic. |
+| ex_aws_auth | `~> 1.6`, opcional | 1.10.0 | test | Firma SigV4 en las pruebas de Bedrock. |
 | req | `~> 0.7.4` | 0.7.5 | runtime | Opciones Finch que usa ReqLLM. Webhook usa el pipeline mínimo de Req y el transporte HTTP/1 existente sobre Mint para conservar las cabeceras privadas y conciliar el inicio del envío. |
 | finch | `~> 0.24` | 0.25.0 | runtime | Cierra la conexión HTTP/1 tras un error antes de devolverla al pool. |
-| mint / hpax | `~> 1.11` / `~> 1.1 and >= 1.1.1` | 1.11.0 / 1.1.1 | runtime | Mint aún admite HPAX 1.1.0. El mínimo cubre CVE-2026-129527, CVE-2026-139970 y CVE-2026-144493. |
+| mint / hpax | `~> 1.12 and >= 1.12.1` / `~> 1.1 and >= 1.1.1` | 1.12.1 / 1.1.1 | runtime | Mint 1.12.1 cubre seis avisos HTTP/TLS de 1.12.0 (`CVE-2026-144982`, `CVE-2026-140329`, `CVE-2026-134902`, `CVE-2026-142018`, `CVE-2026-143856`, `CVE-2026-144881`) más la corrección de `:cacerts`/macOS. Mint aún admite HPAX 1.1.0; el mínimo de HPAX cubre CVE-2026-129527, CVE-2026-139970 y CVE-2026-144493. |
 | decimal | `~> 3.1.2 or ~> 3.2 and >= 3.2.1` | 3.2.1 | runtime | Uso directo en Tool.JSON y UsageLimits.Money. Sin Ecto, Zoi admite 2.x. El rango cubre [CVE-2026-32686](https://cna.erlef.org/cves/CVE-2026-32686.html), [CVE-2026-97853](https://cna.erlef.org/cves/CVE-2026-97853.html) y [CVE-2026-137152](https://cna.erlef.org/cves/CVE-2026-137152.html). |
 | jason | `~> 1.4` | 1.4.5 | runtime | — |
 | jsv | `~> 0.28.0` | 0.28.3 | runtime | Incluye la corrección GHSA-cvmg-hgv6-jqcp, admite IDNA 8 y ya cuenta la longitud en codepoints. |
@@ -31,20 +31,20 @@ paquetes Hex, sin dependencias Git o de path ni overrides.
 | opentelemetry_api_experimental | `~> 0.6.0`, opcional, `runtime: false` | 0.6.0 | host | Adapter de métricas con las aridades públicas 0.6. |
 | opentelemetry_experimental | `~> 0.6.0` | 0.6.0 | test | SDK de métricas para las pruebas. |
 | opentelemetry_exporter | `~> 1.11.0` | 1.11.0 | test | OTLP nativo local; 1.11 corrige booleanos de spans/resources. |
-| oban | `~> 2.24`, opcional | 2.24.2 | host | Cola PostgreSQL para `Jobs.Durable`. |
+| oban | `~> 2.24`, opcional | 2.24.3 | host | Cola PostgreSQL para `Jobs.Durable`. |
 | igniter | `== 0.8.0 or ~> 0.8 and >= 0.8.4`, opcional, `runtime: false` | 0.9.0 | generadores | El núcleo y Ash excluyen 0.8.1 a 0.8.3 por [CVE-2026-82584](https://cna.erlef.org/cves/CVE-2026-82584.html). |
-| ecto_sql / postgrex | `~> 3.12` opcional / `~> 0.23.0` | 3.15.0 / 0.23.0 | host / test | Oban depende de Ecto SQL. El host aporta el Repo y su driver. |
+| ecto_sql / postgrex | `~> 3.12` opcional / `~> 0.23.1` | 3.15.0 / 0.23.1 | host / test | Oban depende de Ecto SQL. El host aporta el Repo y su driver; el test usa Postgrex 0.23.1+ (`CVE-2026-151446`, `CVE-2026-139965`). |
 | stream_data | `~> 1.4` | 1.4.0 | test | Generación y reducción de secuencias de comandos para las propiedades de C7. |
 | ex_doc | `~> 0.40.4` | 0.40.5 | dev | Tooling de documentación. |
 | crontab | `~> 1.2`, opcional | 1.2.1 | host | Parser de expresiones de `Coordination.Actors.Calendar` (cinco campos, segundos y apodos). Sin él, `Calendar.new/1` lanza `ArgumentError`. |
 | tz | `~> 0.28.4` | 0.28.4 | test | Base IANA para las pruebas del calendario. El host elige su propia base de zonas. |
 
-ReqLLM 1.32.0 exige `llm_db ~> 2026.11.4` y `zoi ~> 0.19.0`. Hex resuelve
-2026.11.6 y 0.19.0. El catálogo 2026.12.0 y Zoi 0.20.0 quedan pendientes de
-que upstream amplíe esos rangos. grpcbox 0.18.0 exige `gproc ~> 1.2.0` y
-excluye 1.3.0 en el grafo del exporter de test. Nx admite complex 1.1.0.
-El lock también incluye nimble_options 1.2.0, splode 0.3.3, toml 0.7.0,
-websockex 0.5.2 y tls_certificate_check 1.37.0.
+ReqLLM 1.33.0 exige `llm_db >= 2026.12.2`, `mint >= 1.12.1 and < 2.0.0` y
+`zoi ~> 0.19.0 or ~> 0.20.0`. Hex resuelve `llm_db 2026.12.2`, `zoi 0.20.0` y
+`mint 1.12.1`, y elimina `toml` del grafo de dependencias. Solo `grpcbox 0.18.0`
+sigue fijando `gproc ~> 1.2.0` y excluyendo `1.3.0` en el grafo del exporter de
+test. Nx admite complex 1.1.0. El lock también incluye nimble_options 1.2.0,
+splode 0.3.3, websockex 0.5.2 y tls_certificate_check 1.37.0.
 
 Con las dependencias de test ya compiladas, ejecuta desde la raíz
 `elixir test/support/without_ecto.exs`. En una VM nueva, la sonda compila
@@ -72,26 +72,31 @@ nombrando la dependencia optativa.
 
 Aplicaciones del repositorio con su propio grafo:
 
-- Dashboard y la demo de aprobación usan Phoenix 1.8.18 y LiveView 1.2.16.
+- Dashboard y la demo de aprobación usan Phoenix 1.8.19 y LiveView 1.2.18.
   Dashboard admite también las ramas corregidas de
   [Phoenix](https://cna.erlef.org/cves/CVE-2026-121807.html) y
-  [LiveView](https://cna.erlef.org/cves/CVE-2026-144442.html). LiveView
+  LiveView (`>= 1.0.22` / `>= 1.1.36` / `>= 1.2.17`, que cubren
+  [CVE-2026-144442](https://cna.erlef.org/cves/CVE-2026-144442.html),
+  `CVE-2026-134907`, `CVE-2026-147458` y `CVE-2026-144882`). LiveView
   admite también versiones de [Phoenix HTML](https://cna.erlef.org/cves/CVE-2026-117645.html)
   con avisos. El requisito opcional del dashboard mantiene las ramas 3.3.5+
   y 4.4.0+ corregidas. Las pruebas usan
-  [LazyHTML](https://cna.erlef.org/cves/CVE-2026-92106.html) desde 0.1.13.
-- La integración de Ash requiere 3.41.0 por las correcciones de autorización
-  en políticas de lectura, comprobaciones en ejecución y aislamiento por tenant.
+  [LazyHTML](https://cna.erlef.org/cves/CVE-2026-92106.html) desde 0.1.13 y
+  Postgrex desde 0.23.1.
+- La integración de Ash requiere `~> 3.42 and >= 3.42.1` por las correcciones de
+  autorización en políticas de lectura, comprobaciones en ejecución, bulk
+  updates/destroys y aislamiento por tenant (`CVE-2026-141257`,
+  `CVE-2026-137151`, `CVE-2026-149518`, `CVE-2026-149755`, `CVE-2026-137158`).
   Su lock resuelve Spark 2.7.12.
 - El consumidor de `gen-live` congela el grafo de Phoenix y Oban en
   `test/fixtures/phx_skeleton/mix.lock.source`. Comprueba el lock al preparar
   el proyecto y registra su hash en el informe de ejecución. La plantilla
-  parte de Phoenix 1.8.18 con autenticación. Actualiza explícitamente
-  bcrypt_elixir a 4.0.0 y dns_cluster a 0.3.1 frente a los rangos que
-  generan `phx.gen.auth` y `phx.new`. También exige versiones corregidas
-  de [Swoosh](https://cna.erlef.org/cves/CVE-2026-54893.html),
-  [Postgrex](https://cna.erlef.org/cves/CVE-2026-66838.html), Phoenix HTML,
-  Igniter y LazyHTML. Estos cambios pertenecen al host de prueba.
+  parte de Phoenix 1.8.19 con autenticación, LiveView 1.2.18, Oban 2.24.3 y
+  Postgrex 0.23.1. Actualiza explícitamente bcrypt_elixir a 4.0.0 y
+  dns_cluster a 0.3.1 frente a los rangos que generan `phx.gen.auth` y
+  `phx.new`. También exige versiones corregidas de
+  [Swoosh](https://cna.erlef.org/cves/CVE-2026-54893.html), Postgrex, Phoenix
+  HTML, Igniter y LazyHTML. Estos cambios pertenecen al host de prueba.
 
 ## Política
 
@@ -169,13 +174,13 @@ versión/commit).
 | **W-07** | `req_llm` · Obs | `1.31.0` | `Observability.ReqLLM.Maintenance` (pruning TTL de tabla ETS de spans abandonados; **no promover a estable**) | Cuando stock limpie spans por vivacidad del proceso, verificar `req_llm_maintenance_test.exs` matando owner con otra petición activa y retirar el child opcional. | Abierta |
 | **W-08** | `req_llm` · Modelos | `1.31.0` | Cierre ordenado del `StreamServer` en `lib/exagent/models/req_llm_stream.ex:280` | Cuando matar/detener un stream stock no emita crash reports OTP, validar cancelación en streaming y simplificar el cierre. | Abierta |
 | **W-09** | `req_llm` · Modelos | `1.31.0` | `lib/exagent/models/req_llm/citations.ex` (citas Anthropic descartadas y rangos Responses aplanados) | Cuando stock preserve citas por bloque y procedencia sin aplanar, verificar fixtures buffered/stream y simplificar el extractor. | Abierta |
-| **W-10** | `req_llm` · Modelos | `1.31.0` | Reconstrucción de fases en `lib/exagent/models/req_llm/responses_phase.ex` y procedencia de uso en `models/req_llm.ex:2319–2400` | Cuando stock preserve límites/fases e indique procedencia real de contadores ausentes (sin rellenar con 0), comparar paridad buffered/SSE antes de retirar. | Abierta |
-| **W-11** | `req_llm` · Modelos | `1.31.0` (2026-11-30) | El adaptador rechaza defaults que eludirían la lista permitida y el binding de rutas C7. | En `req_llm/provider/options/namespace.ex:14`, `normalize/4` llama a `Defaults.merge/4`. En `options/defaults.ex:10–11,33–35` se leen `Application.get_env(:req_llm, model.provider, [])` y `model.extra`, y se combinan sus `provider_options` con los explícitos. Retirar cuando desaparezca esa herencia y pasen las pruebas de admisión y binding de `req_llm_provider_defaults_test.exs`. | Retenida |
-| **W-12** | `req_llm` · Modelos | `1.31.0` | Gemini: firma placeholder y borrado de `additionalProperties` (`models/req_llm/history_codec.ex:284,504`) | Cuando stock reenvíe IDs de llamada y conserve `additionalProperties` en Gemini, verificar loopback y live antes de retirar la salvedad. | Abierta |
-| **W-13** | `req_llm` · Modelos | `1.31.0` | Bedrock Converse limitado a `:text_v1` (colapsa claves y llamadas paralelas duplicadas); `:vllm` rechaza `:response_format` | Cuando stock conserve claves/llamadas distintas en Converse o admita `response_format` en `:vllm`, pasar loopback + P1/P2/P3 live antes de habilitar. | Abierta |
+| **W-10** | `req_llm` · Modelos | `1.33.0` | Reconstrucción de fases en `lib/exagent/models/req_llm/responses_phase.ex` y respaldo de procedencia de uso en `models/req_llm.ex:2331–2494` (ReqLLM 1.33.0 ya emite `usage_reported.cache_read` y `cache_write` en proveedores integrados; se mantiene el respaldo para Bedrock Converse y reasoning). | Cuando stock preserve límites/fases e indique procedencia real en todos los proveedores/dimensiones (sin rellenar con 0), comparar paridad buffered/SSE antes de retirar. | Abierta (caché resuelta en 1.33.0) |
+| **W-11** | `req_llm` · Modelos | `1.33.0` (2026-12-17) | El adaptador rechaza defaults que eludirían la lista permitida y el binding de rutas C7. | En `req_llm/provider/options/namespace.ex:14`, `normalize/4` llama a `Defaults.merge/4`. En `options/defaults.ex:10–11,33–35` se leen `Application.get_env(:req_llm, model.provider, [])` y `model.extra`, y se combinan sus `provider_options` con los explícitos. Retirar cuando desaparezca esa herencia y pasen las pruebas de admisión y binding de `req_llm_provider_defaults_test.exs`. | Retenida |
+| **W-12** | `req_llm` · Modelos | `1.33.0` | Gemini: firma placeholder y borrado de `additionalProperties` (`models/req_llm/history_codec.ex:284,504`) | Cuando stock reenvíe IDs de llamada y conserve `additionalProperties` en Gemini, verificar loopback y live antes de retirar la salvedad. | Abierta |
+| **W-13** | `req_llm` · Modelos | `1.33.0` | Bedrock Converse limitado a `:text_v1` (colapsa claves y llamadas paralelas duplicadas); `:vllm` rechaza `:response_format` | Cuando stock conserve claves/llamadas distintas en Converse o admita `response_format` en `:vllm`, pasar loopback + P1/P2/P3 live antes de habilitar. | Abierta |
 | **W-14** | `opentelemetry_exporter` · Obs | `1.11.0` | `max_exporter_restarts`, recetas aisladas y `examples/otlp_transport/*` (retención de perfiles `httpc`/sockets) | Tras cambios de lifecycle upstream, repetir POST bloqueado + deadline + muerte del owner y medir perfiles/sockets/átomos; simplificar recetas si cierra limpio. | Abierta |
-| **W-15** | `jsv`/`finch`/`mint` · Deps | `mix.exs` | Requisitos defensivos de IDNA 8 (opcional), Mint 1.11 y HPAX 1.1.1 | Retirar cada requisito cuando el paquete intermedio declare ya ese mínimo seguro en Hex. | Vigilada |
-| **W-16** | `toml`, `websockex`, `gproc`, `jido_*` · Avisos/compat | `0.7.0` / `0.5.2` / `1.2.0` | WebSockex verifica TLS por defecto. `grpcbox 0.18.0` fija `gproc ~> 1.2.0` y `jido_action 2.4.0` fija `zoi ~> 0.18.11`. | Adoptar release compatible en Hex cuando salga, pasar consumidores del TAR y borrar la nota resuelta. | Vigilada |
+| **W-15** | `jsv`/`mint` · Deps | `mix.exs` | Requisitos defensivos de IDNA 8 (opcional) y HPAX 1.1.1 (Mint 1.12.1 es además dependencia directa de `ExAgent.HTTP.Direct` y ya lo exigen también `req_llm 1.33.0` y `llm_db 2026.12.2`). | Retirar IDNA o HPAX cuando el paquete intermedio declare ya ese mínimo seguro en Hex. | Vigilada |
+| **W-16** | `gproc`, `jido_*` · Avisos/compat | `1.2.0` | `toml` eliminado del grafo con `llm_db 2026.12.2` y WebSockex 0.5.2 limpio. Sigue abierto `grpcbox 0.18.0` fijando `gproc ~> 1.2.0` (solo `:test`) y `jido_action 2.4.0` fijando `zoi ~> 0.18.11`. | Adoptar release compatible de `grpcbox` en Hex cuando salga, pasar consumidores del TAR y borrar la nota resuelta. | Vigilada (`toml` retirada en 3.2.2) |
 | **W-17** | `plug` · MCP | `1.20.6` | `Server.Plug` separa los rangos de `Accept` sin dividir parámetros entrecomillados; Plug procesa cada tipo y sus parámetros. | Cuando `Plug.Conn.Utils.list/1` respete las comas entre comillas y los escapes, usarlo directamente y repetir `mcp/server_plug_test.exs`. | Retenida |
 
 Los contratos propios de ExAgent (puerta R1.2 de sobre de argumentos,

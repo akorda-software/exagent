@@ -3,6 +3,43 @@
 Upgrade one major version at a time. Each section lists changes to make in
 your application and links to the relevant guides.
 
+## Upgrade from 3.2.1 to 3.2.2
+
+If your `mix.exs` uses `{:exagent, "~> 3.2.0"}` or `{:exagent, "~> 3.2"}`, it
+already admits `3.2.2`; update your version constraint only if you pinned
+`3.2.1` exactly.
+
+1. Update ExAgent and the refreshed runtime stack together, then drop the
+   no-longer-used `toml` transitive from your lockfile:
+
+   ```sh
+   mix deps.update exagent req_llm mint llm_db zoi
+   mix deps.unlock --unused
+   mix deps.get
+   ```
+
+   If your application also pins `req_llm` or `mint` directly, align them with
+   `~> 1.33.0` and `~> 1.12 and >= 1.12.1`.
+2. Verify the lock with `mix deps.get --check-locked` and `mix hex.audit`
+   before committing.
+
+No database migration is needed: `ExAgent.Store` stays at format level `1`, the
+unified schema and persisted continuation formats are unchanged, and existing
+approvals and uncertain effects keep their state.
+
+### What to check in your application
+
+| Area | What to check in your application |
+|---|---|
+| ReqLLM & catalog | Stock ReqLLM moves from `~> 1.32.0` to `~> 1.33.0` with LLMDB `2026.12.2` (CDB catalog) and Zoi `0.20.0`. Model retirements and catalog metadata reflect the December 2026 snapshot (for example, `openai:gpt-4o` now carries a scheduled retirement date). |
+| Mint `>= 1.12.1` | Fixes six HTTP/TLS advisories (`CVE-2026-144982` among them) and changes `partial_chain` validation: a trust store holding only a non-self-signed end-entity certificate now rejects with `unknown_ca` (matching OTP `:ssl`). Update custom local TLS fixtures if they relied on an end-entity cert without its CA. |
+| Removed `toml` | LLMDB `2026.12.2` drops `toml`, eliminating the `toml 0.7.0` compiler warnings in clean builds. If your own application uses `Toml`, declare `{:toml, ...}` directly in your `mix.exs`. |
+| Cache-count provenance | ReqLLM `1.33.0` now emits `usage_reported` flags for `cache_read` and `cache_write` across built-in providers. `ExAgent.Models.ReqLLM` honors these automatically, distinguishing provider-reported zero cache counts from omitted counters. |
+
+**Companion packages in the source checkout:** `exagent_dashboard` now requires
+LiveView `>= 1.0.22` / `>= 1.1.36` / `>= 1.2.17` (alongside Phoenix `>= 1.6.19`,
+`>= 1.7.26` or `>= 1.8.18`), and `exagent_ash` requires Ash `~> 3.42 and >= 3.42.1`.
+
 ## Upgrade from 3.2.0 to 3.2.1
 
 If your `mix.exs` uses `{:exagent, "~> 3.2.0"}`, it already admits `3.2.1`;
@@ -65,10 +102,10 @@ applications need almost no code changes — all stable APIs, defaults, and
 
 ### Required dependency update
 
-- **Update ExAgent and stock ReqLLM `~> 1.32.0` together:** if your `mix.exs`
+- **Update ExAgent and stock ReqLLM together:** if your `mix.exs`
   pins `{:exagent, "~> 3.1.0"}` (which admits only `3.1.x` patches), bump your
-  `:exagent` requirement to `~> 3.2.1` (or `~> 3.1`) and run
-  `mix deps.update exagent req_llm`. Buffered OpenAI Chat errors now populate
+  `:exagent` requirement to `~> 3.2.2` (or `~> 3.2`) and run
+  `mix deps.update exagent req_llm mint llm_db zoi`. Buffered OpenAI Chat errors now populate
   `RequestError.retry_after_ms` from valid `Retry-After` headers, so
   `ExAgent.Models.Fallback` skips a retry when the provider's requested delay
   exceeds your configured backoff or deadline. Review tests or callers that

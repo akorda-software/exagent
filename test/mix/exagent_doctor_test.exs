@@ -638,7 +638,14 @@ defmodule ExAgent.DoctorConsumerTest do
        %{consumer: consumer} do
     {out, 0} =
       mix(
-        ["exagent.doctor", "--model", "openai:gpt-4o", "--catalogue-max-age-days", "5", "--json"],
+        [
+          "exagent.doctor",
+          "--model",
+          "openai:gpt-6-luna",
+          "--catalogue-max-age-days",
+          "5",
+          "--json"
+        ],
         consumer
       )
 

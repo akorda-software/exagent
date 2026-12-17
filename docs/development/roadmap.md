@@ -1,7 +1,7 @@
 # Roadmap de ExAgent
 
-Tablero de ExAgent para el mantenimiento **`3.2.1`** sobre la versión
-`3.2.0`, publicada el 2026-12-07. El parche se prepara en `main`.
+Tablero de ExAgent para el mantenimiento **`3.2.2`** sobre la versión
+`3.2.1`, publicada el 2026-12-12. El parche se prepara en `main`.
 Cada unidad es un objetivo funcional con un
 criterio de cierre comprobable, y se ejecuta según
 [el flujo de trabajo](execution-flow.md). Al cerrar una unidad, actualiza su
@@ -15,7 +15,29 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
 
 ## Estado
 
-- **3.2.1 preparada localmente en `main` (2026-12-12).** Mantenimiento sobre
+- **3.2.2 preparada localmente en `main` (2026-12-17).** Mantenimiento sobre
+  `3.2.1` que actualiza la pila de ejecución a **ReqLLM `1.33.0`**, **LLMDB
+  `2026.12.2`** (catálogo CDB, retirando por completo `toml` y sus avisos de
+  compilación), **Zoi `0.20.0`** y **Mint `1.12.1`** (6 CVEs HTTP/TLS de
+  `1.12.0` + fix de `:cacerts`/macOS), adapta `ExAgent.Mix.Doctor` a la API
+  pública `LLMDB.loaded_catalog_revision/0`, y eleva los mínimos de seguridad
+  de `postgrex` (`~> 0.23.1`), `exagent_dashboard` (LiveView `>= 1.0.22` /
+  `>= 1.1.36` / `>= 1.2.17`, Phoenix `1.8.19`) y `exagent_ash` (Ash
+  `~> 3.42 and >= 3.42.1`). Los cinco locks pasan `mix hex.audit` limpios;
+  solo queda bloqueada `gproc 1.3.0` por `grpcbox 0.18.0` (`only: :test`).
+- **Verificación offline de 3.2.2.** `./bin/check --partitions 9 --integrations`
+  en verde (21/21 gates, **5.081** casos del núcleo, **37** Dashboard, **10**
+  Ash, **15** Kino, 4 Dialyzer limpios sin filtros obsoletos, ExDoc y enlaces
+  sin errores, TAR de 575 archivos idéntico byte a byte), PostgreSQL 17.4
+  (**457** core + **4** Dashboard), sondas `without_ecto`/`without_nx`/`without_crontab`,
+  `release_workflow_test.py` (28/28) y consumidores limpios del TAR: en Elixir
+  1.18.4 / OTP 28 pasan los 4 perfiles (`none`, `api`, `sdk`, `exporter`) con
+  **0 avisos** (`exit 0`); en Elixir 1.20.0 / OTP 29 pasan `none`, `api` y
+  `sdk` con **0 avisos** y `exporter` pasa 8/8 contratos con solo los 9 avisos
+  upstream de `gproc 1.2.0`. Ver [cambios](../changelog.md) y
+  [estado](../status.md#322-verification).
+
+- **3.2.1 publicada en Hex (2026-12-12, `5fac079b`).** Mantenimiento sobre
   `3.2.0` centrado en seguridad de aprobaciones, recuperación de flujos
   interrumpidos, plazos/cancelaciones, streaming, presupuestos, memoria, MCP y
   actualización de 15 dependencias. Conserva intactas las API estables, los 205

@@ -3,7 +3,7 @@
 This is the source repository's maintainer index. The public manual starts at
 [Documentation for applications](guides/index.md); its navigation contains usage
 guides and API contracts. Internal plans and dated records below are not published
-in HexDocs. This documentation covers [ExAgent 3.2.1](guides/migration.md).
+in HexDocs. This documentation covers [ExAgent 3.2.2](guides/migration.md).
 
 ## Learn and build
 

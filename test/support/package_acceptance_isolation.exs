@@ -291,6 +291,8 @@ defmodule PackageAcceptance.Isolation do
       end)
 
     for {app, optional, supported, rejected} <- [
+          {"req_llm", false, ~w(1.33.0), ~w(1.32.0)},
+          {"mint", false, ~w(1.12.1), ~w(1.11.0 1.12.0)},
           {"decimal", false, ~w(3.1.2 3.2.1), ~w(2.4.1 3.1.1 3.2.0)},
           {"hpax", false, ~w(1.1.1), ~w(1.1.0)},
           {"plug", true, ~w(1.20.6), ~w(1.20.4 1.20.5)},

@@ -9,7 +9,7 @@ defmodule OrderDesk.MixProject do
       deps: [
         {:exagent, path: "vendor/exagent-2.3.0"},
         {:ecto_sql, "~> 3.14"},
-        {:postgrex, "~> 0.23.0"},
+        {:postgrex, "~> 0.23.1"},
         {:igniter, "~> 0.8"}
       ]
     ]
